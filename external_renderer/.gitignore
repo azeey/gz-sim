@@ -1,7 +1,0 @@
-build/
-.cache/
-__pycache__/
-*.pyc
-*.blend
-bevy_renderer/target/
-*.png

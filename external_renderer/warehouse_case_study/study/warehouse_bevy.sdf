@@ -1,0 +1,274 @@
+<?xml version="1.0" ?>
+<!--
+  Warehouse scene tuned specifically for the external Bevy 0.19 PBR renderer.
+
+  Architecture:
+    - 100% of downward floor & hero-object illumination comes from 10 overlapping
+      shadow-casting overhead SpotLights (down from 22 in warehouse_photoreal.sdf
+      -> 2.2x fewer shadow-map passes per frame). Because zero unshadowed downward
+      lights leak through solid meshes, the floor directly underneath the forklifts,
+      table, cardboard boxes, racks, and pushcart drops into a super-dark, deeply
+      grounded core shadow with soft multi-light feathered penumbras (and true
+      variable-penumbra PCSS soft shadows when SSAO+TAA is enabled).
+    - 3 outward-facing wall-wash LTC RectLights (0 shadow maps) positioned near
+      the north, west, and east upper walls (Z = 3.2..5.65m) give Isaac Sim's
+      bright, zero-scallop golden-yellow wall wash and crisp fixture-height dark
+      cutoff while backfacing the interior floor (zero light leak under vehicles).
+    - Captured indoor HDR probe (warehouse_probe.hdr) via GPU-filtered
+      GeneratedEnvironmentMapLight at restrained bounce intensity (26 cd/m^2)
+      reveals the dark charcoal ceiling trusses and provides crisp GGX specular
+      reflections of the ceiling fixtures on the floor, UR10, and forklifts without
+      lifting deep under-chassis shadows.
+
+  Launch with:
+    /Users/addisuzt/ws/rotary/src/gz-sim/external_renderer/scripts/run_with_bevy.sh \
+      /Users/addisuzt/ws/rotary/scratch/warehouse_case_study/study/warehouse_bevy.sdf -r
+-->
+<sdf version="1.11">
+  <world name="warehouse_bevy">
+    <physics name="fast" type="ignored">
+      <max_step_size>0.004</max_step_size>
+      <real_time_factor>1</real_time_factor>
+    </physics>
+
+    <plugin filename="gz-sim-external-renderer-system"
+            name="gz::sim::systems::ExternalRendererSystem">
+      <camera_pose>7.4 -9.2 4.55 0.0 0.21 2.22</camera_pose>
+      <camera_hfov>71</camera_hfov>
+
+      <!--
+        Subtle indoor HDR reflection & indirect-bounce probe (GPU-filtered by Bevy):
+        kept low so under-forklift shadows stay super dark & grounded while still
+        revealing the dark charcoal ceiling trusses and metallic/floor specular sheen.
+      -->
+      <environment_map>warehouse_probe.hdr</environment_map>
+      <environment_intensity>26.0</environment_intensity>
+
+      <!--
+        Outward-facing Bevy LTC RectLights (0 shadow-map cost, strictly backfacing
+        the interior floor & hero objects so ZERO unshadowed light leaks under
+        the forklifts, table, boxes, or pushcart):
+        1) North wall-washer (Y = 15.6m, facing +Y toward back brick & gold wall at Y = 17.8m)
+      -->
+      <rect_light name="wall_wash_north">
+        <pose>0.0 15.6 4.40 1.570796 0 0</pose>
+        <size>17.8 2.4</size>
+        <color>1.00 0.96 0.89</color>
+        <intensity>165000</intensity>
+        <range>10</range>
+      </rect_light>
+
+      <!-- 2) West upper wall-washer (X = -8.2m, facing -X toward west gold wall above racks) -->
+      <rect_light name="wall_wash_west">
+        <pose>-8.2 3.0 4.55 0 1.570796 0</pose>
+        <size>2.1 26.0</size>
+        <color>1.00 0.96 0.89</color>
+        <intensity>155000</intensity>
+        <range>8</range>
+      </rect_light>
+
+      <!-- 3) East upper wall-washer (X = 7.2m, facing +X toward east wall) -->
+      <rect_light name="wall_wash_east">
+        <pose>7.2 3.0 4.55 0 -1.570796 0</pose>
+        <size>2.1 26.0</size>
+        <color>1.00 0.96 0.89</color>
+        <intensity>155000</intensity>
+        <range>8</range>
+      </rect_light>
+    </plugin>
+
+    <scene>
+      <ambient>0.012 0.014 0.017</ambient>
+      <background>0.010 0.012 0.015</background>
+      <grid>false</grid>
+    </scene>
+
+    <!--
+      10 shadow-casting overhead SpotLights (down from 22 in warehouse_photoreal.sdf
+      -> 2.2x fewer shadow-map passes per frame, carrying 100% of downward floor light):
+        - 6 broad overlapping hall fills (2x3) for soft, wide, multi-angle penumbras
+          and smooth wall wash without scalloping.
+        - 4 focused zone keys directly over the foreground forklift, workcell table,
+          southwest racks/forklift, and rear pushcart for deep grounded core shadows.
+    -->
+    <!-- 6 broad hall shadow-casting fills (2x3 grid at Z = 5.76m) -->
+    <light type="spot" name="hall_shadow_w0">
+      <pose>-3.4 -4.5 5.76 0 0 0</pose>
+      <diffuse>0.98 0.99 1.00 1</diffuse>
+      <specular>0.98 0.99 1.00 1</specular>
+      <intensity>44.0</intensity>
+      <attenuation><range>42</range><constant>0.0</constant><linear>0.0</linear><quadratic>1.0</quadratic></attenuation>
+      <direction>0 0 -1</direction>
+      <spot><inner_angle>2.10</inner_angle><outer_angle>2.80</outer_angle><falloff>1.0</falloff></spot>
+      <cast_shadows>true</cast_shadows>
+      <visualize>false</visualize>
+    </light>
+
+    <light type="spot" name="hall_shadow_e0">
+      <pose>3.4 -4.5 5.76 0 0 0</pose>
+      <diffuse>0.98 0.99 1.00 1</diffuse>
+      <specular>0.98 0.99 1.00 1</specular>
+      <intensity>44.0</intensity>
+      <attenuation><range>42</range><constant>0.0</constant><linear>0.0</linear><quadratic>1.0</quadratic></attenuation>
+      <direction>0 0 -1</direction>
+      <spot><inner_angle>2.10</inner_angle><outer_angle>2.80</outer_angle><falloff>1.0</falloff></spot>
+      <cast_shadows>true</cast_shadows>
+      <visualize>false</visualize>
+    </light>
+
+    <light type="spot" name="hall_shadow_w1">
+      <pose>-3.4 4.0 5.76 0 0 0</pose>
+      <diffuse>0.98 0.99 1.00 1</diffuse>
+      <specular>0.98 0.99 1.00 1</specular>
+      <intensity>44.0</intensity>
+      <attenuation><range>42</range><constant>0.0</constant><linear>0.0</linear><quadratic>1.0</quadratic></attenuation>
+      <direction>0 0 -1</direction>
+      <spot><inner_angle>2.10</inner_angle><outer_angle>2.80</outer_angle><falloff>1.0</falloff></spot>
+      <cast_shadows>true</cast_shadows>
+      <visualize>false</visualize>
+    </light>
+
+    <light type="spot" name="hall_shadow_e1">
+      <pose>3.4 4.0 5.76 0 0 0</pose>
+      <diffuse>0.98 0.99 1.00 1</diffuse>
+      <specular>0.98 0.99 1.00 1</specular>
+      <intensity>44.0</intensity>
+      <attenuation><range>42</range><constant>0.0</constant><linear>0.0</linear><quadratic>1.0</quadratic></attenuation>
+      <direction>0 0 -1</direction>
+      <spot><inner_angle>2.10</inner_angle><outer_angle>2.80</outer_angle><falloff>1.0</falloff></spot>
+      <cast_shadows>true</cast_shadows>
+      <visualize>false</visualize>
+    </light>
+
+    <light type="spot" name="hall_shadow_w2">
+      <pose>-3.4 12.2 5.76 0 0 0</pose>
+      <diffuse>0.98 0.99 1.00 1</diffuse>
+      <specular>0.98 0.99 1.00 1</specular>
+      <intensity>42.0</intensity>
+      <attenuation><range>42</range><constant>0.0</constant><linear>0.0</linear><quadratic>1.0</quadratic></attenuation>
+      <direction>0 0 -1</direction>
+      <spot><inner_angle>2.05</inner_angle><outer_angle>2.75</outer_angle><falloff>1.0</falloff></spot>
+      <cast_shadows>true</cast_shadows>
+      <visualize>false</visualize>
+    </light>
+
+    <light type="spot" name="hall_shadow_e2">
+      <pose>3.4 12.2 5.76 0 0 0</pose>
+      <diffuse>0.98 0.99 1.00 1</diffuse>
+      <specular>0.98 0.99 1.00 1</specular>
+      <intensity>42.0</intensity>
+      <attenuation><range>42</range><constant>0.0</constant><linear>0.0</linear><quadratic>1.0</quadratic></attenuation>
+      <direction>0 0 -1</direction>
+      <spot><inner_angle>2.05</inner_angle><outer_angle>2.75</outer_angle><falloff>1.0</falloff></spot>
+      <cast_shadows>true</cast_shadows>
+      <visualize>false</visualize>
+    </light>
+
+    <!-- 4 hero-zone overhead shadow-casting keys (aligned with physical ceiling fixture bays) -->
+    <light type="spot" name="zone_shadow_workcell">
+      <pose>-1.92 -0.8 5.75 0 0 0</pose>
+      <diffuse>0.98 0.99 1.00 1</diffuse>
+      <specular>0.98 0.99 1.00 1</specular>
+      <intensity>34.0</intensity>
+      <attenuation><range>34</range><constant>0.0</constant><linear>0.0</linear><quadratic>1.0</quadratic></attenuation>
+      <direction>0 0 -1</direction>
+      <spot><inner_angle>1.35</inner_angle><outer_angle>2.25</outer_angle><falloff>1.0</falloff></spot>
+      <cast_shadows>true</cast_shadows>
+      <visualize>false</visualize>
+    </light>
+
+    <light type="spot" name="zone_shadow_forklift">
+      <pose>3.6 -1.8 5.75 0 0 0</pose>
+      <diffuse>0.98 0.99 1.00 1</diffuse>
+      <specular>0.98 0.99 1.00 1</specular>
+      <intensity>34.0</intensity>
+      <attenuation><range>34</range><constant>0.0</constant><linear>0.0</linear><quadratic>1.0</quadratic></attenuation>
+      <direction>0 0 -1</direction>
+      <spot><inner_angle>1.35</inner_angle><outer_angle>2.25</outer_angle><falloff>1.0</falloff></spot>
+      <cast_shadows>true</cast_shadows>
+      <visualize>false</visualize>
+    </light>
+
+    <light type="spot" name="zone_shadow_racks_sw">
+      <pose>-6.73 -2.0 5.75 0 0 0</pose>
+      <diffuse>0.98 0.99 1.00 1</diffuse>
+      <specular>0.98 0.99 1.00 1</specular>
+      <intensity>32.0</intensity>
+      <attenuation><range>34</range><constant>0.0</constant><linear>0.0</linear><quadratic>1.0</quadratic></attenuation>
+      <direction>0 0 -1</direction>
+      <spot><inner_angle>1.35</inner_angle><outer_angle>2.20</outer_angle><falloff>1.0</falloff></spot>
+      <cast_shadows>true</cast_shadows>
+      <visualize>false</visualize>
+    </light>
+
+    <light type="spot" name="zone_shadow_pushcart">
+      <pose>-5.8 13.6 5.75 0 0 0</pose>
+      <diffuse>0.98 0.99 1.00 1</diffuse>
+      <specular>0.98 0.99 1.00 1</specular>
+      <intensity>30.0</intensity>
+      <attenuation><range>34</range><constant>0.0</constant><linear>0.0</linear><quadratic>1.0</quadratic></attenuation>
+      <direction>0 0 -1</direction>
+      <spot><inner_angle>1.35</inner_angle><outer_angle>2.20</outer_angle><falloff>1.0</falloff></spot>
+      <cast_shadows>true</cast_shadows>
+      <visualize>false</visualize>
+    </light>
+
+    <model name="ground_plane">
+      <static>true</static>
+      <link name="link">
+        <collision name="collision">
+          <geometry><plane><normal>0 0 1</normal><size>100 100</size></plane></geometry>
+        </collision>
+      </link>
+    </model>
+
+    <include>
+      <static>true</static>
+      <name>warehouse</name>
+      <uri>model://warehouse</uri>
+    </include>
+
+    <include>
+      <static>true</static>
+      <name>warehouse_table</name>
+      <uri>model://thor_table</uri>
+      <pose>-1.0 -1.5 1.19 0 0 1.5708</pose>
+    </include>
+
+    <include>
+      <static>true</static>
+      <name>ur10_robot</name>
+      <uri>model://ur10</uri>
+      <pose>-1.0 -2.14 1.19 0 0 1.5708</pose>
+    </include>
+
+    <include><static>true</static><name>blue_cube_0</name><uri>model://blue_block</uri><pose>-0.80 -1.30 1.2135 0 0 0.2</pose></include>
+    <include><static>true</static><name>red_cube_1</name><uri>model://red_block</uri><pose>-1.20 -1.30 1.2135 0 0 -0.4</pose></include>
+    <include><static>true</static><name>red_cube_2</name><uri>model://red_block</uri><pose>-0.80 -1.70 1.2135 0 0 0.6</pose></include>
+    <include><static>true</static><name>blue_cube_3</name><uri>model://blue_block</uri><pose>-1.20 -1.70 1.2135 0 0 0.1</pose></include>
+    <include><static>true</static><name>blue_cube_4</name><uri>model://blue_block</uri><pose>-1.00 -1.50 1.2135 0 0 0.8</pose></include>
+    <include><static>true</static><name>red_cube_5</name><uri>model://red_block</uri><pose>-0.90 -1.50 1.2135 0 0 -0.2</pose></include>
+    <include><static>true</static><name>red_cube_6</name><uri>model://red_block</uri><pose>-1.10 -1.50 1.2135 0 0 0.3</pose></include>
+
+    <include>
+      <static>true</static>
+      <name>dingo_robot</name>
+      <uri>model://dingo_d</uri>
+      <pose>-3.3 -2.5 0.05 0 0 0.35</pose>
+    </include>
+
+    <include>
+      <static>true</static>
+      <name>obstacle_box_0</name>
+      <uri>model://cardboard_box</uri>
+      <pose>-2.4 -0.35 0.0 0 0 0.32</pose>
+    </include>
+
+    <include>
+      <static>true</static>
+      <name>obstacle_box_1</name>
+      <uri>model://cardboard_box</uri>
+      <pose>0.45 -0.85 0.0 0 0 -0.48</pose>
+    </include>
+  </world>
+</sdf>

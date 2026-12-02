@@ -1,0 +1,539 @@
+<?xml version="1.0" ?>
+<sdf version="1.11">
+  <world name="warehouse">
+    <gz:policies>
+      <include_gui_default_plugins>true</include_gui_default_plugins>
+    </gz:policies>
+
+    <physics name="fast" type="ignored">
+      <max_step_size>0.004</max_step_size>
+      <real_time_factor>1</real_time_factor>
+    </physics>
+
+    <gui fullscreen="0">
+      <plugin filename="MinimalScene" name="3D View">
+        <gz-gui>
+          <title>3D View</title>
+          <property type="bool" key="showTitleBar">false</property>
+          <property type="string" key="state">docked</property>
+        </gz-gui>
+        <engine>filament</engine>
+        <scene>scene</scene>
+        <camera_clip><near>0.05</near><far>200</far></camera_clip>
+        <horizontal_fov>71</horizontal_fov>
+        <camera_pose>7.4 -9.2 4.55 0.0 0.21 2.22</camera_pose>
+      </plugin>
+    </gui>
+
+    <plugin filename="gz-sim-sensors-system" name="gz::sim::systems::Sensors">
+      <render_engine>filament</render_engine>
+    </plugin>
+
+    <scene>
+      <ambient>0.05 0.055 0.06</ambient>
+      <background>0.80 0.86 0.94</background>
+      <grid>false</grid>
+    </scene>
+
+    <light type="spot" name="lamp_0_0">
+      <pose>-6.73 -7.45 5.79 0 0 0</pose>
+      <diffuse>0.98 0.99 1.00 1</diffuse>
+      <specular>0.98 0.99 1.00 1</specular>
+      <intensity>22.00</intensity>
+      <attenuation>
+        <range>40</range>
+        <constant>0.0</constant>
+        <linear>0.0</linear>
+        <quadratic>1.0</quadratic>
+      </attenuation>
+      <direction>0 0 -1</direction>
+      <spot>
+        <inner_angle>1.35</inner_angle>
+        <outer_angle>2.25</outer_angle>
+        <falloff>1.0</falloff>
+      </spot>
+      <cast_shadows>true</cast_shadows>
+      <visualize>false</visualize>
+    </light>
+    <light type="spot" name="lamp_1_0">
+      <pose>-1.92 -7.45 5.79 0 0 0</pose>
+      <diffuse>0.98 0.99 1.00 1</diffuse>
+      <specular>0.98 0.99 1.00 1</specular>
+      <intensity>22.00</intensity>
+      <attenuation>
+        <range>40</range>
+        <constant>0.0</constant>
+        <linear>0.0</linear>
+        <quadratic>1.0</quadratic>
+      </attenuation>
+      <direction>0 0 -1</direction>
+      <spot>
+        <inner_angle>1.35</inner_angle>
+        <outer_angle>2.25</outer_angle>
+        <falloff>1.0</falloff>
+      </spot>
+      <cast_shadows>true</cast_shadows>
+      <visualize>false</visualize>
+    </light>
+    <light type="spot" name="lamp_2_0">
+      <pose>3.12 -7.45 5.79 0 0 0</pose>
+      <diffuse>0.98 0.99 1.00 1</diffuse>
+      <specular>0.98 0.99 1.00 1</specular>
+      <intensity>22.00</intensity>
+      <attenuation>
+        <range>40</range>
+        <constant>0.0</constant>
+        <linear>0.0</linear>
+        <quadratic>1.0</quadratic>
+      </attenuation>
+      <direction>0 0 -1</direction>
+      <spot>
+        <inner_angle>1.35</inner_angle>
+        <outer_angle>2.25</outer_angle>
+        <falloff>1.0</falloff>
+      </spot>
+      <cast_shadows>true</cast_shadows>
+      <visualize>false</visualize>
+    </light>
+    <light type="spot" name="lamp_3_0">
+      <pose>7.65 -7.45 5.79 0 0 0</pose>
+      <diffuse>0.98 0.99 1.00 1</diffuse>
+      <specular>0.98 0.99 1.00 1</specular>
+      <intensity>19.00</intensity>
+      <attenuation>
+        <range>40</range>
+        <constant>0.0</constant>
+        <linear>0.0</linear>
+        <quadratic>1.0</quadratic>
+      </attenuation>
+      <direction>0 0 -1</direction>
+      <spot>
+        <inner_angle>0.85</inner_angle>
+        <outer_angle>1.38</outer_angle>
+        <falloff>1.0</falloff>
+      </spot>
+      <cast_shadows>true</cast_shadows>
+      <visualize>false</visualize>
+    </light>
+    <light type="spot" name="lamp_0_1">
+      <pose>-6.73 0.15 5.79 0 0 0</pose>
+      <diffuse>0.98 0.99 1.00 1</diffuse>
+      <specular>0.98 0.99 1.00 1</specular>
+      <intensity>22.00</intensity>
+      <attenuation>
+        <range>40</range>
+        <constant>0.0</constant>
+        <linear>0.0</linear>
+        <quadratic>1.0</quadratic>
+      </attenuation>
+      <direction>0 0 -1</direction>
+      <spot>
+        <inner_angle>1.35</inner_angle>
+        <outer_angle>2.25</outer_angle>
+        <falloff>1.0</falloff>
+      </spot>
+      <cast_shadows>true</cast_shadows>
+      <visualize>false</visualize>
+    </light>
+    <light type="spot" name="lamp_1_1">
+      <pose>-1.92 0.15 5.79 0 0 0</pose>
+      <diffuse>0.98 0.99 1.00 1</diffuse>
+      <specular>0.98 0.99 1.00 1</specular>
+      <intensity>22.00</intensity>
+      <attenuation>
+        <range>40</range>
+        <constant>0.0</constant>
+        <linear>0.0</linear>
+        <quadratic>1.0</quadratic>
+      </attenuation>
+      <direction>0 0 -1</direction>
+      <spot>
+        <inner_angle>1.35</inner_angle>
+        <outer_angle>2.25</outer_angle>
+        <falloff>1.0</falloff>
+      </spot>
+      <cast_shadows>true</cast_shadows>
+      <visualize>false</visualize>
+    </light>
+    <light type="spot" name="lamp_2_1">
+      <pose>3.12 0.15 5.79 0 0 0</pose>
+      <diffuse>0.98 0.99 1.00 1</diffuse>
+      <specular>0.98 0.99 1.00 1</specular>
+      <intensity>22.00</intensity>
+      <attenuation>
+        <range>40</range>
+        <constant>0.0</constant>
+        <linear>0.0</linear>
+        <quadratic>1.0</quadratic>
+      </attenuation>
+      <direction>0 0 -1</direction>
+      <spot>
+        <inner_angle>1.35</inner_angle>
+        <outer_angle>2.25</outer_angle>
+        <falloff>1.0</falloff>
+      </spot>
+      <cast_shadows>true</cast_shadows>
+      <visualize>false</visualize>
+    </light>
+    <light type="spot" name="lamp_3_1">
+      <pose>7.65 0.15 5.79 0 0 0</pose>
+      <diffuse>0.98 0.99 1.00 1</diffuse>
+      <specular>0.98 0.99 1.00 1</specular>
+      <intensity>19.00</intensity>
+      <attenuation>
+        <range>40</range>
+        <constant>0.0</constant>
+        <linear>0.0</linear>
+        <quadratic>1.0</quadratic>
+      </attenuation>
+      <direction>0 0 -1</direction>
+      <spot>
+        <inner_angle>0.85</inner_angle>
+        <outer_angle>1.38</outer_angle>
+        <falloff>1.0</falloff>
+      </spot>
+      <cast_shadows>true</cast_shadows>
+      <visualize>false</visualize>
+    </light>
+    <light type="spot" name="lamp_0_2">
+      <pose>-6.73 7.45 5.79 0 0 0</pose>
+      <diffuse>0.98 0.99 1.00 1</diffuse>
+      <specular>0.98 0.99 1.00 1</specular>
+      <intensity>22.00</intensity>
+      <attenuation>
+        <range>40</range>
+        <constant>0.0</constant>
+        <linear>0.0</linear>
+        <quadratic>1.0</quadratic>
+      </attenuation>
+      <direction>0 0 -1</direction>
+      <spot>
+        <inner_angle>1.35</inner_angle>
+        <outer_angle>2.25</outer_angle>
+        <falloff>1.0</falloff>
+      </spot>
+      <cast_shadows>true</cast_shadows>
+      <visualize>false</visualize>
+    </light>
+    <light type="spot" name="lamp_1_2">
+      <pose>-1.92 7.45 5.79 0 0 0</pose>
+      <diffuse>0.98 0.99 1.00 1</diffuse>
+      <specular>0.98 0.99 1.00 1</specular>
+      <intensity>22.00</intensity>
+      <attenuation>
+        <range>40</range>
+        <constant>0.0</constant>
+        <linear>0.0</linear>
+        <quadratic>1.0</quadratic>
+      </attenuation>
+      <direction>0 0 -1</direction>
+      <spot>
+        <inner_angle>1.35</inner_angle>
+        <outer_angle>2.25</outer_angle>
+        <falloff>1.0</falloff>
+      </spot>
+      <cast_shadows>true</cast_shadows>
+      <visualize>false</visualize>
+    </light>
+    <light type="spot" name="lamp_2_2">
+      <pose>3.12 7.45 5.79 0 0 0</pose>
+      <diffuse>0.98 0.99 1.00 1</diffuse>
+      <specular>0.98 0.99 1.00 1</specular>
+      <intensity>22.00</intensity>
+      <attenuation>
+        <range>40</range>
+        <constant>0.0</constant>
+        <linear>0.0</linear>
+        <quadratic>1.0</quadratic>
+      </attenuation>
+      <direction>0 0 -1</direction>
+      <spot>
+        <inner_angle>1.35</inner_angle>
+        <outer_angle>2.25</outer_angle>
+        <falloff>1.0</falloff>
+      </spot>
+      <cast_shadows>true</cast_shadows>
+      <visualize>false</visualize>
+    </light>
+    <light type="spot" name="lamp_3_2">
+      <pose>7.65 7.45 5.79 0 0 0</pose>
+      <diffuse>0.98 0.99 1.00 1</diffuse>
+      <specular>0.98 0.99 1.00 1</specular>
+      <intensity>19.00</intensity>
+      <attenuation>
+        <range>40</range>
+        <constant>0.0</constant>
+        <linear>0.0</linear>
+        <quadratic>1.0</quadratic>
+      </attenuation>
+      <direction>0 0 -1</direction>
+      <spot>
+        <inner_angle>0.85</inner_angle>
+        <outer_angle>1.38</outer_angle>
+        <falloff>1.0</falloff>
+      </spot>
+      <cast_shadows>true</cast_shadows>
+      <visualize>false</visualize>
+    </light>
+    <light type="spot" name="lamp_0_3">
+      <pose>-6.73 16.34 5.79 0 0 0</pose>
+      <diffuse>0.98 0.99 1.00 1</diffuse>
+      <specular>0.98 0.99 1.00 1</specular>
+      <intensity>19.00</intensity>
+      <attenuation>
+        <range>40</range>
+        <constant>0.0</constant>
+        <linear>0.0</linear>
+        <quadratic>1.0</quadratic>
+      </attenuation>
+      <direction>0 0 -1</direction>
+      <spot>
+        <inner_angle>0.85</inner_angle>
+        <outer_angle>1.38</outer_angle>
+        <falloff>1.0</falloff>
+      </spot>
+      <cast_shadows>true</cast_shadows>
+      <visualize>false</visualize>
+    </light>
+    <light type="spot" name="lamp_1_3">
+      <pose>-1.92 16.34 5.79 0 0 0</pose>
+      <diffuse>0.98 0.99 1.00 1</diffuse>
+      <specular>0.98 0.99 1.00 1</specular>
+      <intensity>19.00</intensity>
+      <attenuation>
+        <range>40</range>
+        <constant>0.0</constant>
+        <linear>0.0</linear>
+        <quadratic>1.0</quadratic>
+      </attenuation>
+      <direction>0 0 -1</direction>
+      <spot>
+        <inner_angle>0.85</inner_angle>
+        <outer_angle>1.38</outer_angle>
+        <falloff>1.0</falloff>
+      </spot>
+      <cast_shadows>true</cast_shadows>
+      <visualize>false</visualize>
+    </light>
+    <light type="spot" name="lamp_2_3">
+      <pose>3.12 16.34 5.79 0 0 0</pose>
+      <diffuse>0.98 0.99 1.00 1</diffuse>
+      <specular>0.98 0.99 1.00 1</specular>
+      <intensity>19.00</intensity>
+      <attenuation>
+        <range>40</range>
+        <constant>0.0</constant>
+        <linear>0.0</linear>
+        <quadratic>1.0</quadratic>
+      </attenuation>
+      <direction>0 0 -1</direction>
+      <spot>
+        <inner_angle>0.85</inner_angle>
+        <outer_angle>1.38</outer_angle>
+        <falloff>1.0</falloff>
+      </spot>
+      <cast_shadows>true</cast_shadows>
+      <visualize>false</visualize>
+    </light>
+    <light type="spot" name="lamp_3_3">
+      <pose>7.65 16.34 5.79 0 0 0</pose>
+      <diffuse>0.98 0.99 1.00 1</diffuse>
+      <specular>0.98 0.99 1.00 1</specular>
+      <intensity>19.00</intensity>
+      <attenuation>
+        <range>40</range>
+        <constant>0.0</constant>
+        <linear>0.0</linear>
+        <quadratic>1.0</quadratic>
+      </attenuation>
+      <direction>0 0 -1</direction>
+      <spot>
+        <inner_angle>0.85</inner_angle>
+        <outer_angle>1.38</outer_angle>
+        <falloff>1.0</falloff>
+      </spot>
+      <cast_shadows>true</cast_shadows>
+      <visualize>false</visualize>
+    </light>
+    <light type="spot" name="rect_fill_0_0">
+      <pose>-3.40 -4.50 5.82 0 0 0</pose>
+      <diffuse>0.99 0.98 0.96 1</diffuse>
+      <specular>0.99 0.98 0.96 1</specular>
+      <intensity>33.00</intensity>
+      <attenuation>
+        <range>45</range>
+        <constant>0.0</constant>
+        <linear>0.0</linear>
+        <quadratic>1.0</quadratic>
+      </attenuation>
+      <direction>0 0 -1</direction>
+      <spot>
+        <inner_angle>2.62</inner_angle>
+        <outer_angle>2.98</outer_angle>
+        <falloff>1.0</falloff>
+      </spot>
+      <cast_shadows>true</cast_shadows>
+      <visualize>false</visualize>
+    </light>
+    <light type="spot" name="rect_fill_1_0">
+      <pose>3.40 -4.50 5.82 0 0 0</pose>
+      <diffuse>0.99 0.98 0.96 1</diffuse>
+      <specular>0.99 0.98 0.96 1</specular>
+      <intensity>33.00</intensity>
+      <attenuation>
+        <range>45</range>
+        <constant>0.0</constant>
+        <linear>0.0</linear>
+        <quadratic>1.0</quadratic>
+      </attenuation>
+      <direction>0 0 -1</direction>
+      <spot>
+        <inner_angle>2.62</inner_angle>
+        <outer_angle>2.98</outer_angle>
+        <falloff>1.0</falloff>
+      </spot>
+      <cast_shadows>true</cast_shadows>
+      <visualize>false</visualize>
+    </light>
+    <light type="spot" name="rect_fill_0_1">
+      <pose>-3.40 4.00 5.82 0 0 0</pose>
+      <diffuse>0.99 0.98 0.96 1</diffuse>
+      <specular>0.99 0.98 0.96 1</specular>
+      <intensity>33.00</intensity>
+      <attenuation>
+        <range>45</range>
+        <constant>0.0</constant>
+        <linear>0.0</linear>
+        <quadratic>1.0</quadratic>
+      </attenuation>
+      <direction>0 0 -1</direction>
+      <spot>
+        <inner_angle>2.62</inner_angle>
+        <outer_angle>2.98</outer_angle>
+        <falloff>1.0</falloff>
+      </spot>
+      <cast_shadows>true</cast_shadows>
+      <visualize>false</visualize>
+    </light>
+    <light type="spot" name="rect_fill_1_1">
+      <pose>3.40 4.00 5.82 0 0 0</pose>
+      <diffuse>0.99 0.98 0.96 1</diffuse>
+      <specular>0.99 0.98 0.96 1</specular>
+      <intensity>33.00</intensity>
+      <attenuation>
+        <range>45</range>
+        <constant>0.0</constant>
+        <linear>0.0</linear>
+        <quadratic>1.0</quadratic>
+      </attenuation>
+      <direction>0 0 -1</direction>
+      <spot>
+        <inner_angle>2.62</inner_angle>
+        <outer_angle>2.98</outer_angle>
+        <falloff>1.0</falloff>
+      </spot>
+      <cast_shadows>true</cast_shadows>
+      <visualize>false</visualize>
+    </light>
+    <light type="spot" name="rect_fill_0_2">
+      <pose>-3.40 12.20 5.82 0 0 0</pose>
+      <diffuse>0.99 0.98 0.96 1</diffuse>
+      <specular>0.99 0.98 0.96 1</specular>
+      <intensity>33.00</intensity>
+      <attenuation>
+        <range>45</range>
+        <constant>0.0</constant>
+        <linear>0.0</linear>
+        <quadratic>1.0</quadratic>
+      </attenuation>
+      <direction>0 0 -1</direction>
+      <spot>
+        <inner_angle>2.62</inner_angle>
+        <outer_angle>2.98</outer_angle>
+        <falloff>1.0</falloff>
+      </spot>
+      <cast_shadows>true</cast_shadows>
+      <visualize>false</visualize>
+    </light>
+    <light type="spot" name="rect_fill_1_2">
+      <pose>3.40 12.20 5.82 0 0 0</pose>
+      <diffuse>0.99 0.98 0.96 1</diffuse>
+      <specular>0.99 0.98 0.96 1</specular>
+      <intensity>33.00</intensity>
+      <attenuation>
+        <range>45</range>
+        <constant>0.0</constant>
+        <linear>0.0</linear>
+        <quadratic>1.0</quadratic>
+      </attenuation>
+      <direction>0 0 -1</direction>
+      <spot>
+        <inner_angle>2.62</inner_angle>
+        <outer_angle>2.98</outer_angle>
+        <falloff>1.0</falloff>
+      </spot>
+      <cast_shadows>true</cast_shadows>
+      <visualize>false</visualize>
+    </light>
+
+    <model name="ground_plane">
+      <static>true</static>
+      <link name="link">
+        <collision name="collision">
+          <geometry><plane><normal>0 0 1</normal><size>100 100</size></plane></geometry>
+        </collision>
+      </link>
+    </model>
+
+    <include>
+      <static>true</static>
+      <name>warehouse</name>
+      <uri>model://warehouse</uri>
+    </include>
+
+    <include>
+      <static>true</static>
+      <name>warehouse_table</name>
+      <uri>model://thor_table</uri>
+      <pose>-1.0 -1.5 1.19 0 0 1.5708</pose>
+    </include>
+
+    <include>
+      <static>true</static>
+      <name>ur10_robot</name>
+      <uri>model://ur10</uri>
+      <pose>-1.0 -2.14 1.19 0 0 1.5708</pose>
+    </include>
+
+    <include><static>true</static><name>blue_cube_0</name><uri>model://blue_block</uri><pose>-0.80 -1.30 1.2135 0 0 0.2</pose></include>
+    <include><static>true</static><name>red_cube_1</name><uri>model://red_block</uri><pose>-1.20 -1.30 1.2135 0 0 -0.4</pose></include>
+    <include><static>true</static><name>red_cube_2</name><uri>model://red_block</uri><pose>-0.80 -1.70 1.2135 0 0 0.6</pose></include>
+    <include><static>true</static><name>blue_cube_3</name><uri>model://blue_block</uri><pose>-1.20 -1.70 1.2135 0 0 0.1</pose></include>
+    <include><static>true</static><name>blue_cube_4</name><uri>model://blue_block</uri><pose>-1.00 -1.50 1.2135 0 0 0.8</pose></include>
+    <include><static>true</static><name>red_cube_5</name><uri>model://red_block</uri><pose>-0.90 -1.50 1.2135 0 0 -0.2</pose></include>
+    <include><static>true</static><name>red_cube_6</name><uri>model://red_block</uri><pose>-1.10 -1.50 1.2135 0 0 0.3</pose></include>
+
+    <include>
+      <static>true</static>
+      <name>dingo_robot</name>
+      <uri>model://dingo_d</uri>
+      <pose>-3.3 -2.5 0.05 0 0 0.35</pose>
+    </include>
+
+    <include>
+      <static>true</static>
+      <name>obstacle_box_0</name>
+      <uri>model://cardboard_box</uri>
+      <pose>-2.4 -0.35 0.0 0 0 0.32</pose>
+    </include>
+
+    <include>
+      <static>true</static>
+      <name>obstacle_box_1</name>
+      <uri>model://cardboard_box</uri>
+      <pose>0.45 -0.85 0.0 0 0 -0.48</pose>
+    </include>
+
+
+  </world>
+</sdf>

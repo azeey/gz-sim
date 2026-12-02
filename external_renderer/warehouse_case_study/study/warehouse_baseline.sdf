@@ -1,0 +1,479 @@
+<?xml version="1.0" ?>
+<sdf version="1.11">
+  <world name="warehouse">
+    <gz:policies>
+      <include_gui_default_plugins>true</include_gui_default_plugins>
+    </gz:policies>
+
+    <physics name="fast" type="ignored">
+      <max_step_size>0.004</max_step_size>
+      <real_time_factor>1</real_time_factor>
+    </physics>
+
+    <gui fullscreen="0">
+      <plugin filename="MinimalScene" name="3D View">
+        <gz-gui>
+          <title>3D View</title>
+          <property type="bool" key="showTitleBar">false</property>
+          <property type="string" key="state">docked</property>
+        </gz-gui>
+
+        <engine>ogre2</engine>
+        <scene>scene</scene>
+        <camera_clip>
+          <near>0.01</near>
+          <far>500</far>
+        </camera_clip>
+        <!--<camera_pose>5 -7.5 4 0.0 0.3 2.2</camera_pose>-->
+        <camera_pose>1.8 -6.2 4.26 0.0 0.57 2.0745</camera_pose>
+      </plugin>
+
+      <plugin filename="GlobalIlluminationVct" name="GI">
+        <gz-gui>
+          <property type="string" key="state">docked_collapsed</property>
+        </gz-gui>
+        <enabled>true</enabled>
+        <highQuality>true</highQuality>
+        <resolution>32 32 32</resolution>
+        <octantCount>1 1 1</octantCount>
+        <conserveMemory>true</conserveMemory>
+        <thinWallCounter>0.5</thinWallCounter>
+        <anisotropic>true</anisotropic>
+        <bounceCount>12</bounceCount>
+      </plugin>
+    </gui>
+
+    <plugin
+      filename="gz-sim-sensors-system"
+      name="gz::sim::systems::Sensors">
+      <render_engine>ogre2</render_engine>
+    </plugin>
+
+    <plugin
+      filename="gz-sim-imu-system"
+      name="gz::sim::systems::Imu">
+    </plugin>
+
+
+    <scene>
+      <ambient>0.0 0.0 0.0</ambient>
+      <background>0.8 0.8 0.8</background>
+      <grid>false</grid>
+      <sky></sky>
+    </scene>
+
+    <light type="directional" name="sun">
+      <cast_shadows>true</cast_shadows>
+      <pose>0 0 10 0 0 0</pose>
+      <diffuse>0.8 0.8 0.8 1</diffuse>
+      <specular>0.2 0.2 0.2 1</specular>
+      <direction>-0.9 0.1 -0.9</direction>
+      <visualize>false</visualize>
+    </light>
+
+    <light type="spot" name="spot">
+      <pose>7 9 8.0 0 0 0</pose>
+      <diffuse>1 1 1 1</diffuse>
+      <specular>1 1 1 1</specular>
+      <intensity>0.7</intensity>
+      <attenuation>
+        <range>20</range>
+        <linear>0.03</linear>
+        <constant>0.02</constant>
+        <quadratic>0.01</quadratic>
+      </attenuation>
+      <direction>0 0 -1</direction>
+      <spot>
+        <inner_angle>0</inner_angle>
+        <outer_angle>2.5</outer_angle>
+        <falloff>0.2</falloff>
+      </spot>
+      <cast_shadows>true</cast_shadows>
+      <visualize>false</visualize>
+    </light>
+
+    <light type="spot" name="spot2">
+      <pose>-7 9 8.0 0 0 0</pose>
+      <diffuse>1 1 1 1</diffuse>
+      <specular>1 1 1 1</specular>
+      <intensity>0.7</intensity>
+      <attenuation>
+        <range>20</range>
+        <linear>0.03</linear>
+        <constant>0.02</constant>
+        <quadratic>0.01</quadratic>
+      </attenuation>
+      <direction>0 0 -1</direction>
+      <spot>
+        <inner_angle>0</inner_angle>
+        <outer_angle>2.5</outer_angle>
+        <falloff>0.2</falloff>
+      </spot>
+      <cast_shadows>true</cast_shadows>
+      <visualize>false</visualize>
+    </light>
+
+    <light type="spot" name="spot3">
+      <pose>7 -9 8.0 0 0 0</pose>
+      <diffuse>1 1 1 1</diffuse>
+      <specular>1 1 1 1</specular>
+      <intensity>0.7</intensity>
+      <attenuation>
+        <range>20</range>
+        <linear>0.03</linear>
+        <constant>0.02</constant>
+        <quadratic>0.01</quadratic>
+      </attenuation>
+      <direction>0 0 -1</direction>
+      <spot>
+        <inner_angle>0</inner_angle>
+        <outer_angle>2.5</outer_angle>
+        <falloff>0.2</falloff>
+      </spot>
+      <cast_shadows>true</cast_shadows>
+      <visualize>false</visualize>
+    </light>
+
+
+    <light type="spot" name="spot4">
+      <pose>-7 -9 8.0 0 0 0</pose>
+      <diffuse>1 1 1 1</diffuse>
+      <specular>1 1 1 1</specular>
+      <intensity>0.7</intensity>
+      <attenuation>
+        <range>20</range>
+        <linear>0.03</linear>
+        <constant>0.02</constant>
+        <quadratic>0.01</quadratic>
+      </attenuation>
+      <direction>0 0 -1</direction>
+      <spot>
+        <inner_angle>0</inner_angle>
+        <outer_angle>2.5</outer_angle>
+        <falloff>0.2</falloff>
+      </spot>
+      <cast_shadows>true</cast_shadows>
+      <visualize>false</visualize>
+    </light>
+
+    <light type="spot" name="spot5">
+      <pose>0 0 8.0 0 0 0</pose>
+      <diffuse>1 1 1 1</diffuse>
+      <specular>1 1 1 1</specular>
+      <intensity>0.7</intensity>
+      <attenuation>
+        <range>20</range>
+        <linear>0.03</linear>
+        <constant>0.02</constant>
+        <quadratic>0.01</quadratic>
+      </attenuation>
+      <direction>0 0 -1</direction>
+      <spot>
+        <inner_angle>0</inner_angle>
+        <outer_angle>2.5</outer_angle>
+        <falloff>0.2</falloff>
+      </spot>
+      <cast_shadows>true</cast_shadows>
+      <visualize>false</visualize>
+    </light>
+
+    <light type="spot" name="spot6">
+      <pose>0 -9 8.0 0 0 0</pose>
+      <diffuse>1 1 1 1</diffuse>
+      <specular>1 1 1 1</specular>
+      <intensity>0.7</intensity>
+      <attenuation>
+        <range>20</range>
+        <linear>0.03</linear>
+        <constant>0.02</constant>
+        <quadratic>0.01</quadratic>
+      </attenuation>
+      <direction>0 0 -1</direction>
+      <spot>
+        <inner_angle>0</inner_angle>
+        <outer_angle>2.5</outer_angle>
+        <falloff>0.2</falloff>
+      </spot>
+      <cast_shadows>true</cast_shadows>
+      <visualize>false</visualize>
+    </light>
+
+    <light type="spot" name="spot7">
+      <pose>0 9 8.0 0 0 0</pose>
+      <diffuse>1 1 1 1</diffuse>
+      <specular>1 1 1 1</specular>
+      <intensity>0.7</intensity>
+      <attenuation>
+        <range>20</range>
+        <linear>0.03</linear>
+        <constant>0.02</constant>
+        <quadratic>0.01</quadratic>
+      </attenuation>
+      <direction>0 0 -1</direction>
+      <spot>
+        <inner_angle>0</inner_angle>
+        <outer_angle>2.5</outer_angle>
+        <falloff>0.2</falloff>
+      </spot>
+      <cast_shadows>true</cast_shadows>
+      <visualize>false</visualize>
+    </light>
+
+    <light type="spot" name="spot8">
+      <pose>-7 0 8.0 0 0 0</pose>
+      <diffuse>1 1 1 1</diffuse>
+      <specular>1 1 1 1</specular>
+      <intensity>0.7</intensity>
+      <attenuation>
+        <range>20</range>
+        <linear>0.03</linear>
+        <constant>0.02</constant>
+        <quadratic>0.01</quadratic>
+      </attenuation>
+      <direction>0 0 -1</direction>
+      <spot>
+        <inner_angle>0</inner_angle>
+        <outer_angle>2.5</outer_angle>
+        <falloff>0.2</falloff>
+      </spot>
+      <cast_shadows>true</cast_shadows>
+      <visualize>false</visualize>
+    </light>
+
+    <light type="spot" name="spot9">
+      <pose>7 0 8.0 0 0 0</pose>
+      <diffuse>1 1 1 1</diffuse>
+      <specular>1 1 1 1</specular>
+      <intensity>0.7</intensity>
+      <attenuation>
+        <range>20</range>
+        <linear>0.03</linear>
+        <constant>0.02</constant>
+        <quadratic>0.01</quadratic>
+      </attenuation>
+      <direction>0 0 -1</direction>
+      <spot>
+        <inner_angle>0</inner_angle>
+        <outer_angle>2.5</outer_angle>
+        <falloff>0.2</falloff>
+      </spot>
+      <cast_shadows>true</cast_shadows>
+      <visualize>false</visualize>
+    </light>
+
+    <model name="ground_plane">
+      <static>true</static>
+      <link name="link">
+        <collision name="collision">
+          <geometry>
+            <plane>
+              <normal>0 0 1</normal>
+              <size>100 100</size>
+            </plane>
+          </geometry>
+        </collision>
+      </link>
+    </model>
+
+    <model name="roof">
+      <static>true</static>
+      <pose>0 0 9.5 0 0 0</pose>
+      <link name="link">
+        <visual name="visual">
+          <geometry>
+            <box>
+              <size>22 36 0.1</size>
+            </box>
+          </geometry>
+          <material>
+            <ambient>0.8 0.8 0.8 1</ambient>
+            <diffuse>0.8 0.8 0.8 1</diffuse>
+            <specular>0.8 0.8 0.8 1</specular>
+          </material>
+        </visual>
+      </link>
+    </model>
+
+    <include>
+      <static>true</static>
+      <name>warehouse</name>
+      <uri>warehouse</uri>
+    </include>
+
+
+<!--  <model name='ur10'>
+    <include merge="true">
+      <name>ur10</name>
+      <uri>model://ur10</uri>
+      <pose>0 0.0 0.8 0 0 0</pose>
+      <plugin filename="gz-sim-joint-position-controller-system" name="gz::sim::systems::JointPositionController">
+        <joint_name>j_shoulder_pan</joint_name>
+        <use_velocity_commands>true</use_velocity_commands>
+        <initial_position>-1.57</initial_position>
+      </plugin>
+      <plugin filename="gz-sim-joint-position-controller-system" name="gz::sim::systems::JointPositionController">
+        <joint_name>j_shoulder_lift</joint_name>
+        <use_velocity_commands>true</use_velocity_commands>
+        <initial_position>-1.57</initial_position>
+      </plugin>
+      <plugin filename="gz-sim-joint-position-controller-system" name="gz::sim::systems::JointPositionController">
+        <joint_name>j_elbow</joint_name>
+        <use_velocity_commands>true</use_velocity_commands>
+        <initial_position>1.5</initial_position>
+      </plugin>
+      <plugin filename="gz-sim-joint-position-controller-system" name="gz::sim::systems::JointPositionController">
+        <joint_name>j_wrist_1</joint_name>
+        <use_velocity_commands>true</use_velocity_commands>
+        <initial_position>-1.5</initial_position>
+      </plugin>
+      <plugin filename="gz-sim-joint-position-controller-system" name="gz::sim::systems::JointPositionController">
+        <joint_name>j_wrist_2</joint_name>
+        <use_velocity_commands>true</use_velocity_commands>
+        <initial_position>1.5</initial_position>
+      </plugin>
+      <plugin filename="gz-sim-joint-position-controller-system" name="gz::sim::systems::JointPositionController">
+        <joint_name>j_wrist_3</joint_name>
+        <use_velocity_commands>true</use_velocity_commands>
+      </plugin>
+    </include>
+
+    <link name="robot_base">
+      <pose>0 0.75 0.4 0 0 0</pose>
+      <collision name="collision">
+        <geometry><box><size>1 1 0.8</size></box></geometry>
+      </collision>
+      <visual name="visual">
+        <geometry><box><size>1 1 0.8</size></box></geometry>
+        <material>
+          <ambient>1 0.296078 0.009804 1</ambient>
+          <diffuse>1 0.296078 0.009804 1</diffuse>
+          <specular>0 0 0 1</specular>
+        </material>
+      </visual>
+    </link>
+
+    <joint name="robot_mount" type="fixed">
+      <parent>world</parent>
+      <child>robot_base</child>
+    </joint>
+
+    <joint name="robot_base_joint" type="fixed">
+      <parent>robot_base</parent>
+      <child>base</child>
+    </joint>
+  </model>
+-->
+
+  
+    <include>
+      <static>true</static>
+      <name>warehouse_table</name>
+      <uri>model://thor_table</uri>
+      <pose>-1.0 -1.5 1.19 0 0 1.5708</pose>
+    </include>
+
+    <include>
+      <static>true</static>
+      <name>ur10_robot</name>
+      <uri>model://ur10</uri>
+      <pose>-1.0 -2.14 1.19 0 0 1.5708</pose>
+    </include>
+
+    <include><static>true</static><name>blue_cube_0</name><uri>model://blue_block</uri><pose>-0.80 -1.30 1.2135 0 0 0.2</pose></include>
+    <include><static>true</static><name>red_cube_1</name><uri>model://red_block</uri><pose>-1.20 -1.30 1.2135 0 0 -0.4</pose></include>
+    <include><static>true</static><name>red_cube_2</name><uri>model://red_block</uri><pose>-0.80 -1.70 1.2135 0 0 0.6</pose></include>
+    <include><static>true</static><name>blue_cube_3</name><uri>model://blue_block</uri><pose>-1.20 -1.70 1.2135 0 0 0.1</pose></include>
+    <include><static>true</static><name>blue_cube_4</name><uri>model://blue_block</uri><pose>-1.00 -1.50 1.2135 0 0 0.8</pose></include>
+    <include><static>true</static><name>red_cube_5</name><uri>model://red_block</uri><pose>-0.90 -1.50 1.2135 0 0 -0.2</pose></include>
+    <include><static>true</static><name>red_cube_6</name><uri>model://red_block</uri><pose>-1.10 -1.50 1.2135 0 0 0.3</pose></include>
+
+    <include>
+      <static>true</static>
+      <name>dingo_robot</name>
+      <uri>model://dingo_d</uri>
+      <pose>-3.3 -2.5 0.05 0 0 0.35</pose>
+    </include>
+
+    <include>
+      <static>true</static>
+      <name>obstacle_box_0</name>
+      <uri>model://cardboard_box</uri>
+      <pose>-2.4 -0.35 0.0 0 0 0.32</pose>
+    </include>
+
+    <include>
+      <static>true</static>
+      <name>obstacle_box_1</name>
+      <uri>model://cardboard_box</uri>
+      <pose>0.45 -0.85 0.0 0 0 -0.48</pose>
+    </include>
+
+    <model name="cam_isaac">
+      <static>true</static>
+      <pose>7.2 -0.6 2.50 0.0 0.03 2.06</pose>
+      <link name="link">
+        <sensor name="camera" type="camera">
+          <topic>/cam_isaac</topic>
+          <camera>
+            <horizontal_fov>1.24</horizontal_fov>
+            <image><width>1280</width><height>720</height><anti_aliasing>4</anti_aliasing></image>
+            <clip><near>0.05</near><far>200</far></clip>
+            <save enabled="true"><path>/Users/addisuzt/ws/rotary/scratch/warehouse_case_study/study/tmp_isaac</path></save>
+          </camera>
+          <always_on>1</always_on><update_rate>20</update_rate>
+        </sensor>
+      </link>
+    </model>
+
+    <model name="cam_o3de_wide">
+      <static>true</static>
+      <pose>7.4 -9.2 4.55 0.0 0.21 2.22</pose>
+      <link name="link">
+        <sensor name="camera" type="camera">
+          <topic>/cam_o3de_wide</topic>
+          <camera>
+            <horizontal_fov>1.24</horizontal_fov>
+            <image><width>1280</width><height>720</height><anti_aliasing>4</anti_aliasing></image>
+            <clip><near>0.05</near><far>200</far></clip>
+            <save enabled="true"><path>/Users/addisuzt/ws/rotary/scratch/warehouse_case_study/study/tmp_o3de_wide</path></save>
+          </camera>
+          <always_on>1</always_on><update_rate>20</update_rate>
+        </sensor>
+      </link>
+    </model>
+
+    <model name="cam_demo">
+      <static>true</static>
+      <pose>1.8 -5.8 4.15 0.0 0.48 2.28</pose>
+      <link name="link">
+        <sensor name="camera" type="camera">
+          <topic>/cam_demo</topic>
+          <camera>
+            <horizontal_fov>1.10</horizontal_fov>
+            <image><width>1280</width><height>720</height><anti_aliasing>4</anti_aliasing></image>
+            <clip><near>0.05</near><far>200</far></clip>
+            <save enabled="true"><path>/Users/addisuzt/ws/rotary/scratch/warehouse_case_study/study/tmp_demo</path></save>
+          </camera>
+          <always_on>1</always_on><update_rate>20</update_rate>
+        </sensor>
+      </link>
+    </model>
+
+    <model name="cam_hero">
+      <static>true</static>
+      <pose>4.8 -5.4 1.60 0.0 -0.02 2.30</pose>
+      <link name="link">
+        <sensor name="camera" type="camera">
+          <topic>/cam_hero</topic>
+          <camera>
+            <horizontal_fov>1.08</horizontal_fov>
+            <image><width>1280</width><height>720</height><anti_aliasing>4</anti_aliasing></image>
+            <clip><near>0.05</near><far>200</far></clip>
+            <save enabled="true"><path>/Users/addisuzt/ws/rotary/scratch/warehouse_case_study/study/tmp_hero</path></save>
+          </camera>
+          <always_on>1</always_on><update_rate>20</update_rate>
+        </sensor>
+      </link>
+    </model>
+  </world>
+</sdf>
