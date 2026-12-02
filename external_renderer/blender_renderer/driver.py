@@ -68,13 +68,65 @@ class WM_OT_gz_toggle_auto_sync(bpy.types.Operator):
 
     bl_idname = "wm.gz_toggle_auto_sync"
     bl_label = "Toggle Auto-Sync to Gazebo"
-    bl_description = "Automatically rerender Gazebo whenever objects, lights, materials, or render settings change in Blender"
+    bl_description = "Automatically rerender Gazebo whenever objects, lights, materials, viewport shading, or render settings change in Blender"
 
     def execute(self, context):
         if _ACTIVE_SESSION is not None:
             _ACTIVE_SESSION.auto_sync_blender = not _ACTIVE_SESSION.auto_sync_blender
             state = "ON" if _ACTIVE_SESSION.auto_sync_blender else "OFF"
             print(f"[gz_blender] Auto-sync Blender edits to Gazebo: {state}", flush=True)
+        return {"FINISHED"}
+
+
+class WM_OT_gz_toggle_mirror_viewport(bpy.types.Operator):
+    """Toggle mirroring Blender's active 3D Viewport shading (Wireframe/Solid/Material/Rendered) into Gazebo."""
+
+    bl_idname = "wm.gz_toggle_mirror_viewport"
+    bl_label = "Toggle Mirror Viewport Shading"
+    bl_description = "Use Blender's active 3D Viewport shading mode (Wireframe, Solid, Material Preview, Rendered) in Gazebo"
+
+    def execute(self, context):
+        if _ACTIVE_SESSION is not None:
+            _ACTIVE_SESSION.mirror_viewport_shading = not _ACTIVE_SESSION.mirror_viewport_shading
+            state = "ON" if _ACTIVE_SESSION.mirror_viewport_shading else "OFF"
+            print(f"[gz_blender] Mirror Blender viewport shading: {state}", flush=True)
+            _ACTIVE_SESSION.trigger_rerender_now()
+        return {"FINISHED"}
+
+
+class WM_OT_gz_toggle_viewport_overlays(bpy.types.Operator):
+    """Toggle whether Blender viewport overlays (selection outlines, wireframe overlay, grid) appear in Gazebo."""
+
+    bl_idname = "wm.gz_toggle_viewport_overlays"
+    bl_label = "Toggle Blender Overlays in Gazebo"
+    bl_description = "Include Blender 3D Viewport overlays (selection outlines, wireframe-on-solid, face orientation, grid) in Gazebo"
+
+    def execute(self, context):
+        if _ACTIVE_SESSION is not None:
+            _ACTIVE_SESSION.include_viewport_overlays = (
+                not _ACTIVE_SESSION.include_viewport_overlays
+            )
+            state = "ON" if _ACTIVE_SESSION.include_viewport_overlays else "OFF"
+            print(f"[gz_blender] Include Blender viewport overlays: {state}", flush=True)
+            _ACTIVE_SESSION.trigger_rerender_now()
+        return {"FINISHED"}
+
+
+class WM_OT_gz_toggle_blender_camera(bpy.types.Operator):
+    """Toggle whether Gazebo mirrors Blender's free 3D viewport perspective instead of Gazebo's camera."""
+
+    bl_idname = "wm.gz_toggle_blender_camera"
+    bl_label = "Toggle Follow Blender Free View"
+    bl_description = "When ON, Gazebo mirrors your free-orbit Blender 3D view in Wireframe/Solid/Material modes"
+
+    def execute(self, context):
+        if _ACTIVE_SESSION is not None:
+            _ACTIVE_SESSION.use_blender_viewport_camera = (
+                not _ACTIVE_SESSION.use_blender_viewport_camera
+            )
+            state = "ON" if _ACTIVE_SESSION.use_blender_viewport_camera else "OFF"
+            print(f"[gz_blender] Follow Blender free viewport camera: {state}", flush=True)
+            _ACTIVE_SESSION.trigger_rerender_now()
         return {"FINISHED"}
 
 
@@ -94,16 +146,37 @@ class VIEW3D_PT_gz_external_renderer(bpy.types.Panel):
             layout.label(text="Session inactive")
             return
         scene = context.scene
+        vp_mode = sess.active_viewport_shading_mode()
         eng = "Cycles GPU" if scene.render.engine == "CYCLES" else "EEVEE Metal"
+        mode_str = f"Viewport ({vp_mode})" if vp_mode != "RENDERED" else f"Rendered ({eng})"
         col = layout.column(align=True)
         col.label(text=f"Session: {sess.session}")
-        col.label(text=f"Engine: {eng} ({sess.last_sample_count} spp)")
-        col.label(text=f"Last render: {sess.last_render_ms:.0f} ms")
+        col.label(text=f"Mode: {mode_str}")
+        col.label(text=f"Last render: {sess.last_render_ms:.0f} ms ({sess.last_sample_count} spp)")
         layout.separator()
-        auto_label = (
-            "Auto-Sync on Edit: ON" if sess.auto_sync_blender else "Auto-Sync on Edit: OFF"
+        col2 = layout.column(align=True)
+        col2.operator(
+            "wm.gz_toggle_auto_sync",
+            text=f"Auto-Sync on Edit: {'ON' if sess.auto_sync_blender else 'OFF'}",
+            depress=sess.auto_sync_blender,
         )
-        layout.operator("wm.gz_toggle_auto_sync", text=auto_label, depress=sess.auto_sync_blender)
+        col2.operator(
+            "wm.gz_toggle_mirror_viewport",
+            text=f"Mirror Viewport Shading: {'ON' if sess.mirror_viewport_shading else 'OFF'}",
+            depress=sess.mirror_viewport_shading,
+        )
+        if sess.mirror_viewport_shading:
+            col2.operator(
+                "wm.gz_toggle_viewport_overlays",
+                text=f"Include Overlays: {'ON' if sess.include_viewport_overlays else 'OFF'}",
+                depress=sess.include_viewport_overlays,
+            )
+            col2.operator(
+                "wm.gz_toggle_blender_camera",
+                text=f"Follow Free View: {'ON' if sess.use_blender_viewport_camera else 'OFF'}",
+                depress=sess.use_blender_viewport_camera,
+            )
+        layout.separator()
         layout.operator("wm.gz_trigger_rerender", text="Rerender Gazebo Now", icon="RENDER_STILL")
 
 
@@ -158,6 +231,9 @@ class WM_OT_gz_external_renderer(bpy.types.Operator):
 _UI_CLASSES = (
     WM_OT_gz_trigger_rerender,
     WM_OT_gz_toggle_auto_sync,
+    WM_OT_gz_toggle_mirror_viewport,
+    WM_OT_gz_toggle_viewport_overlays,
+    WM_OT_gz_toggle_blender_camera,
     VIEW3D_PT_gz_external_renderer,
     WM_OT_gz_external_renderer,
 )

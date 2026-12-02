@@ -485,6 +485,7 @@ class SceneSynchronizer:
         obj = self.parent_objects.get(parent_entity_id)
         if obj is None:
             obj = bpy.data.objects.new(name=f"gz_ent_{parent_entity_id}", object_data=None)
+            obj.empty_display_size = 0.02
             self.collection.objects.link(obj)
             self.parent_objects[parent_entity_id] = obj
         _apply_pose(obj, parent_pose)
@@ -730,6 +731,7 @@ class SceneSynchronizer:
         # Normalize glTF Y-up -> Gazebo raw orientation once inside the template collection
         # (undoing Blender's automatic Rx(+90 deg) glTF import conversion).
         axis_fix = bpy.data.objects.new(name=f"_axis_fix_{path.stem[:20]}", object_data=None)
+        axis_fix.empty_display_size = 0.02
         axis_fix.rotation_mode = "XYZ"
         axis_fix.rotation_euler = Euler((-math.pi * 0.5, 0.0, 0.0), "XYZ")
         tmpl_coll.objects.link(axis_fix)
@@ -767,6 +769,7 @@ class SceneSynchronizer:
             if tmpl_coll is None:
                 return
             inst = bpy.data.objects.new(name=f"gz_gltf_{sv.visual_id}", object_data=None)
+            inst.empty_display_size = 0.02
             inst.instance_type = "COLLECTION"
             inst.instance_collection = tmpl_coll
             inst.visible_shadow = sv.cast_shadows

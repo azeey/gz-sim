@@ -145,8 +145,11 @@ class BlenderRendererSession:
         self.lighting = LightingManager(self.gz_collection)
         self.sync = SceneSynchronizer(self.gz_collection)
 
-        # Blender-side live edit watcher state (triggers Gazebo rerender on Blender edits)
+        # Blender-side live edit watcher & viewport-shading mirror state
         self.auto_sync_blender = True
+        self.mirror_viewport_shading = show_blender
+        self.include_viewport_overlays = False
+        self.use_blender_viewport_camera = False
         self.blender_edit_debounce_s = 0.45 if show_blender else 0.05
         self._suppress_watch_depth = 0
         self._blender_edit_pending = False
@@ -155,9 +158,11 @@ class BlenderRendererSession:
         self._blender_interaction_until = 0.0
         self._last_settings_poll = 0.0
         self._settings_fingerprint = None
+        self._last_viewport_mode = "RENDERED"
         self._debug_viewport_initialized = False
         self._user_cycles_samples: Optional[int] = None
         self._user_eevee_samples: Optional[int] = None
+        self._user_eevee_vp_samples: Optional[int] = None
         self._user_res_pct: int = 100
         self._handlers_registered = False
 
@@ -282,6 +287,38 @@ class BlenderRendererSession:
         self.last_change_time = time.monotonic()
         print("[gz_blender] Manual rerender triggered from Blender UI", flush=True)
 
+    def _find_view3d_context(self):
+        """Return (window, area, region, space) for the primary 3D Viewport, or None."""
+        wm = getattr(bpy.context, "window_manager", None)
+        if wm is None:
+            return None
+        best = None
+        best_area_px = -1
+        for win in wm.windows:
+            scr = getattr(win, "screen", None)
+            if scr is None:
+                continue
+            for area in scr.areas:
+                if area.type != "VIEW_3D":
+                    continue
+                space = area.spaces.active
+                region = next((r for r in area.regions if r.type == "WINDOW"), None)
+                if space is None or region is None:
+                    continue
+                px = area.width * area.height
+                if px > best_area_px:
+                    best_area_px = px
+                    best = (win, area, region, space)
+        return best
+
+    def active_viewport_shading_mode(self) -> str:
+        if not self.mirror_viewport_shading:
+            return "RENDERED"
+        vp = self._find_view3d_context()
+        if vp is None:
+            return "RENDERED"
+        return vp[3].shading.type
+
     def _capture_settings_fingerprint(self, scene) -> tuple:
         r = scene.render
         vs = scene.view_settings
@@ -321,6 +358,75 @@ class BlenderRendererSession:
                         )
             world_sig = (w.name, tuple(bg_vals))
         vis_sig = tuple((o.name, bool(o.hide_render)) for o in bpy.data.objects)
+
+        vp_sig = None
+        if self.mirror_viewport_shading:
+            vp = self._find_view3d_context()
+            if vp is not None:
+                space = vp[3]
+                sh = space.shading
+                ov = space.overlay
+                ov_sig = (
+                    (
+                        bool(ov.show_overlays),
+                        bool(ov.show_wireframes),
+                        round(ov.wireframe_threshold, 3),
+                        bool(ov.show_face_orientation),
+                        bool(ov.show_floor),
+                        bool(ov.show_axis_x),
+                        bool(ov.show_axis_y),
+                        bool(ov.show_axis_z),
+                        bool(ov.show_outline_selected),
+                        bool(ov.show_extras),
+                    )
+                    if self.include_viewport_overlays
+                    else None
+                )
+                r3d = space.region_3d
+                free_cam_sig = None
+                if self.use_blender_viewport_camera and r3d is not None:
+                    free_cam_sig = (
+                        r3d.view_perspective,
+                        tuple(round(v, 3) for v in r3d.view_location),
+                        tuple(round(v, 4) for v in r3d.view_rotation),
+                        round(r3d.view_distance, 3),
+                    )
+                studio_light = (
+                    sh.studio_light
+                    if (sh.type == "MATERIAL" or (sh.type == "SOLID" and sh.light != "FLAT"))
+                    else None
+                )
+                vp_sig = (
+                    sh.type,
+                    sh.light,
+                    sh.color_type,
+                    sh.wireframe_color_type,
+                    studio_light,
+                    round(sh.studiolight_rotate_z, 3),
+                    round(sh.studiolight_intensity, 3),
+                    round(sh.studiolight_background_alpha, 3),
+                    round(sh.studiolight_background_blur, 3),
+                    bool(sh.show_xray),
+                    bool(sh.show_xray_wireframe),
+                    round(sh.xray_alpha, 3),
+                    round(sh.xray_alpha_wireframe, 3),
+                    bool(sh.show_cavity),
+                    bool(sh.show_shadows),
+                    bool(sh.show_object_outline),
+                    bool(sh.show_backface_culling),
+                    bool(sh.show_specular_highlight),
+                    bool(sh.use_scene_lights),
+                    bool(sh.use_scene_world),
+                    bool(sh.use_scene_lights_render),
+                    bool(sh.use_scene_world_render),
+                    sh.background_type,
+                    tuple(round(x, 3) for x in sh.background_color),
+                    sh.render_pass,
+                    int(e.taa_samples),
+                    ov_sig,
+                    free_cam_sig,
+                )
+
         return (
             r.engine,
             bool(r.film_transparent),
@@ -363,6 +469,7 @@ class BlenderRendererSession:
             cam_sig,
             world_sig,
             vis_sig,
+            vp_sig,
         )
 
     def _sync_from_blender_scene(self, scene) -> None:
@@ -402,6 +509,7 @@ class BlenderRendererSession:
         self.quality_flags = flags
         self._user_cycles_samples = max(1, int(scene.cycles.samples))
         self._user_eevee_samples = max(1, int(scene.eevee.taa_render_samples))
+        self._user_eevee_vp_samples = max(1, int(scene.eevee.taa_samples))
         self._user_res_pct = max(10, min(200, int(scene.render.resolution_percentage)))
 
     def _check_blender_settings_changed(self, scene) -> None:
@@ -413,13 +521,16 @@ class BlenderRendererSession:
         self._last_settings_poll = now
         fp = self._capture_settings_fingerprint(scene)
         if self._settings_fingerprint is not None and fp != self._settings_fingerprint:
+            old_vp = self._settings_fingerprint[-1]
+            new_vp = fp[-1]
             self._settings_fingerprint = fp
             self._sync_from_blender_scene(scene)
-            reason = (
-                self._last_blender_edit_reason
-                if self._blender_edit_pending and self._last_blender_edit_reason
-                else "render settings"
-            )
+            if new_vp != old_vp and new_vp is not None:
+                reason = f"viewport shading: {new_vp[0]}"
+            elif self._blender_edit_pending and self._last_blender_edit_reason:
+                reason = self._last_blender_edit_reason
+            else:
+                reason = "render settings"
             self.notify_blender_edit(reason)
         elif self._settings_fingerprint is None:
             self._settings_fingerprint = fp
@@ -580,8 +691,71 @@ class BlenderRendererSession:
         Blender's UI always displays the user's true target settings (never flickers 2 spp / 55%)."""
         eevee_target, cycles_target = self._target_samples()
         scene.eevee.taa_render_samples = eevee_target
+        if self._user_eevee_vp_samples is not None:
+            scene.eevee.taa_samples = self._user_eevee_vp_samples
         scene.cycles.samples = cycles_target
         scene.render.resolution_percentage = self._user_res_pct
+
+    def _should_use_viewport_opengl(self, scene, vp_ctx) -> bool:
+        """Return True when Gazebo should capture the live Blender 3D Viewport via render.opengl."""
+        if not self.mirror_viewport_shading or vp_ctx is None:
+            return False
+        space = vp_ctx[3]
+        vp_mode = space.shading.type
+        if vp_mode in ("WIREFRAME", "SOLID", "MATERIAL"):
+            return True
+        # In RENDERED + EEVEE, also use render.opengl when overlays or non-COMBINED debug passes are active
+        if vp_mode == "RENDERED" and scene.render.engine == "BLENDER_EEVEE":
+            if self.include_viewport_overlays or space.shading.render_pass != "COMBINED":
+                return True
+        return False
+
+    def _apply_viewport_stage(self, scene, vp_ctx, stage: int) -> tuple[int, bool]:
+        """Configure per-stage samples & scale for Blender 3D Viewport render.opengl capture."""
+        space = vp_ctx[3]
+        vp_mode = space.shading.type
+        base_pct = self._user_res_pct
+
+        # Workbench Wireframe & Solid are real-time (~14-50 ms at 100% res): single crisp pass!
+        if vp_mode in ("WIREFRAME", "SOLID"):
+            scene.render.resolution_percentage = base_pct
+            return 1, False
+
+        # Material Preview & EEVEE viewport render use scene.eevee.taa_samples
+        vp_target = max(
+            1,
+            self._user_eevee_vp_samples
+            if self._user_eevee_vp_samples is not None
+            else int(scene.eevee.taa_samples),
+        )
+        self._user_eevee_vp_samples = vp_target
+        if stage == self.STAGE_INTERACTIVE and vp_target > 4:
+            scene.render.resolution_percentage = max(25, int(round(base_pct * 0.75)))
+            samples = min(4, vp_target)
+            scene.eevee.taa_samples = samples
+            return samples, True
+        scene.render.resolution_percentage = base_pct
+        scene.eevee.taa_samples = vp_target
+        return vp_target, False
+
+    def _render_via_viewport_opengl(self, vp_ctx) -> None:
+        """Capture Blender's active 3D Viewport shading (Wireframe/Solid/Material/EEVEE) into Render Result."""
+        win, area, region, space = vp_ctx
+        r3d = space.region_3d
+        prev_persp = r3d.view_perspective if r3d is not None else None
+        prev_overlays = space.overlay.show_overlays
+        try:
+            if r3d is not None and not self.use_blender_viewport_camera:
+                r3d.view_perspective = "CAMERA"
+            if not self.include_viewport_overlays:
+                space.overlay.show_overlays = False
+            with bpy.context.temp_override(window=win, area=area, region=region, space_data=space):
+                bpy.ops.render.opengl(write_still=False, view_context=True)
+        finally:
+            if r3d is not None and prev_persp is not None and r3d.view_perspective != prev_persp:
+                r3d.view_perspective = prev_persp
+            if space.overlay.show_overlays != prev_overlays:
+                space.overlay.show_overlays = prev_overlays
 
     def _drain_scene_events(self) -> bool:
         """Drain all queued Gazebo scene packets (coalescing transforms). Returns True if dirty."""
@@ -760,6 +934,11 @@ class BlenderRendererSession:
                     # Explicit Gazebo preset toggle resets custom Blender sample override
                     self._user_cycles_samples = None
                     self._user_eevee_samples = None
+                if (old_flags ^ self.quality_flags) & BLENDER_CYCLES:
+                    # Explicit engine switch from Gazebo HUD brings Blender viewport back to RENDERED
+                    vp = self._find_view3d_context()
+                    if vp is not None and vp[3].shading.type != "RENDERED":
+                        vp[3].shading.type = "RENDERED"
                 self._engine_dirty = True
                 changed = True
                 print(
@@ -829,6 +1008,11 @@ class BlenderRendererSession:
         """Run one poll + optional adaptive render tick. Returns True if a frame was rendered."""
         scene = bpy.context.scene
         with self._suppress_watch():
+            was_vp_init = self._debug_viewport_initialized
+            self._sync_debug_viewport()
+            if not was_vp_init and self._debug_viewport_initialized:
+                self._settings_fingerprint = self._capture_settings_fingerprint(scene)
+
             dirty = self._drain_scene_events()
             dirty = self._drain_gui_inputs() or dirty
 
@@ -840,15 +1024,20 @@ class BlenderRendererSession:
                 self._settings_fingerprint = self._capture_settings_fingerprint(scene)
 
         # Detect live user edits made directly inside Blender's UI (objects, lights, materials,
-        # render/color settings) and debounce so we never stall mid-drag.
+        # viewport shading/overlays, render/color settings) and debounce so we never stall mid-drag.
         self._check_blender_settings_changed(scene)
 
         now = time.monotonic()
         ui_busy = self.show_blender and (now < self._blender_interaction_until)
+        edit_debounce = (
+            0.08
+            if self._last_blender_edit_reason.startswith("viewport shading:")
+            else self.blender_edit_debounce_s
+        )
         if (
             self._blender_edit_pending
             and not ui_busy
-            and (now - self._last_blender_edit_time) >= self.blender_edit_debounce_s
+            and (now - self._last_blender_edit_time) >= edit_debounce
         ):
             reason = self._last_blender_edit_reason or "scene edit"
             self._blender_edit_pending = False
@@ -908,6 +1097,11 @@ class BlenderRendererSession:
         if not should_render:
             return False
 
+        vp_ctx = self._find_view3d_context() if self.mirror_viewport_shading else None
+        use_vp_opengl = self._should_use_viewport_opengl(scene, vp_ctx)
+        vp_mode = vp_ctx[3].shading.type if vp_ctx is not None else "RENDERED"
+        self._last_viewport_mode = vp_mode
+
         # In headless automated screenshot mode, wait briefly for the entire Gazebo snapshot
         # (all visuals, lights, streamed textures/meshes) to finish arriving before final capture.
         # Also handle continuously animated worlds by advancing after a few snapshot frames.
@@ -918,13 +1112,23 @@ class BlenderRendererSession:
             if settled_or_animated:
                 stage_to_render = (
                     self.STAGE_PHOTOREAL
-                    if (scene.render.engine == "CYCLES")
+                    if (not use_vp_opengl and scene.render.engine == "CYCLES")
                     else self.STAGE_SETTLED
                 )
                 self.stage = stage_to_render
 
         with self._suppress_watch():
-            sample_count, refining = self._apply_engine_and_stage(scene, stage_to_render)
+            if self._engine_dirty:
+                self._apply_engine_flags(scene)
+                self._engine_dirty = False
+            if self._world_dirty:
+                self.lighting.apply_world(scene, self.quality_flags)
+                self._world_dirty = False
+
+            if use_vp_opengl:
+                sample_count, refining = self._apply_viewport_stage(scene, vp_ctx, stage_to_render)
+            else:
+                sample_count, refining = self._apply_engine_and_stage(scene, stage_to_render)
             render_pct = scene.render.resolution_percentage
 
             # Ensure TARGA_RAW RGBA output format for zero-copy IOSurface blit without overwriting
@@ -935,7 +1139,10 @@ class BlenderRendererSession:
 
             t0 = time.perf_counter()
             with _suppress_stdout(not self.verbose):
-                bpy.ops.render.render(write_still=False)
+                if use_vp_opengl:
+                    self._render_via_viewport_opengl(vp_ctx)
+                else:
+                    bpy.ops.render.render(write_still=False)
                 bpy.data.images["Render Result"].save_render(self.tga_path)
             t1 = time.perf_counter()
             render_ms = (t1 - t0) * 1000.0
@@ -965,14 +1172,12 @@ class BlenderRendererSession:
         if self.received_snapshot:
             self.snapshot_frames_rendered += 1
 
-        self._sync_debug_viewport()
-
         # Advance refinement state machine (unless new inputs already queued mid-render!)
         if self.bridge.has_pending() or self._blender_edit_pending:
             self.stage = self.STAGE_INTERACTIVE
             self.last_change_time = time.monotonic()
         else:
-            use_cycles = scene.render.engine == "CYCLES"
+            use_cycles = (not use_vp_opengl) and (scene.render.engine == "CYCLES")
             if stage_to_render == self.STAGE_INTERACTIVE:
                 self.stage = self.STAGE_INTERACTIVE if refining else self.STAGE_DONE
             elif stage_to_render == self.STAGE_SETTLED:
@@ -982,8 +1187,13 @@ class BlenderRendererSession:
             else:
                 self.stage = self.STAGE_DONE
 
-        if self.verbose or stage_to_render in (self.STAGE_SETTLED, self.STAGE_PHOTOREAL):
-            eng = "Cycles" if (scene.render.engine == "CYCLES") else "EEVEE"
+        if self.verbose or stage_to_render in (self.STAGE_SETTLED, self.STAGE_PHOTOREAL) or (
+            use_vp_opengl and not refining
+        ):
+            if use_vp_opengl:
+                eng = f"Viewport:{vp_mode}"
+            else:
+                eng = "Cycles" if (scene.render.engine == "CYCLES") else "EEVEE"
             print(
                 f"[gz_blender] Frame #{self.total_frames} ({eng} {sample_count} spp, "
                 f"scale={render_pct}%, {render_ms:.1f} ms, "
