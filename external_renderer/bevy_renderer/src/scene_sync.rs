@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::f32::consts::FRAC_PI_2;
+use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_2};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -93,6 +93,20 @@ pub fn spawn_world_root_system(mut commands: Commands, mut sync: ResMut<SceneSyn
         ))
         .id();
     sync.world_root = Some(root);
+}
+
+/// Inner cone half-angle to give Bevy so that a spot light fades where SDF says it does.
+///
+/// SDF fades a spot light linearly in cos(angle) between its inner and outer cones
+/// (`<falloff>` 1.0, the way Ogre renders it). Bevy squares that ramp, which roughly
+/// halves the light across the fade. Shrinking the ramp by 1/sqrt(2) makes both
+/// reach half intensity at the same angle, so the cone edge stays where SDF puts it.
+fn spot_inner_angle_for_linear_falloff(inner: f32, outer: f32) -> f32 {
+    let (cos_inner, cos_outer) = (inner.cos(), outer.cos());
+    (cos_outer + FRAC_1_SQRT_2 * (cos_inner - cos_outer))
+        .clamp(-1.0, 1.0)
+        .acos()
+        .clamp(0.0, outer)
 }
 
 fn pose_to_transform(p: &PoseWire) -> Transform {
@@ -270,10 +284,21 @@ pub fn process_scene_events_system(
                     };
                     if env_path != quality.env_map_path {
                         quality.env_map_path = env_path.clone();
-                        quality.env_map_cubemap = env_path
+                        quality.env_map_cubemap = None;
+                        quality.env_sky_cubemap = None;
+                        quality.env_sun = None;
+                        quality.env_sky = None;
+                        if let Some(env) = env_path
                             .as_deref()
-                            .and_then(|p| crate::env_map::load_equirect_hdr_as_cubemap(p, 256))
-                            .map(|img| images.add(img));
+                            .and_then(|p| crate::env_map::load_environment(p, 256))
+                        {
+                            let ibl = images.add(env.ibl_cubemap);
+                            quality.env_sky_cubemap =
+                                Some(env.sky_cubemap.map_or_else(|| ibl.clone(), |s| images.add(s)));
+                            quality.env_map_cubemap = Some(ibl);
+                            quality.env_sun = env.sun;
+                            quality.env_sky = Some(env.sky);
+                        }
                         quality.env_map_dirty = true;
                     }
                     quality.env_map_intensity = quality.sky_intensity;
@@ -685,30 +710,37 @@ pub fn process_scene_events_system(
 
                     let ent = match lw.light_type {
                         0 => {
-                            // Directional light (SDF intensity ~1.0 -> ~10,000 lux daylight)
+                            // Directional light: with Exposure::BLENDER (EV100 = 9.7) a value of
+                            // 998 lux renders like 1 W/m^2 in Cycles, whose SUN strength is
+                            // intensity * 3.0 W/m^2.
+                            let illuminance = (lw.intensity.max(0.05) * 3000.0).min(100_000.0);
                             commands
                                 .spawn((
                                     DirectionalLight {
                                         color,
-                                        illuminance: (lw.intensity.max(0.05) * 8000.0).min(100_000.0),
+                                        illuminance,
                                         shadow_maps_enabled: use_shadows,
                                         contact_shadows_enabled: false,
-                                        soft_shadow_size: if use_pcss { Some(1.5) } else { None },
                                         ..default()
                                     },
                                     light_tf,
                                     meta,
+                                    // Soft shadows are derived from the disc in sun_shadows.rs.
+                                    crate::sun_shadows::SunDisc {
+                                        angular_diameter: None,
+                                        illuminance,
+                                    },
                                 ))
                                 .id()
                         }
                         1 => {
-                            // Point light (SDF intensity -> lumens)
+                            // Point light (matches Blender Cycles POINT energy = intensity * 60 W at EV100=9.7)
                             let range = lw.range.clamp(1.0, 200.0);
                             commands
                                 .spawn((
                                     PointLight {
                                         color,
-                                        intensity: lw.intensity.max(0.1) * 15_000.0,
+                                        intensity: lw.intensity.max(0.1) * 60_000.0,
                                         range,
                                         radius: 0.35,
                                         shadow_maps_enabled: use_shadows,
@@ -722,15 +754,19 @@ pub fn process_scene_events_system(
                                 .id()
                         }
                         2 => {
-                            // Spot light (wide physical radius enables soft PCSS penumbra under TAA)
+                            // Spot light (matches Blender Cycles SPOT energy = intensity * 30 W at EV100=9.7;
+                            // wide physical radius enables soft PCSS penumbra under TAA)
                             let range = lw.range.clamp(1.0, 200.0);
                             let outer = (lw.outer_angle * 0.5).clamp(0.05, FRAC_PI_2 - 0.02);
-                            let inner = (lw.inner_angle * 0.5).clamp(0.01, outer);
+                            let inner = spot_inner_angle_for_linear_falloff(
+                                (lw.inner_angle * 0.5).clamp(0.01, outer),
+                                outer,
+                            );
                             commands
                                 .spawn((
                                     SpotLight {
                                         color,
-                                        intensity: lw.intensity.max(0.1) * 25_000.0,
+                                        intensity: lw.intensity.max(0.1) * 30_000.0,
                                         range,
                                         radius: 0.70,
                                         inner_angle: inner,

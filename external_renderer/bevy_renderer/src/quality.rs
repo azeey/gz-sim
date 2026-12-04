@@ -1,11 +1,12 @@
 use bevy::anti_alias::taa::TemporalAntiAliasing;
-use bevy::camera::Hdr;
+use bevy::camera::{Exposure, Hdr};
 use bevy::core_pipeline::prepass::{DepthPrepass, MotionVectorPrepass, NormalPrepass};
 use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::light::atmosphere::ScatteringMedium;
 use bevy::light::{
     Atmosphere, AtmosphereEnvironmentMapLight, DirectionalLight, EnvironmentMapLight,
-    GeneratedEnvironmentMapLight, GlobalAmbientLight, PointLight, ShadowFilteringMethod, SpotLight,
+    GeneratedEnvironmentMapLight, GlobalAmbientLight, PointLight, ShadowFilteringMethod, Skybox,
+    SpotLight,
 };
 use bevy::pbr::{
     AtmosphereSettings, ScreenSpaceAmbientOcclusion, ScreenSpaceAmbientOcclusionQualityLevel,
@@ -15,11 +16,22 @@ use bevy::prelude::*;
 use bevy::render::camera::{MipBias, TemporalJitter};
 use bevy::render::view::Msaa;
 
+use std::sync::Arc;
+
 use crate::camera_control::MainViewportCamera;
+use crate::env_map::{ExtractedSun, SkyEquirect, gz_to_bevy_dir};
+use crate::sun_shadows::SunDisc;
 use crate::protocol::{
     QUALITY_AGX, QUALITY_BLOOM, QUALITY_DEFAULT, QUALITY_IBL, QUALITY_MSAA, QUALITY_SHADOWS,
     QUALITY_SSAO,
 };
+
+/// Reach of screen-space ambient occlusion in metres (Bevy's default).
+pub const SSAO_RADIUS: f32 = 0.7285;
+
+/// Marks the directional light synthesized from the sun found in the HDR environment map.
+#[derive(Component)]
+pub struct EnvironmentSunLight;
 
 #[derive(Resource)]
 pub struct QualityState {
@@ -28,12 +40,21 @@ pub struct QualityState {
     pub world_has_sky: bool,
     pub sky_intensity: f32,
     pub env_map_path: Option<String>,
+    /// Cubemap used for image-based lighting (sun removed).
     pub env_map_cubemap: Option<Handle<Image>>,
+    /// Cubemap shown as the visible skybox (sun kept).
+    pub env_sky_cubemap: Option<Handle<Image>>,
+    /// Sun split off from the environment map, lit as a shadow-casting directional light.
+    pub env_sun: Option<ExtractedSun>,
+    pub env_sun_entity: Option<Entity>,
+    /// Sun-free sky radiance for the global illumination baker.
+    pub env_sky: Option<Arc<SkyEquirect>>,
     pub env_map_intensity: f32,
     pub env_map_dirty: bool,
     pub env_map_active: bool,
     pub ambient_color: Color,
     pub ambient_brightness: f32,
+    pub exposure_ev: f32,
     pub atmosphere_entity: Option<Entity>,
     pub scattering_medium: Option<Handle<ScatteringMedium>>,
 }
@@ -47,11 +68,16 @@ impl Default for QualityState {
             sky_intensity: 1.0,
             env_map_path: None,
             env_map_cubemap: None,
+            env_sky_cubemap: None,
+            env_sun: None,
+            env_sun_entity: None,
+            env_sky: None,
             env_map_intensity: 350.0,
             env_map_dirty: false,
             env_map_active: false,
             ambient_color: Color::srgb(0.4, 0.4, 0.4),
             ambient_brightness: 260.0,
+            exposure_ev: Exposure::BLENDER.ev100,
             atmosphere_entity: None,
             scattering_medium: None,
         }
@@ -67,6 +93,7 @@ pub fn apply_quality_settings_system(
     mut dir_lights: Query<(&mut DirectionalLight, &crate::scene_sync::SdfLightMeta)>,
     mut point_lights: Query<(&mut PointLight, &crate::scene_sync::SdfLightMeta)>,
     mut spot_lights: Query<(&mut SpotLight, &crate::scene_sync::SdfLightMeta)>,
+    gi: Res<crate::gi_bake::GiBakeState>,
 ) {
     if !quality.dirty {
         return;
@@ -98,15 +125,28 @@ pub fn apply_quality_settings_system(
         if quality.env_map_dirty || !quality.env_map_active {
             if let Some(ref cubemap) = quality.env_map_cubemap {
                 // Remove any prior generated EnvironmentMapLight so Bevy re-filters the new cubemap
-                commands
-                    .entity(cam_entity)
-                    .remove::<EnvironmentMapLight>()
+                let mut ecmd = commands.entity(cam_entity);
+                ecmd.remove::<EnvironmentMapLight>()
                     .insert(GeneratedEnvironmentMapLight {
                         environment_map: cubemap.clone(),
                         intensity: quality.env_map_intensity.max(1.0),
                         rotation: Quat::IDENTITY,
                         affects_lightmapped_mesh_diffuse: true,
                     });
+                if quality.world_has_sky {
+                    // The visible sky keeps its sun disc; only the lighting copy has it removed.
+                    let sky_image = quality
+                        .env_sky_cubemap
+                        .clone()
+                        .unwrap_or_else(|| cubemap.clone());
+                    ecmd.insert(Skybox {
+                        image: Some(sky_image),
+                        brightness: quality.env_map_intensity.max(1.0),
+                        rotation: Quat::IDENTITY,
+                    });
+                } else {
+                    ecmd.remove::<Skybox>();
+                }
                 quality.env_map_dirty = false;
                 quality.env_map_active = true;
             }
@@ -116,7 +156,8 @@ pub fn apply_quality_settings_system(
             commands
                 .entity(cam_entity)
                 .remove::<GeneratedEnvironmentMapLight>()
-                .remove::<EnvironmentMapLight>();
+                .remove::<EnvironmentMapLight>()
+                .remove::<Skybox>();
             quality.env_map_active = false;
         }
         let medium = quality
@@ -143,8 +184,54 @@ pub fn apply_quality_settings_system(
             .remove::<AtmosphereSettings>()
             .remove::<AtmosphereEnvironmentMapLight>()
             .remove::<GeneratedEnvironmentMapLight>()
-            .remove::<EnvironmentMapLight>();
+            .remove::<EnvironmentMapLight>()
+            .remove::<Skybox>();
         quality.env_map_active = false;
+    }
+
+    // Sun split off from the HDR environment: light it analytically so it casts shadows.
+    // Left inside the environment map it would light every surface with no occlusion.
+    if let Some(ent) = quality.env_sun_entity.take() {
+        commands.entity(ent).despawn();
+    }
+    if use_ibl && has_env_probe {
+        if let Some(sun) = quality.env_sun.clone() {
+            let irradiance = sun.irradiance * quality.env_map_intensity.max(1.0);
+            let peak = irradiance.max_element().max(1e-6);
+            let light_dir = -gz_to_bevy_dir(sun.dir_to_sun_gz);
+            let up = if light_dir.y.abs() > 0.98 {
+                Vec3::Z
+            } else {
+                Vec3::Y
+            };
+            let ent = commands
+                .spawn((
+                    DirectionalLight {
+                        color: Color::linear_rgb(
+                            irradiance.x / peak,
+                            irradiance.y / peak,
+                            irradiance.z / peak,
+                        ),
+                        illuminance: peak,
+                        shadow_maps_enabled: use_shadows,
+                        contact_shadows_enabled: false,
+                        ..default()
+                    },
+                    Transform::IDENTITY.looking_to(light_dir, up),
+                    crate::scene_sync::SdfLightMeta { cast_shadows: true },
+                    EnvironmentSunLight,
+                    // The size of the bright region in the map is the size of its sun.
+                    SunDisc {
+                        angular_diameter: Some(
+                            (2.0 * (sun.solid_angle / std::f32::consts::PI).max(0.0).sqrt())
+                                .clamp(0.25f32.to_radians(), 5.0f32.to_radians()),
+                        ),
+                        illuminance: peak,
+                    },
+                ))
+                .id();
+            quality.env_sun_entity = Some(ent);
+        }
     }
 
     // Shadow filtering:
@@ -156,9 +243,12 @@ pub fn apply_quality_settings_system(
         ShadowFilteringMethod::Gaussian
     });
 
-    // HDR + Tonemapping
+    // HDR + Exposure + Tonemapping
     commands.entity(cam_entity).insert((
         Hdr,
+        Exposure {
+            ev100: quality.exposure_ev,
+        },
         if use_agx {
             Tonemapping::AgX
         } else {
@@ -186,6 +276,7 @@ pub fn apply_quality_settings_system(
             ScreenSpaceAmbientOcclusion {
                 quality_level: ScreenSpaceAmbientOcclusionQualityLevel::High,
                 constant_object_thickness: 0.25,
+                radius: gi.ambient_occlusion_radius(SSAO_RADIUS),
             },
             TemporalAntiAliasing::default(),
         ));
@@ -202,10 +293,12 @@ pub fn apply_quality_settings_system(
             .insert(if use_msaa { Msaa::Sample4 } else { Msaa::Off });
     }
 
-    // Ambient light (keep low when HDR probe or sky IBL is active for rich contrast)
+    // Ambient light: the SDF <ambient> term is a stand-in for missing indirect light, so it is
+    // dropped once an HDR environment supplies that light (a flat, unoccluded term would
+    // otherwise lift every shadow).
     ambient.color = quality.ambient_color;
     ambient.brightness = if use_ibl && has_env_probe {
-        quality.ambient_brightness * 0.15
+        0.0
     } else if use_ibl && quality.world_has_sky {
         quality.ambient_brightness * 0.28
     } else {
@@ -218,7 +311,6 @@ pub fn apply_quality_settings_system(
         let on = use_shadows && meta.cast_shadows;
         l.shadow_maps_enabled = on;
         l.contact_shadows_enabled = false;
-        l.soft_shadow_size = if on && use_ssao { Some(1.5) } else { None };
     }
     for (mut l, meta) in &mut point_lights {
         let on = use_shadows && meta.cast_shadows;

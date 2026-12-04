@@ -30,6 +30,19 @@ def _parse_args() -> argparse.Namespace:
     else:
         argv = []
 
+    # Pull --camera-pose values before argparse: ExternalRendererGui round-trips
+    # orientation through a quaternion and can emit negative scientific notation
+    # (e.g. -1.2e-17), which Python's argparse mistakes for a CLI flag.
+    camera_pose: list[float] | None = None
+    if "--camera-pose" in argv:
+        idx = argv.index("--camera-pose")
+        if idx + 6 < len(argv):
+            try:
+                camera_pose = [float(x) for x in argv[idx + 1 : idx + 7]]
+                argv = argv[:idx] + argv[idx + 7 :]
+            except ValueError:
+                pass
+
     p = argparse.ArgumentParser(description="Gazebo External Renderer (Blender 5.0 Metal)")
     p.add_argument("--session", default="default")
     p.add_argument("--endpoint", default="tcp/127.0.0.1:17447")
@@ -44,7 +57,10 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--screenshot-after-frames", type=int, default=1)
     p.add_argument("--save-blend", default=None)
     p.add_argument("--verbose", action="store_true")
-    return p.parse_args(argv)
+    args = p.parse_args(argv)
+    if camera_pose is not None:
+        args.camera_pose = camera_pose
+    return args
 
 
 _ACTIVE_SESSION: BlenderRendererSession | None = None

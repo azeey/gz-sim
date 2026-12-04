@@ -290,6 +290,7 @@ impl ExternalSwapchain {
                             height: h,
                             depth: 1,
                         },
+                        None,
                     )
                 };
 
@@ -315,7 +316,11 @@ impl ExternalSwapchain {
                 };
 
                 let wgpu_tex = unsafe {
-                    wgpu_dev.create_texture_from_hal::<wgpu_hal::api::Metal>(hal_tex, &desc)
+                    wgpu_dev.create_texture_from_hal::<wgpu_hal::api::Metal>(
+                        hal_tex,
+                        &desc,
+                        wgpu::TextureUses::UNINITIALIZED,
+                    )
                 };
                 let wgpu_view = wgpu_tex.create_view(&wgpu::TextureViewDescriptor::default());
                 let manual_view = ManualTextureView {
@@ -361,6 +366,7 @@ impl ExternalSwapchain {
 /// Extracted from Main World -> Render World each frame so RenderGraphSystems::Finish
 /// knows which slot was rendered and publishes FrameReady after GPU completion.
 #[derive(Resource, Clone, ExtractResource)]
+#[extract_app(RenderApp)]
 pub struct ActiveFrameTarget {
     pub shared: Arc<SwapchainSharedState>,
     pub generation: u32,

@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
 use bevy::camera::{RenderTarget, ShadowLodOrigin};
+use bevy::pbr::{ScreenSpaceTransmission, ScreenSpaceTransmissionQuality};
 use bevy::prelude::*;
 use crossbeam_channel::Receiver;
 
@@ -140,6 +141,10 @@ pub fn spawn_viewport_camera_system(mut commands: Commands, cam_state: Res<Orbit
         MainViewportCamera,
         ShadowLodOrigin,
         Camera3d::default(),
+        ScreenSpaceTransmission {
+            steps: 1,
+            quality: ScreenSpaceTransmissionQuality::High,
+        },
         Camera {
             order: 0,
             ..default()

@@ -1,10 +1,13 @@
 mod camera_control;
 mod env_map;
+mod gi_bake;
 mod mipmap;
 mod protocol;
 mod quality;
 mod scene_sync;
+mod sun_shadows;
 mod swapchain;
+mod tonemap_lut;
 mod zenoh_ffi;
 
 use std::path::PathBuf;
@@ -50,6 +53,26 @@ struct CliArgs {
     exit_after_screenshot: bool,
     camera_pose_override: Option<[f32; 6]>, // x y z roll pitch yaw (Gazebo coords)
     camera_hfov: f32,
+    exposure_ev: Option<f32>,
+    /// Bake diffuse global illumination (occluded sky light and bounced light).
+    gi: bool,
+    /// Overrides the preset's bloom setting when given.
+    bloom: Option<bool>,
+    /// `.cube` lookup table replacing Bevy's AgX display transform table.
+    tonemap_lut: Option<PathBuf>,
+    /// Angular diameter of directional lights in degrees (sets how soft their shadows are).
+    sun_angular_diameter_deg: f32,
+    /// Shadow-casting samples per directional light (1 = filtered shadow map only).
+    sun_shadow_samples: u32,
+}
+
+/// Parse an on/off style switch; anything unrecognized keeps `default`.
+fn parse_switch(value: &str, default: bool) -> bool {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" | "yes" | "baked" => true,
+        "0" | "off" | "false" | "no" | "none" => false,
+        _ => default,
+    }
 }
 
 fn parse_args() -> CliArgs {
@@ -67,6 +90,25 @@ fn parse_args() -> CliArgs {
         exit_after_screenshot: false,
         camera_pose_override: None,
         camera_hfov: 1.0472,
+        exposure_ev: std::env::var("GZ_BEVY_EXPOSURE_EV")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok()),
+        gi: std::env::var("GZ_BEVY_GI")
+            .map(|v| parse_switch(&v, true))
+            .unwrap_or(true),
+        bloom: None,
+        tonemap_lut: std::env::var("GZ_BEVY_TONEMAP_LUT")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from),
+        sun_angular_diameter_deg: std::env::var("GZ_BEVY_SUN_ANGULAR_DIAMETER")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .unwrap_or(sun_shadows::SOLAR_ANGULAR_DIAMETER_DEG),
+        sun_shadow_samples: std::env::var("GZ_BEVY_SUN_SHADOW_SAMPLES")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(1),
     };
 
     let argv: Vec<String> = std::env::args().collect();
@@ -131,10 +173,43 @@ fn parse_args() -> CliArgs {
                 args.camera_hfov = argv[i + 1].parse().unwrap_or(1.0472);
                 i += 2;
             }
+            "--exposure-ev" if i + 1 < argv.len() => {
+                args.exposure_ev = argv[i + 1].parse().ok();
+                i += 2;
+            }
+            "--gi" if i + 1 < argv.len() => {
+                args.gi = parse_switch(&argv[i + 1], args.gi);
+                i += 2;
+            }
+            "--bloom" if i + 1 < argv.len() => {
+                args.bloom = Some(parse_switch(&argv[i + 1], true));
+                i += 2;
+            }
+            "--sun-angular-diameter" if i + 1 < argv.len() => {
+                if let Ok(deg) = argv[i + 1].parse::<f32>() {
+                    args.sun_angular_diameter_deg = deg;
+                }
+                i += 2;
+            }
+            "--sun-shadow-samples" if i + 1 < argv.len() => {
+                if let Ok(n) = argv[i + 1].parse::<u32>() {
+                    args.sun_shadow_samples = n;
+                }
+                i += 2;
+            }
+            "--tonemap-lut" if i + 1 < argv.len() => {
+                args.tonemap_lut = Some(PathBuf::from(&argv[i + 1])).filter(|p| !p.as_os_str().is_empty());
+                i += 2;
+            }
             _ => {
                 i += 1;
             }
         }
+    }
+    match args.bloom {
+        Some(true) => args.quality_flags |= QUALITY_BLOOM,
+        Some(false) => args.quality_flags &= !QUALITY_BLOOM,
+        None => {}
     }
     args
 }
@@ -153,6 +228,7 @@ fn auto_screenshot_system(
     mut cfg: ResMut<AutoScreenshotConfig>,
     swapchain: Res<ExternalSwapchain>,
     sync: Res<SceneSyncState>,
+    gi: Res<gi_bake::GiBakeState>,
     mut exit_writer: MessageWriter<AppExit>,
 ) {
     let Some(out_path) = cfg.output.clone() else {
@@ -161,6 +237,11 @@ fn auto_screenshot_system(
     let cur_frame = swapchain.shared.frame_counter.load(Ordering::Acquire);
 
     if cfg.wait_for_snapshot && !sync.received_snapshot {
+        return;
+    }
+    // Count frames only once the baked lighting matches the scene on screen.
+    if !cfg.requested && !gi.settled() {
+        cfg.snapshot_frame = None;
         return;
     }
     if cfg.snapshot_frame.is_none() {
@@ -327,6 +408,9 @@ fn main() {
 
     let mut quality = QualityState::default();
     quality.flags = args.quality_flags;
+    if let Some(ev) = args.exposure_ev {
+        quality.exposure_ev = ev;
+    }
     if args.standalone_demo {
         quality.world_has_sky = true;
     }
@@ -369,6 +453,14 @@ fn main() {
     })
     .insert_resource(cam_state)
     .insert_resource(quality)
+    .insert_resource(gi_bake::GiBakeState::new(args.gi))
+    .insert_resource(tonemap_lut::TonemapLutConfig {
+        path: args.tonemap_lut.clone(),
+    })
+    .insert_resource(sun_shadows::SunShadowSettings {
+        angular_diameter: args.sun_angular_diameter_deg.clamp(0.05, 20.0).to_radians(),
+        samples: args.sun_shadow_samples.max(1),
+    })
     .insert_resource(SceneSyncState::new(scene_sub, scene_rx, snapshot_pub))
     .insert_resource(GuiInputChannel {
         _input_sub: input_sub,
@@ -388,7 +480,10 @@ fn main() {
     })
     .add_systems(
         Startup,
-        (spawn_world_root_system, spawn_viewport_camera_system).chain(),
+        (
+            (spawn_world_root_system, spawn_viewport_camera_system).chain(),
+            tonemap_lut::install_tonemap_lut_system,
+        ),
     )
     .add_systems(
         Update,
@@ -396,6 +491,9 @@ fn main() {
             process_scene_events_system,
             process_gui_input_system,
             apply_quality_settings_system,
+            sun_shadows::sun_shadow_system,
+            gi_bake::gi_bake_system,
+            gi_bake::sync_ambient_occlusion_radius_system,
             update_viewport_camera_system,
             auto_screenshot_system,
         )
