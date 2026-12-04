@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_2};
+use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -15,13 +15,14 @@ use crossbeam_channel::Receiver;
 use crate::camera_control::OrbitCameraState;
 use crate::protocol::{
     DespawnEntityWire, LightUpsertWire, MSG_CLEAR_WORLD, MSG_DESPAWN_ENTITY, MSG_LIGHT_UPSERT,
-    MSG_MESH_DATA, MSG_SNAPSHOT_REQUEST, MSG_SPAWN_VISUAL, MSG_TEXTURE_DATA, MSG_TRANSFORM_BATCH,
-    MSG_WORLD_CONFIG, MeshDataWire, PbrMaterialWire, PoseWire, QUALITY_SHADOWS, QUALITY_SSAO,
-    SnapshotRequestWire, SpawnVisualWire, TextureDataWire, TransformBatchHeaderWire,
-    TransformItemWire, WorldConfigWire, encode_packet, parse_header, read_f32_vec, read_pod,
-    read_u32_vec,
+    MSG_MESH_DATA, MSG_SENSOR_UPSERT, MSG_SNAPSHOT_REQUEST, MSG_SPAWN_VISUAL, MSG_TEXTURE_DATA,
+    MSG_TRANSFORM_BATCH, MSG_WORLD_CONFIG, MeshDataWire, PbrMaterialWire, PoseWire,
+    QUALITY_SHADOWS, QUALITY_SSAO, SensorUpsertWire, SnapshotRequestWire, SpawnVisualWire,
+    TextureDataWire, TransformBatchHeaderWire, TransformItemWire, WORLD_CFG_NO_DEFAULT_IBL,
+    WorldConfigWire, encode_packet, parse_header, read_f32_vec, read_pod, read_u32_vec,
 };
-use crate::quality::QualityState;
+use crate::quality::{EnvMapOverride, QualityState};
+use crate::sensors::SensorManager;
 use crate::swapchain::ExternalSwapchain;
 use crate::zenoh_ffi::{ReceivedSample, ZenohPublisher, ZenohSubscriber};
 
@@ -44,6 +45,8 @@ pub struct SceneSyncState {
     pub world_root: Option<Entity>,
     pub shm_sample_count: u64,
     pub raw_sample_count: u64,
+    /// Monotonically incremented whenever visuals or transforms change.
+    pub geometry_version: u64,
 
     /// Gazebo entity_id -> Bevy parent entity (receives TransformBatch updates)
     pub parent_entities: HashMap<u64, Entity>,
@@ -74,12 +77,17 @@ impl SceneSyncState {
             world_root: None,
             shm_sample_count: 0,
             raw_sample_count: 0,
+            geometry_version: 0,
             parent_entities: HashMap::new(),
             visual_entities: HashMap::new(),
             light_entities: HashMap::new(),
             streamed_meshes: HashMap::new(),
             streamed_textures: HashMap::new(),
         }
+    }
+
+    pub fn has_pending_events(&self) -> bool {
+        self.scene_rx.as_ref().is_some_and(|rx| !rx.is_empty())
     }
 }
 
@@ -107,6 +115,40 @@ fn spot_inner_angle_for_linear_falloff(inner: f32, outer: f32) -> f32 {
         .clamp(-1.0, 1.0)
         .acos()
         .clamp(0.0, outer)
+}
+
+/// Convert SDF point/spot light parameters (`intensity`, `range`, and Ogre-style polynomial
+/// `<attenuation>` `c`, `l`, `q`) into Bevy luminous power (lumens) calibrated for
+/// `Exposure::BLENDER` (EV100 = 9.7, ~998.1 lux per unit post-exposure irradiance).
+///
+/// - Physically authored inverse-square lights (`c ≈ 0, l ≈ 0, q ≈ 1`) preserve the exact
+///   Blender-Cycles-matched scaling (`60_000 lm` point / `30_000 lm` spot per unit intensity).
+/// - Classic SDF polynomial attenuation (`c > 0` or `l > 0`, or non-unit `q`) is matched to
+///   Ogre2's irradiance at the light's characteristic working distance `d_ref = 0.30 * range`.
+fn sdf_local_light_lumens(
+    is_point: bool,
+    intensity: f32,
+    range: f32,
+    atten_c: f32,
+    atten_l: f32,
+    atten_q: f32,
+) -> f32 {
+    const BLENDER_EV_LUX: f32 = 998.1;
+    let c = atten_c.max(0.0);
+    let l = atten_l.max(0.0);
+    let q = atten_q.max(0.0);
+    let is_pure_inv_sq = c < 1e-4 && l < 1e-4 && (q - 1.0).abs() < 0.05;
+    let is_uninitialized = c < 1e-6 && l < 1e-6 && q < 1e-6;
+    if is_pure_inv_sq || is_uninitialized {
+        let base = if is_point { 60_000.0 } else { 30_000.0 };
+        return intensity.max(0.1) * base;
+    }
+
+    let d_ref = (range * 0.30).clamp(0.5, 12.0);
+    let denom = (c + l * d_ref + q * d_ref * d_ref).max(1e-4);
+    let ogre_irrad_at_ref = intensity.max(0.05) / denom;
+    let lumens = 4.0 * PI * BLENDER_EV_LUX * (d_ref * d_ref) * ogre_irrad_at_ref;
+    lumens.clamp(200.0, 5_000_000.0)
 }
 
 fn pose_to_transform(p: &PoseWire) -> Transform {
@@ -201,6 +243,7 @@ fn build_standard_material(
 pub fn process_scene_events_system(
     mut commands: Commands,
     mut sync: ResMut<SceneSyncState>,
+    mut sensor_mgr: ResMut<SensorManager>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
@@ -246,6 +289,7 @@ pub fn process_scene_events_system(
 
         match hdr.msg_type {
             MSG_CLEAR_WORLD => {
+                sync.geometry_version = sync.geometry_version.wrapping_add(1);
                 for (_, e) in sync.parent_entities.drain() {
                     commands.entity(e).despawn();
                 }
@@ -253,21 +297,27 @@ pub fn process_scene_events_system(
                 for (_, e) in sync.light_entities.drain() {
                     commands.entity(e).despawn();
                 }
+                sensor_mgr.clear_all(&mut commands);
                 info!("Cleared scene entities for fresh Gazebo snapshot");
             }
             MSG_WORLD_CONFIG => {
                 if let Some((cfg, off)) = read_pod::<WorldConfigWire>(payload, 0) {
                     sync.received_snapshot = true;
-                    clear_color.0 = Color::srgba(
+                    clear_color.0 = Color::linear_rgba(
                         cfg.background[0],
                         cfg.background[1],
                         cfg.background[2],
                         1.0,
                     );
-                    let amb_lum = (cfg.ambient[0] + cfg.ambient[1] + cfg.ambient[2]) / 3.0;
-                    quality.ambient_color =
-                        Color::srgb(cfg.ambient[0], cfg.ambient[1], cfg.ambient[2]);
-                    quality.ambient_brightness = (amb_lum * 600.0).clamp(20.0, 900.0);
+                    quality.ambient_color = Color::linear_rgb(
+                        cfg.ambient[0].max(0.0),
+                        cfg.ambient[1].max(0.0),
+                        cfg.ambient[2].max(0.0),
+                    );
+                    // Fallback flat ambient when IBL is disabled: linear color without double-gamma,
+                    // kept modest (~0.28x exposure) because Bevy's GlobalAmbientLight also drives
+                    // grazing specular Fresnel on smooth surfaces.
+                    quality.ambient_brightness = 280.0;
                     quality.world_has_sky = cfg.has_sky != 0;
                     quality.sky_intensity = if cfg.sky_intensity > 0.01 {
                         cfg.sky_intensity
@@ -275,20 +325,75 @@ pub fn process_scene_events_system(
                         1.0
                     };
 
-                    // Optional HDR environment map path (e.g. indoor warehouse IBL probe)
+                    // Optional HDR environment map path from SDF
                     let env_len = cfg.env_map_len as usize;
-                    let env_path = if env_len > 0 && off + env_len <= payload.len() {
+                    let sdf_env_path = if env_len > 0 && off + env_len <= payload.len() {
                         Some(String::from_utf8_lossy(&payload[off..off + env_len]).into_owned())
                     } else {
                         None
                     };
-                    if env_path != quality.env_map_path {
-                        quality.env_map_path = env_path.clone();
+                    let sdf_no_default_ibl = (cfg.flags & WORLD_CFG_NO_DEFAULT_IBL) != 0;
+
+                    // Resolve effective environment source:
+                    //   1. CLI/env Disabled -> no env map
+                    //   2. CLI/env Path(p) -> explicit HDR override
+                    //   3. SDF <environment_map> -> explicit HDR from world
+                    //   4. Procedural studio fallback when no <sky>, unless disabled via CLI/env/SDF
+                    let (target_key, target_is_default, target_intensity) =
+                        match quality.env_map_override.clone() {
+                            EnvMapOverride::Disabled => (None, false, quality.sky_intensity),
+                            EnvMapOverride::Path(p) => {
+                                let inten = if sdf_env_path.is_some() {
+                                    quality.sky_intensity
+                                } else {
+                                    350.0
+                                };
+                                (Some(p), false, inten)
+                            }
+                            EnvMapOverride::Auto | EnvMapOverride::NoDefault => {
+                                if let Some(p) = sdf_env_path {
+                                    (Some(p), false, quality.sky_intensity)
+                                } else if !quality.world_has_sky
+                                    && quality.env_map_override == EnvMapOverride::Auto
+                                    && !sdf_no_default_ibl
+                                {
+                                    let amb = cfg.ambient;
+                                    let bg = cfg.background;
+                                    let key = format!(
+                                        "__default_studio__:{:.3},{:.3},{:.3}|{:.3},{:.3},{:.3}",
+                                        amb[0], amb[1], amb[2], bg[0], bg[1], bg[2]
+                                    );
+                                    let inten =
+                                        crate::env_map::default_studio_ibl_intensity(amb);
+                                    (Some(key), true, inten)
+                                } else {
+                                    (None, false, quality.sky_intensity)
+                                }
+                            }
+                        };
+
+                    if target_key != quality.env_map_path
+                        || target_is_default != quality.env_map_is_default
+                    {
+                        quality.env_map_path = target_key.clone();
+                        quality.env_map_is_default = target_is_default;
                         quality.env_map_cubemap = None;
                         quality.env_sky_cubemap = None;
                         quality.env_sun = None;
                         quality.env_sky = None;
-                        if let Some(env) = env_path
+                        if target_is_default {
+                            let studio = crate::env_map::synthesize_studio_environment(
+                                cfg.ambient,
+                                cfg.background,
+                                64,
+                            );
+                            quality.env_map_cubemap = Some(images.add(studio));
+                            info!(
+                                "Synthesized procedural default studio IBL (ambient={:?}, intensity={:.1} lux; disable via --no-default-ibl / GZ_BEVY_IBL_HDR=none)",
+                                { cfg.ambient },
+                                target_intensity
+                            );
+                        } else if let Some(env) = target_key
                             .as_deref()
                             .and_then(|p| crate::env_map::load_environment(p, 256))
                         {
@@ -301,7 +406,7 @@ pub fn process_scene_events_system(
                         }
                         quality.env_map_dirty = true;
                     }
-                    quality.env_map_intensity = quality.sky_intensity;
+                    quality.env_map_intensity = target_intensity;
                     quality.dirty = true;
 
                     if cfg.has_camera_pose != 0 {
@@ -309,9 +414,10 @@ pub fn process_scene_events_system(
                         cam_state.set_from_gazebo_pose(&pose, cfg.camera_hfov);
                     }
                     info!(
-                        "Received WorldConfig (sky={}, env_map={:?}, env_intensity={:.1}, ambient={:?}, bg={:?}, shm_msgs={}, raw_msgs={})",
+                        "Received WorldConfig (sky={}, env_map={:?}, default_ibl={}, env_intensity={:.1}, ambient={:?}, bg={:?}, shm_msgs={}, raw_msgs={})",
                         cfg.has_sky != 0,
                         quality.env_map_path,
+                        quality.env_map_is_default,
                         quality.env_map_intensity,
                         { cfg.ambient },
                         { cfg.background },
@@ -437,6 +543,7 @@ pub fn process_scene_events_system(
                 }
             }
             MSG_SPAWN_VISUAL => {
+                sync.geometry_version = sync.geometry_version.wrapping_add(1);
                 let Some((sv, off)) = read_pod::<SpawnVisualWire>(payload, 0) else {
                     continue;
                 };
@@ -661,6 +768,7 @@ pub fn process_scene_events_system(
                 }
             }
             MSG_DESPAWN_ENTITY => {
+                sync.geometry_version = sync.geometry_version.wrapping_add(1);
                 if let Some((de, _)) = read_pod::<DespawnEntityWire>(payload, 0) {
                     let eid = de.entity_id;
                     if let Some(e) = sync.parent_entities.remove(&eid) {
@@ -669,6 +777,13 @@ pub fn process_scene_events_system(
                     if let Some(e) = sync.light_entities.remove(&eid) {
                         commands.entity(e).despawn();
                     }
+                    sensor_mgr.enqueue_despawn(eid);
+                }
+            }
+            MSG_SENSOR_UPSERT => {
+                if let Some((su, _)) = read_pod::<SensorUpsertWire>(payload, 0) {
+                    sync.received_snapshot = true;
+                    sensor_mgr.enqueue_upsert(su);
                 }
             }
             MSG_LIGHT_UPSERT => {
@@ -734,15 +849,25 @@ pub fn process_scene_events_system(
                                 .id()
                         }
                         1 => {
-                            // Point light (matches Blender Cycles POINT energy = intensity * 60 W at EV100=9.7)
+                            // Point light: preserves Blender Cycles scaling for physical 1/d^2 SDF
+                            // lights, or adapts Ogre polynomial <attenuation> to Bevy lumens.
                             let range = lw.range.clamp(1.0, 200.0);
+                            let intensity = sdf_local_light_lumens(
+                                true,
+                                lw.intensity,
+                                range,
+                                lw.atten_constant,
+                                lw.atten_linear,
+                                lw.atten_quadratic,
+                            );
+                            let radius = (range * 0.08).clamp(0.05, 0.35);
                             commands
                                 .spawn((
                                     PointLight {
                                         color,
-                                        intensity: lw.intensity.max(0.1) * 60_000.0,
+                                        intensity,
                                         range,
-                                        radius: 0.35,
+                                        radius,
                                         shadow_maps_enabled: use_shadows,
                                         contact_shadows_enabled: false,
                                         soft_shadows_enabled: use_pcss,
@@ -754,9 +879,17 @@ pub fn process_scene_events_system(
                                 .id()
                         }
                         2 => {
-                            // Spot light (matches Blender Cycles SPOT energy = intensity * 30 W at EV100=9.7;
-                            // wide physical radius enables soft PCSS penumbra under TAA)
+                            // Spot light: preserves Blender Cycles scaling for physical 1/d^2 SDF
+                            // lights, or adapts Ogre polynomial <attenuation> to Bevy lumens.
                             let range = lw.range.clamp(1.0, 200.0);
+                            let intensity = sdf_local_light_lumens(
+                                false,
+                                lw.intensity,
+                                range,
+                                lw.atten_constant,
+                                lw.atten_linear,
+                                lw.atten_quadratic,
+                            );
                             let outer = (lw.outer_angle * 0.5).clamp(0.05, FRAC_PI_2 - 0.02);
                             let inner = spot_inner_angle_for_linear_falloff(
                                 (lw.inner_angle * 0.5).clamp(0.01, outer),
@@ -766,7 +899,7 @@ pub fn process_scene_events_system(
                                 .spawn((
                                     SpotLight {
                                         color,
-                                        intensity: lw.intensity.max(0.1) * 30_000.0,
+                                        intensity,
                                         range,
                                         radius: 0.70,
                                         inner_angle: inner,
@@ -808,11 +941,15 @@ pub fn process_scene_events_system(
                         }
                     };
                     sync.light_entities.insert(eid, ent);
+                    quality.dirty = true;
                 }
             }
             MSG_TRANSFORM_BATCH => {
                 if let Some((_bh, mut off)) = read_pod::<TransformBatchHeaderWire>(payload, 0) {
                     let count = hdr.count as usize;
+                    if count > 0 {
+                        sync.geometry_version = sync.geometry_version.wrapping_add(1);
+                    }
                     for _ in 0..count {
                         let Some((item, next_off)) = read_pod::<TransformItemWire>(payload, off)
                         else {

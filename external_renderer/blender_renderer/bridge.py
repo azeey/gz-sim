@@ -28,6 +28,18 @@ MSG_SNAPSHOT_REQUEST = 9
 MSG_GUI_INPUT = 10
 MSG_FRAME_READY = 11
 MSG_SLOT_ACQUIRED = 12
+MSG_SENSOR_UPSERT = 13
+MSG_SENSOR_TRIGGER = 14
+MSG_SENSOR_DATA = 15
+
+# SensorKind
+SENSOR_KIND_RGBD_CAMERA = 0
+SENSOR_KIND_GPU_LIDAR = 1
+
+# SensorOutputFlags
+SENSOR_OUT_RGB = 1 << 0
+SENSOR_OUT_DEPTH = 1 << 1
+SENSOR_OUT_INTENSITY = 1 << 2
 
 # VisualKind
 VISUAL_BOX = 0
@@ -87,10 +99,12 @@ _MESH_DATA_STRUCT = struct.Struct("<QIIBBBBI")
 _PBR_MAT_STRUCT = struct.Struct("<4f4f4f5Q")
 _SPAWN_VIS_STRUCT = struct.Struct("<QQBBBBI7f7f4fQ88s")
 _DESPAWN_STRUCT = struct.Struct("<Q")
-_LIGHT_STRUCT = struct.Struct("<QBBHf7f3ff4fff")
+_LIGHT_STRUCT = struct.Struct("<QBBHf7f3ff4f5f")
 _TF_BATCH_HDR_STRUCT = struct.Struct("<d")
 _TF_ITEM_STRUCT = struct.Struct("<Q7fI")
 _GUI_INPUT_STRUCT = struct.Struct("<B3x7I6f7fI")
+_SENSOR_UPSERT_STRUCT = struct.Struct("<QBBH7ffII9fII")
+_SENSOR_TRIGGER_STRUCT = struct.Struct("<QQd7fII")
 
 assert _HDR_STRUCT.size == 16
 assert _WORLD_CFG_STRUCT.size == 76
@@ -99,10 +113,12 @@ assert _MESH_DATA_STRUCT.size == 24
 assert _PBR_MAT_STRUCT.size == 88
 assert _SPAWN_VIS_STRUCT.size == 192
 assert _DESPAWN_STRUCT.size == 8
-assert _LIGHT_STRUCT.size == 84
+assert _LIGHT_STRUCT.size == 96
 assert _TF_BATCH_HDR_STRUCT.size == 8
 assert _TF_ITEM_STRUCT.size == 40
 assert _GUI_INPUT_STRUCT.size == 88
+assert _SENSOR_UPSERT_STRUCT.size == 96
+assert _SENSOR_TRIGGER_STRUCT.size == 60
 
 
 @dataclass(slots=True)
@@ -141,6 +157,7 @@ class WorldConfig:
     camera_pose: Pose
     camera_hfov: float
     env_map_path: str
+    no_default_ibl: bool = False
 
 
 @dataclass(slots=True)
@@ -192,6 +209,9 @@ class LightUpsert:
     inner_angle: float
     outer_angle: float
     spread: float = math.pi
+    atten_constant: float = 0.0
+    atten_linear: float = 0.0
+    atten_quadratic: float = 1.0
 
 
 @dataclass(slots=True)
@@ -212,6 +232,36 @@ class GuiInput:
     camera_hfov: float
     camera_pose: Pose
     path: str
+
+
+@dataclass(slots=True)
+class SensorUpsert:
+    entity_id: int
+    kind: int
+    enabled: bool
+    pose: Pose
+    update_rate: float
+    width: int
+    height: int
+    hfov: float
+    near_clip: float
+    far_clip: float
+    depth_near: float
+    depth_far: float
+    h_angle_min: float
+    h_angle_max: float
+    v_angle_min: float
+    v_angle_max: float
+    output_mask: int
+
+
+@dataclass(slots=True)
+class SensorTrigger:
+    entity_id: int
+    seq: int
+    sim_time: float
+    pose: Pose
+    output_mask: int
 
 
 def parse_header(buf: bytes) -> Optional[tuple[int, int, memoryview]]:
@@ -244,6 +294,7 @@ def decode_world_config(payload: memoryview) -> Optional[WorldConfig]:
         camera_pose=Pose(u[12], u[13], u[14], u[15], u[16], u[17], u[18]),
         camera_hfov=u[19],
         env_map_path=env_path,
+        no_default_ibl=(u[10] & 1) != 0,
     )
 
 
@@ -381,6 +432,9 @@ def decode_light_upsert(payload: memoryview) -> Optional[LightUpsert]:
         inner_angle=u[20],
         outer_angle=u[21],
         spread=spread,
+        atten_constant=u[22],
+        atten_linear=u[23],
+        atten_quadratic=u[24],
     )
 
 
@@ -427,6 +481,44 @@ def decode_gui_input(payload: memoryview) -> Optional[GuiInput]:
         camera_hfov=u[13],
         camera_pose=Pose(u[14], u[15], u[16], u[17], u[18], u[19], u[20]),
         path=path,
+    )
+
+
+def decode_sensor_upsert(payload: memoryview) -> Optional[SensorUpsert]:
+    if len(payload) < _SENSOR_UPSERT_STRUCT.size:
+        return None
+    u = _SENSOR_UPSERT_STRUCT.unpack_from(payload, 0)
+    return SensorUpsert(
+        entity_id=u[0],
+        kind=u[1],
+        enabled=u[2] != 0,
+        pose=Pose(u[4], u[5], u[6], u[7], u[8], u[9], u[10]),
+        update_rate=u[11],
+        width=u[12],
+        height=u[13],
+        hfov=u[14],
+        near_clip=u[15],
+        far_clip=u[16],
+        depth_near=u[17],
+        depth_far=u[18],
+        h_angle_min=u[19],
+        h_angle_max=u[20],
+        v_angle_min=u[21],
+        v_angle_max=u[22],
+        output_mask=u[23],
+    )
+
+
+def decode_sensor_trigger(payload: memoryview) -> Optional[SensorTrigger]:
+    if len(payload) < _SENSOR_TRIGGER_STRUCT.size:
+        return None
+    u = _SENSOR_TRIGGER_STRUCT.unpack_from(payload, 0)
+    return SensorTrigger(
+        entity_id=u[0],
+        seq=u[1],
+        sim_time=u[2],
+        pose=Pose(u[3], u[4], u[5], u[6], u[7], u[8], u[9]),
+        output_mask=u[10],
     )
 
 
@@ -505,6 +597,31 @@ class NativeBridge:
         ]
         lib.gz_blender_bridge_pop_input.restype = ctypes.c_bool
 
+        lib.gz_blender_bridge_pop_sensor_trigger.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.POINTER(ctypes.c_uint8)),
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        lib.gz_blender_bridge_pop_sensor_trigger.restype = ctypes.c_bool
+
+        lib.gz_blender_bridge_publish_sensor_data.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint64,
+            ctypes.c_uint64,
+            ctypes.c_double,
+            ctypes.c_uint8,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_float,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+        ]
+        lib.gz_blender_bridge_publish_sensor_data.restype = ctypes.c_bool
+
         lib.gz_blender_bridge_has_pending.argtypes = [ctypes.c_void_p]
         lib.gz_blender_bridge_has_pending.restype = ctypes.c_bool
 
@@ -569,6 +686,50 @@ class NativeBridge:
         ):
             return None
         return ctypes.string_at(ptr, length.value)
+
+    def pop_sensor_trigger(self) -> Optional[bytes]:
+        ptr = ctypes.POINTER(ctypes.c_uint8)()
+        length = ctypes.c_uint32(0)
+        if not self._lib.gz_blender_bridge_pop_sensor_trigger(
+            self._handle, ctypes.byref(ptr), ctypes.byref(length)
+        ):
+            return None
+        return ctypes.string_at(ptr, length.value)
+
+    def publish_sensor_data(
+        self,
+        entity_id: int,
+        seq: int,
+        sim_time: float,
+        kind: int,
+        width: int,
+        height: int,
+        render_ms: float,
+        rgb: Optional[np.ndarray] = None,
+        depth: Optional[np.ndarray] = None,
+        intensity: Optional[np.ndarray] = None,
+    ) -> bool:
+        rgb_arr = np.ascontiguousarray(rgb, dtype=np.uint8) if rgb is not None else None
+        depth_arr = np.ascontiguousarray(depth, dtype="<f4") if depth is not None else None
+        int_arr = np.ascontiguousarray(intensity, dtype="<f4") if intensity is not None else None
+        return bool(
+            self._lib.gz_blender_bridge_publish_sensor_data(
+                self._handle,
+                int(entity_id),
+                int(seq),
+                float(sim_time),
+                int(kind),
+                int(width),
+                int(height),
+                float(render_ms),
+                rgb_arr.ctypes.data if rgb_arr is not None else None,
+                rgb_arr.nbytes if rgb_arr is not None else 0,
+                depth_arr.ctypes.data if depth_arr is not None else None,
+                depth_arr.nbytes if depth_arr is not None else 0,
+                int_arr.ctypes.data if int_arr is not None else None,
+                int_arr.nbytes if int_arr is not None else 0,
+            )
+        )
 
     def present_tga_file(
         self,

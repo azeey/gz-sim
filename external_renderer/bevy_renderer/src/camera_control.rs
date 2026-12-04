@@ -7,16 +7,21 @@ use bevy::pbr::{ScreenSpaceTransmission, ScreenSpaceTransmissionQuality};
 use bevy::prelude::*;
 use crossbeam_channel::Receiver;
 
+use crate::gi_bake::GiBakeState;
 use crate::protocol::{
     GuiInputWire, MSG_GUI_INPUT, MSG_SLOT_ACQUIRED, PoseWire, QUALITY_AGX, QUALITY_BLOOM,
-    QUALITY_IBL, QUALITY_SSAO, SlotAcquiredWire, parse_header, read_pod,
+    QUALITY_FEATURE_MASK, QUALITY_IBL, QUALITY_SSAO, SlotAcquiredWire, pack_quality_flags,
+    parse_header, read_pod, unpack_quality_tier,
 };
-use crate::quality::QualityState;
+use crate::quality::{QualityState, QualityTier};
 use crate::swapchain::{ExternalSwapchain, VIEWPORT_HANDLE};
 use crate::zenoh_ffi::{ReceivedSample, ZenohSubscriber};
 
 #[derive(Component)]
 pub struct MainViewportCamera;
+
+#[derive(Resource)]
+pub struct ViewportEnabled(pub bool);
 
 /// Orbit/pan/zoom camera controller operating in Bevy Y-up world space
 /// (matching Gazebo Z-up via the global Rx(-90 deg) GazeboWorldRoot transform).
@@ -136,7 +141,19 @@ pub struct GuiInputChannel {
     pub screenshot_seq: u32,
 }
 
-pub fn spawn_viewport_camera_system(mut commands: Commands, cam_state: Res<OrbitCameraState>) {
+pub fn spawn_viewport_camera_system(
+    mut commands: Commands,
+    cam_state: Res<OrbitCameraState>,
+    vp_enabled: Option<Res<ViewportEnabled>>,
+) {
+    let active = vp_enabled.map(|v| v.0).unwrap_or(true);
+    let target = if active {
+        RenderTarget::TextureView(VIEWPORT_HANDLE)
+    } else {
+        RenderTarget::None {
+            size: UVec2::new(64, 64),
+        }
+    };
     commands.spawn((
         MainViewportCamera,
         ShadowLodOrigin,
@@ -147,9 +164,10 @@ pub fn spawn_viewport_camera_system(mut commands: Commands, cam_state: Res<Orbit
         },
         Camera {
             order: 0,
+            is_active: active,
             ..default()
         },
-        RenderTarget::TextureView(VIEWPORT_HANDLE),
+        target,
         Projection::Perspective(PerspectiveProjection {
             fov: 0.785,
             near: 0.02,
@@ -165,6 +183,7 @@ pub fn process_gui_input_system(
     mut cam_state: ResMut<OrbitCameraState>,
     mut swapchain: ResMut<ExternalSwapchain>,
     mut quality: ResMut<QualityState>,
+    mut gi: ResMut<GiBakeState>,
 ) {
     // 1. Drain Qt active-slot feedback (triple-buffer mailbox coordination)
     if let Some(ref rx) = gui_ch.slot_rx {
@@ -272,22 +291,34 @@ pub fn process_gui_input_system(
                     b'1' => {
                         quality.flags ^= QUALITY_IBL;
                         quality.dirty = true;
-                        swapchain.shared.quality_flags.store(quality.flags, Ordering::Relaxed);
+                        swapchain.shared.quality_flags.store(
+                            pack_quality_flags(quality.flags, quality.tier.to_wire_code()),
+                            Ordering::Relaxed,
+                        );
                     }
                     b'2' => {
                         quality.flags ^= QUALITY_SSAO;
                         quality.dirty = true;
-                        swapchain.shared.quality_flags.store(quality.flags, Ordering::Relaxed);
+                        swapchain.shared.quality_flags.store(
+                            pack_quality_flags(quality.flags, quality.tier.to_wire_code()),
+                            Ordering::Relaxed,
+                        );
                     }
                     b'3' => {
                         quality.flags ^= QUALITY_BLOOM;
                         quality.dirty = true;
-                        swapchain.shared.quality_flags.store(quality.flags, Ordering::Relaxed);
+                        swapchain.shared.quality_flags.store(
+                            pack_quality_flags(quality.flags, quality.tier.to_wire_code()),
+                            Ordering::Relaxed,
+                        );
                     }
                     b'4' => {
                         quality.flags ^= QUALITY_AGX;
                         quality.dirty = true;
-                        swapchain.shared.quality_flags.store(quality.flags, Ordering::Relaxed);
+                        swapchain.shared.quality_flags.store(
+                            pack_quality_flags(quality.flags, quality.tier.to_wire_code()),
+                            Ordering::Relaxed,
+                        );
                     }
                     b'P' | b'p' => {
                         gui_ch.screenshot_seq += 1;
@@ -321,12 +352,24 @@ pub fn process_gui_input_system(
                 cam_state.set_from_gazebo_pose(&pose, ev.camera_hfov);
             }
             INPUT_QUALITY_CONFIG => {
-                quality.flags = ev.quality_flags;
+                if let Some(code) = unpack_quality_tier(ev.quality_flags) {
+                    let new_tier = QualityTier::from_wire_code(code);
+                    if new_tier != quality.tier {
+                        quality.tier = new_tier;
+                        gi.enabled = new_tier.default_gi();
+                        info!(
+                            "Switched Bevy quality tier at runtime -> {} (GI={})",
+                            new_tier.name(),
+                            gi.enabled
+                        );
+                    }
+                }
+                quality.flags = ev.quality_flags & QUALITY_FEATURE_MASK;
                 quality.dirty = true;
-                swapchain
-                    .shared
-                    .quality_flags
-                    .store(quality.flags, Ordering::Relaxed);
+                swapchain.shared.quality_flags.store(
+                    pack_quality_flags(quality.flags, quality.tier.to_wire_code()),
+                    Ordering::Relaxed,
+                );
             }
             INPUT_SAVE_SCREENSHOT => {
                 let path_len = ev.path_len as usize;

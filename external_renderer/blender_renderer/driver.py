@@ -56,6 +56,8 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--screenshot-path", default=None)
     p.add_argument("--screenshot-after-frames", type=int, default=1)
     p.add_argument("--save-blend", default=None)
+    p.add_argument("--no-viewport", "--sensors-only", dest="no_viewport", action="store_true")
+    p.add_argument("--sensor-samples", type=int, default=4)
     p.add_argument("--verbose", action="store_true")
     args = p.parse_args(argv)
     if camera_pose is not None:
@@ -280,6 +282,8 @@ def main() -> None:
         save_blend_path=args.save_blend,
         verbose=args.verbose,
         show_blender=args.show_blender,
+        no_viewport=args.no_viewport,
+        sensor_samples=args.sensor_samples,
     )
     _ACTIVE_SESSION = session
 
@@ -291,11 +295,12 @@ def main() -> None:
 
     if bpy.app.background or not args.show_blender:
         # Headless daemon main loop (low-latency poll, 0% GPU when settled)
+        poll_sleep = 0.001 if args.no_viewport else 0.008
         try:
             while not session.should_exit:
                 rendered = session.step()
                 if not rendered and not session.should_exit:
-                    time.sleep(0.008)
+                    time.sleep(poll_sleep)
         finally:
             session.close()
             _ACTIVE_SESSION = None

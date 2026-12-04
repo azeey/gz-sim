@@ -27,6 +27,22 @@ enum class MsgType : uint16_t
   GuiInput = 10,
   FrameReady = 11,
   SlotAcquired = 12,
+  SensorUpsert = 13,
+  SensorTrigger = 14,
+  SensorData = 15,
+};
+
+enum class SensorKind : uint8_t
+{
+  RgbdCamera = 0,
+  GpuLidar = 1,
+};
+
+enum SensorOutputFlags : uint32_t
+{
+  kSensorOutRgb = 1u << 0,
+  kSensorOutDepth = 1u << 1,
+  kSensorOutIntensity = 1u << 2,
 };
 
 enum class TextureFormat : uint8_t
@@ -95,8 +111,26 @@ enum QualityFlags : uint32_t
   kQualityAgx = 1u << 3,         // AgX filmic tonemapping (off = linear/Reinhard)
   kQualityShadows = 1u << 4,     // Dynamic shadow maps
   kQualityMsaa = 1u << 5,        // 4x MSAA (used when SSAO/TAA is off)
+  kQualityFeatureMask = 0x3Fu,   // Bits 0..5: individual feature toggles
+  kQualityTierShift = 8u,        // Bits 8..9: 0=Low, 1=Medium, 2=High, 3=Ultra
+  kQualityTierMask = 3u << 8,
+  kQualityTierSet = 1u << 10,    // Bit 10: tier bits are explicitly populated
   kQualityDefault = kQualityIbl | kQualityBloom | kQualityAgx | kQualityShadows | kQualityMsaa,
 };
+
+inline constexpr uint32_t PackBevyQualityFlags(uint32_t featureFlags, uint32_t tierCode)
+{
+  return (featureFlags & kQualityFeatureMask) |
+         ((tierCode & 0x3u) << kQualityTierShift) |
+         kQualityTierSet;
+}
+
+inline constexpr uint32_t UnpackBevyQualityTier(uint32_t wireFlags)
+{
+  if ((wireFlags & kQualityTierSet) != 0u)
+    return (wireFlags & kQualityTierMask) >> kQualityTierShift;
+  return 2u;  // High default for legacy payloads
+}
 
 // Bitmask flags for Blender 5.0 photorealistic rendering toggles
 enum BlenderQualityFlags : uint32_t
@@ -109,6 +143,12 @@ enum BlenderQualityFlags : uint32_t
   kBlenderShadows = 1u << 5,      // Physical soft shadows
   kBlenderHighQuality = 1u << 6,  // High-sample photoreal refinement budget
   kBlenderDefault = kBlenderIbl | kBlenderRtGi | kBlenderDenoise | kBlenderAgx | kBlenderShadows,
+};
+
+// Bitmask flags carried in WorldConfigWire::flags
+enum WorldConfigFlags : uint16_t
+{
+  kWorldCfgNoDefaultIbl = 1u << 0,  // Disable automatic procedural studio IBL fallback
 };
 
 #pragma pack(push, 1)
@@ -136,7 +176,7 @@ struct WorldConfigWire
   float background[4] = {0.2f, 0.2f, 0.2f, 1.0f};
   uint8_t has_sky = 0;
   uint8_t has_camera_pose = 0;
-  uint16_t _pad = 0;
+  uint16_t flags = 0;  // WorldConfigFlags bitmask
   float sky_intensity = 1.0f;
   PoseWire camera_pose{};
   float camera_hfov = 1.0472f;
@@ -229,8 +269,11 @@ struct LightUpsertWire
   float color[4] = {1.0f, 1.0f, 1.0f, 1.0f};
   float inner_angle = 0.5f;  // For LightType::Rect: width along local X (meters)
   float outer_angle = 0.8f;  // For LightType::Rect: height along local Y (meters)
+  float atten_constant = 0.0f;
+  float atten_linear = 0.0f;
+  float atten_quadratic = 1.0f;
 };
-static_assert(sizeof(LightUpsertWire) == 84);
+static_assert(sizeof(LightUpsertWire) == 96);
 
 struct TransformBatchHeaderWire
 {
@@ -298,6 +341,64 @@ struct SlotAcquiredWire
   uint32_t active_slot = 0;
 };
 static_assert(sizeof(SlotAcquiredWire) == 8);
+
+struct SensorUpsertWire
+{
+  uint64_t entity_id = 0;
+  uint8_t kind = 0;
+  uint8_t enabled = 1;
+  uint16_t _pad = 0;
+  PoseWire pose{};
+  float update_rate = 30.0f;
+  uint32_t width = 640;
+  uint32_t height = 480;
+  float hfov = 1.0472f;
+  float near_clip = 0.05f;
+  float far_clip = 100.0f;
+  float depth_near = 0.0f;
+  float depth_far = 0.0f;
+  float h_angle_min = -3.14159265f;
+  float h_angle_max = 3.14159265f;
+  float v_angle_min = 0.0f;
+  float v_angle_max = 0.0f;
+  uint32_t output_mask = 0;
+  uint32_t _pad2 = 0;
+};
+static_assert(sizeof(SensorUpsertWire) == 96);
+
+struct SensorTriggerWire
+{
+  uint64_t entity_id = 0;
+  uint64_t seq = 0;
+  double sim_time = 0.0;
+  PoseWire pose{};
+  uint32_t output_mask = 0;
+  uint32_t _pad = 0;
+};
+static_assert(sizeof(SensorTriggerWire) == 60);
+
+struct SensorDataWire
+{
+  uint64_t entity_id = 0;
+  uint64_t seq = 0;
+  double sim_time = 0.0;
+  uint8_t kind = 0;
+  uint8_t has_rgb = 0;
+  uint8_t has_depth = 0;
+  uint8_t has_intensity = 0;
+  uint32_t width = 0;
+  uint32_t height = 0;
+  float render_ms = 0.0f;
+  uint32_t rgb_bytes = 0;
+  uint32_t depth_bytes = 0;
+  uint32_t intensity_bytes = 0;
+  uint32_t _pad = 0;
+  // Followed by:
+  //   rgb[rgb_bytes]             (tightly packed RGB8, top-to-bottom)
+  //   depth[depth_bytes]         (f32[width * height])
+  //   intensity[intensity_bytes] (f32[width * height])
+};
+static_assert(sizeof(SensorDataWire) == 56);
 
 #pragma pack(pop)
 

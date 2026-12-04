@@ -381,6 +381,7 @@ pub struct ExternalSwapchainPlugin {
     pub shared: Arc<SwapchainSharedState>,
     pub initial_width: u32,
     pub initial_height: u32,
+    pub enabled: bool,
 }
 
 impl Plugin for ExternalSwapchainPlugin {
@@ -399,15 +400,18 @@ impl Plugin for ExternalSwapchainPlugin {
 
         app.insert_resource(swapchain)
             .insert_resource(active_frame)
-            .add_plugins(ExtractResourcePlugin::<ActiveFrameTarget>::default())
-            .add_systems(Startup, init_swapchain_system)
-            .add_systems(Last, prepare_next_swapchain_slot_system);
+            .add_plugins(ExtractResourcePlugin::<ActiveFrameTarget>::default());
 
-        if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
-            render_app.add_systems(
-                RenderGraph,
-                finish_and_publish_frame_system.in_set(RenderGraphSystems::Finish),
-            );
+        if self.enabled {
+            app.add_systems(Startup, init_swapchain_system)
+                .add_systems(Last, prepare_next_swapchain_slot_system);
+
+            if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
+                render_app.add_systems(
+                    RenderGraph,
+                    finish_and_publish_frame_system.in_set(RenderGraphSystems::Finish),
+                );
+            }
         }
     }
 }

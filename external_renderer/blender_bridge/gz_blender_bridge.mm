@@ -100,7 +100,9 @@ struct GzBlenderBridge
   gz::ext_render::ZenohNode zenoh;
   std::shared_ptr<gz::ext_render::ZenohNode::Publisher> snapshot_pub;
   std::shared_ptr<gz::ext_render::ZenohNode::Publisher> frame_pub;
+  std::shared_ptr<gz::ext_render::ZenohNode::Publisher> sensor_data_pub;
   gz::ext_render::PacketBuilder builder;
+  gz::ext_render::PacketBuilder sensor_builder;
 
   // Thread-safe queues drained by Python
   std::mutex scene_mtx;
@@ -110,6 +112,10 @@ struct GzBlenderBridge
   std::mutex input_mtx;
   std::deque<BridgePacket> input_queue;
   std::vector<uint8_t> last_input_buf;
+
+  std::mutex sensor_trig_mtx;
+  std::deque<BridgePacket> sensor_trig_queue;
+  std::vector<uint8_t> last_sensor_trig_buf;
 
   // Reusable file read scratch buffer
   std::vector<uint8_t> tga_scratch;
@@ -450,8 +456,8 @@ GzBlenderBridge *gz_blender_bridge_create(const char *session,
   b->mach_running.store(true, std::memory_order_release);
   pthread_create(&b->mach_thread, nullptr, MachServerLoop, b.get());
 
-  // 2. Open Zenoh 1.8 listener session with POSIX SHM enabled
-  if (!b->zenoh.Open(b->endpoint, true, 0))
+  // 2. Open Zenoh 1.8 listener session with 64 MB POSIX SHM pool for zero-copy RGBD/Lidar sensor publishing
+  if (!b->zenoh.Open(b->endpoint, true, 64 * 1024 * 1024))
   {
     std::cerr << "[gz_blender_bridge] Zenoh open failed on " << b->endpoint << std::endl;
     b->mach_running.store(false, std::memory_order_release);
@@ -464,6 +470,7 @@ GzBlenderBridge *gz_blender_bridge_create(const char *session,
   const std::string prefix = "gz_ext/" + b->session;
   b->snapshot_pub = b->zenoh.DeclarePublisher(prefix + "/scene/snapshot_req");
   b->frame_pub = b->zenoh.DeclarePublisher(prefix + "/gui/frame_ready");
+  b->sensor_data_pub = b->zenoh.DeclarePublisher(prefix + "/sensor/data");
 
   GzBlenderBridge *raw = b.get();
   b->zenoh.DeclareSubscriber(
@@ -474,6 +481,16 @@ GzBlenderBridge *gz_blender_bridge_create(const char *session,
         pkt.is_shm = is_shm;
         std::lock_guard<std::mutex> lk(raw->scene_mtx);
         raw->scene_queue.push_back(std::move(pkt));
+      });
+
+  b->zenoh.DeclareSubscriber(
+      prefix + "/sensor/trigger",
+      [raw](const uint8_t *data, size_t len, bool is_shm) {
+        BridgePacket pkt;
+        pkt.data.assign(data, data + len);
+        pkt.is_shm = is_shm;
+        std::lock_guard<std::mutex> lk(raw->sensor_trig_mtx);
+        raw->sensor_trig_queue.push_back(std::move(pkt));
       });
 
   b->zenoh.DeclareSubscriber(
@@ -596,6 +613,60 @@ bool gz_blender_bridge_pop_input(GzBlenderBridge *b,
   return true;
 }
 
+bool gz_blender_bridge_pop_sensor_trigger(GzBlenderBridge *b,
+                                          const uint8_t **out_data,
+                                          uint32_t *out_len)
+{
+  if (!b || !out_data || !out_len) return false;
+  std::lock_guard<std::mutex> lk(b->sensor_trig_mtx);
+  if (b->sensor_trig_queue.empty()) return false;
+  BridgePacket pkt = std::move(b->sensor_trig_queue.front());
+  b->sensor_trig_queue.pop_front();
+  b->last_sensor_trig_buf = std::move(pkt.data);
+  *out_data = b->last_sensor_trig_buf.data();
+  *out_len = static_cast<uint32_t>(b->last_sensor_trig_buf.size());
+  return true;
+}
+
+bool gz_blender_bridge_publish_sensor_data(GzBlenderBridge *b,
+                                           uint64_t entity_id,
+                                           uint64_t seq,
+                                           double sim_time,
+                                           uint8_t kind,
+                                           uint32_t width,
+                                           uint32_t height,
+                                           float render_ms,
+                                           const uint8_t *rgb_ptr,
+                                           uint32_t rgb_bytes,
+                                           const uint8_t *depth_ptr,
+                                           uint32_t depth_bytes,
+                                           const uint8_t *intensity_ptr,
+                                           uint32_t intensity_bytes)
+{
+  if (!b || !b->sensor_data_pub) return false;
+  gz::ext_render::SensorDataWire hdr{};
+  hdr.entity_id = entity_id;
+  hdr.seq = seq;
+  hdr.sim_time = sim_time;
+  hdr.kind = kind;
+  hdr.has_rgb = (rgb_ptr && rgb_bytes > 0) ? 1 : 0;
+  hdr.has_depth = (depth_ptr && depth_bytes > 0) ? 1 : 0;
+  hdr.has_intensity = (intensity_ptr && intensity_bytes > 0) ? 1 : 0;
+  hdr.width = width;
+  hdr.height = height;
+  hdr.render_ms = render_ms;
+  hdr.rgb_bytes = hdr.has_rgb ? rgb_bytes : 0;
+  hdr.depth_bytes = hdr.has_depth ? depth_bytes : 0;
+  hdr.intensity_bytes = hdr.has_intensity ? intensity_bytes : 0;
+
+  b->sensor_builder.Reset(gz::ext_render::MsgType::SensorData, 1);
+  b->sensor_builder.AppendPod(hdr);
+  if (hdr.has_rgb) b->sensor_builder.AppendBytes(rgb_ptr, rgb_bytes);
+  if (hdr.has_depth) b->sensor_builder.AppendBytes(depth_ptr, depth_bytes);
+  if (hdr.has_intensity) b->sensor_builder.AppendBytes(intensity_ptr, intensity_bytes);
+  return b->sensor_data_pub->Publish(b->sensor_builder.Finish(), true);
+}
+
 bool gz_blender_bridge_has_pending(GzBlenderBridge *b)
 {
   if (!b) return false;
@@ -606,6 +677,10 @@ bool gz_blender_bridge_has_pending(GzBlenderBridge *b)
   {
     std::lock_guard<std::mutex> lk(b->scene_mtx);
     if (!b->scene_queue.empty()) return true;
+  }
+  {
+    std::lock_guard<std::mutex> lk(b->sensor_trig_mtx);
+    if (!b->sensor_trig_queue.empty()) return true;
   }
   return false;
 }

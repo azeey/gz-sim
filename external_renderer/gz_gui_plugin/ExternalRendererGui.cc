@@ -284,8 +284,8 @@ void ExternalViewportItem::RefreshEngineLabel()
   }
   else
   {
-    engineLabel_ = "Bevy 0.19";
-    statusText_ = "Bevy 0.19 | Metal IOSurface (3x) | Zenoh SHM";
+    engineLabel_ = QString("Bevy 0.20 (%1)").arg(QualityTierLabel());
+    statusText_ = engineLabel_ + " | Metal IOSurface (3x) | Zenoh SHM";
   }
 }
 
@@ -569,19 +569,43 @@ void ExternalViewportItem::setQualityPreset(const QString &preset)
   }
   else
   {
-    if (preset == "strict")
+    if (preset == "low")
     {
-      qualityFlags_ = gz::ext_render::kQualityShadows | gz::ext_render::kQualityMsaa;
+      qualityFlags_ = gz::ext_render::PackBevyQualityFlags(
+          gz::ext_render::kQualityIbl | gz::ext_render::kQualityAgx, 0u);
     }
-    else if (preset == "ssao")
+    else if (preset == "medium" || preset == "med")
     {
-      qualityFlags_ = gz::ext_render::kQualityIbl | gz::ext_render::kQualitySsao |
-                      gz::ext_render::kQualityBloom | gz::ext_render::kQualityAgx |
-                      gz::ext_render::kQualityShadows;
+      qualityFlags_ = gz::ext_render::PackBevyQualityFlags(
+          gz::ext_render::kQualityIbl | gz::ext_render::kQualityAgx |
+              gz::ext_render::kQualityShadows,
+          1u);
+    }
+    else if (preset == "high")
+    {
+      qualityFlags_ = gz::ext_render::PackBevyQualityFlags(
+          gz::ext_render::kQualityIbl | gz::ext_render::kQualityAgx |
+              gz::ext_render::kQualityShadows | gz::ext_render::kQualitySsao,
+          2u);
+    }
+    else if (preset == "ultra" || preset == "ssao")
+    {
+      qualityFlags_ = gz::ext_render::PackBevyQualityFlags(
+          gz::ext_render::kQualityIbl | gz::ext_render::kQualityAgx |
+              gz::ext_render::kQualityShadows | gz::ext_render::kQualitySsao,
+          3u);
+    }
+    else if (preset == "strict")
+    {
+      qualityFlags_ = gz::ext_render::PackBevyQualityFlags(
+          gz::ext_render::kQualityShadows | gz::ext_render::kQualityMsaa, 1u);
     }
     else
     {
-      qualityFlags_ = gz::ext_render::kQualityDefault;
+      qualityFlags_ = gz::ext_render::PackBevyQualityFlags(
+          gz::ext_render::kQualityIbl | gz::ext_render::kQualityAgx |
+              gz::ext_render::kQualityShadows | gz::ext_render::kQualitySsao,
+          2u);
     }
   }
   gz::ext_render::GuiInputWire ev{};

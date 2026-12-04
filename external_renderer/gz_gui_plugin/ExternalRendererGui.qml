@@ -144,7 +144,8 @@ Rectangle {
                      + viewport.viewportWidth + "x" + viewport.viewportHeight
                      + " | " + viewport.entityCount + " vis"
             }
-            return viewport.fps.toFixed(0) + " FPS | " + viewport.renderMs.toFixed(1) + " ms | "
+            return viewport.qualityTierLabel + " | " + viewport.fps.toFixed(0) + " FPS | "
+                   + viewport.renderMs.toFixed(1) + " ms | "
                    + viewport.viewportWidth + "x" + viewport.viewportHeight
                    + " | " + viewport.entityCount + " vis"
           }
@@ -260,10 +261,38 @@ Rectangle {
           }
         }
 
-        // --- Bevy 0.19 Controls ---
+        // --- Bevy 0.20 Controls ---
         ColumnLayout {
           visible: !viewport.isBlender
           spacing: 6
+
+          RowLayout {
+            spacing: 5
+            HudChip {
+              label: "Low"
+              checkable: true
+              checked: viewport.qualityTier === 0
+              onClicked: viewport.setQualityPreset("low")
+            }
+            HudChip {
+              label: "Medium"
+              checkable: true
+              checked: viewport.qualityTier === 1
+              onClicked: viewport.setQualityPreset("medium")
+            }
+            HudChip {
+              label: "High"
+              checkable: true
+              checked: viewport.qualityTier === 2
+              onClicked: viewport.setQualityPreset("high")
+            }
+            HudChip {
+              label: "Ultra"
+              checkable: true
+              checked: viewport.qualityTier === 3
+              onClicked: viewport.setQualityPreset("ultra")
+            }
+          }
 
           RowLayout {
             spacing: 5
@@ -301,11 +330,6 @@ Rectangle {
 
           RowLayout {
             spacing: 5
-            HudChip {
-              label: "Bevy PBR"
-              accent: true
-              onClicked: viewport.setQualityPreset("pbr")
-            }
             HudChip {
               label: "Reset Cam"
               accent: true

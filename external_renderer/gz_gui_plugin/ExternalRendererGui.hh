@@ -32,6 +32,8 @@ class ExternalViewportItem : public QQuickItem
   Q_PROPERTY(int viewportHeight READ ViewportHeight NOTIFY StatsChanged)
   Q_PROPERTY(int entityCount READ EntityCount NOTIFY StatsChanged)
   Q_PROPERTY(int qualityFlags READ QualityFlags NOTIFY StatsChanged)
+  Q_PROPERTY(int qualityTier READ QualityTier NOTIFY StatsChanged)
+  Q_PROPERTY(QString qualityTierLabel READ QualityTierLabel NOTIFY StatsChanged)
   Q_PROPERTY(bool connected READ Connected NOTIFY StatsChanged)
   Q_PROPERTY(int backend READ Backend NOTIFY StatsChanged)
   Q_PROPERTY(bool isBlender READ IsBlender NOTIFY StatsChanged)
@@ -58,6 +60,20 @@ class ExternalViewportItem : public QQuickItem
   int ViewportHeight() const { return viewportHeight_; }
   int EntityCount() const { return entityCount_; }
   int QualityFlags() const { return static_cast<int>(qualityFlags_); }
+  int QualityTier() const
+  {
+    return static_cast<int>(gz::ext_render::UnpackBevyQualityTier(qualityFlags_));
+  }
+  QString QualityTierLabel() const
+  {
+    switch (gz::ext_render::UnpackBevyQualityTier(qualityFlags_))
+    {
+      case 0: return "Low";
+      case 1: return "Medium";
+      case 2: return "High";
+      default: return "Ultra";
+    }
+  }
   bool Connected() const { return connected_; }
   int Backend() const { return static_cast<int>(backend_); }
   bool IsBlender() const
@@ -135,7 +151,8 @@ class ExternalViewportItem : public QQuickItem
   int viewportWidth_ = 0;
   int viewportHeight_ = 0;
   int entityCount_ = 0;
-  uint32_t qualityFlags_ = gz::ext_render::kQualityDefault;
+  uint32_t qualityFlags_ =
+      gz::ext_render::PackBevyQualityFlags(gz::ext_render::kQualityDefault, 2u);
   uint8_t backend_ = 0;
   bool refining_ = false;
   uint16_t sampleCount_ = 0;

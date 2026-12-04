@@ -36,6 +36,8 @@ from bridge import (
     MSG_GUI_INPUT,
     MSG_LIGHT_UPSERT,
     MSG_MESH_DATA,
+    MSG_SENSOR_TRIGGER,
+    MSG_SENSOR_UPSERT,
     MSG_SPAWN_VISUAL,
     MSG_TEXTURE_DATA,
     MSG_TRANSFORM_BATCH,
@@ -45,6 +47,8 @@ from bridge import (
     decode_gui_input,
     decode_light_upsert,
     decode_mesh_data,
+    decode_sensor_trigger,
+    decode_sensor_upsert,
     decode_spawn_visual,
     decode_texture_data,
     decode_transform_batch,
@@ -54,6 +58,7 @@ from bridge import (
 from camera_control import OrbitCameraController
 from lighting import LightingManager
 from scene_sync import SceneSynchronizer
+from sensors import BlenderSensorManager
 
 
 @contextlib.contextmanager
@@ -94,12 +99,15 @@ class BlenderRendererSession:
         save_blend_path: Optional[str] = None,
         verbose: bool = False,
         show_blender: bool = False,
+        no_viewport: bool = False,
+        sensor_samples: int = 4,
     ) -> None:
         self.session = session
         self.endpoint = endpoint
         self.quality_flags = initial_flags
         self.verbose = verbose
         self.show_blender = show_blender
+        self.no_viewport = no_viewport
 
         self.screenshot_path = screenshot_path
         self.screenshot_after_frames = max(1, screenshot_after_frames)
@@ -144,6 +152,9 @@ class BlenderRendererSession:
 
         self.lighting = LightingManager(self.gz_collection)
         self.sync = SceneSynchronizer(self.gz_collection)
+        self.sensors = BlenderSensorManager(
+            self.gz_collection, sensor_samples=sensor_samples, verbose=verbose
+        )
 
         # Blender-side live edit watcher & viewport-shading mirror state
         self.auto_sync_blender = True
@@ -786,6 +797,7 @@ class BlenderRendererSession:
             if msg_type == MSG_CLEAR_WORLD:
                 self.lighting.clear_lights()
                 self.sync.clear_world()
+                self.sensors.clear_all()
                 changed = True
                 self._world_dirty = True
                 print("[gz_blender] Cleared scene for fresh Gazebo snapshot", flush=True)
@@ -827,8 +839,19 @@ class BlenderRendererSession:
             elif msg_type == MSG_DESPAWN_ENTITY:
                 eid = decode_despawn(payload)
                 if eid is not None:
-                    if self.sync.despawn_entity(eid) or self.lighting.remove_light(eid):
+                    removed_sensor = self.sensors.remove_sensor(eid)
+                    if (
+                        self.sync.despawn_entity(eid)
+                        or self.lighting.remove_light(eid)
+                        or removed_sensor
+                    ):
                         changed = True
+
+            elif msg_type == MSG_SENSOR_UPSERT:
+                su = decode_sensor_upsert(payload)
+                if su is not None:
+                    self.received_snapshot = True
+                    self.sensors.upsert_sensor(su)
 
             elif msg_type == MSG_LIGHT_UPSERT:
                 lw = decode_light_upsert(payload)
@@ -1004,6 +1027,49 @@ class BlenderRendererSession:
                             space.shading.type = "RENDERED"
                         self._debug_viewport_initialized = True
 
+    def _drain_and_run_sensors(self, scene: bpy.types.Scene) -> bool:
+        """Drain pending RGB-D and GPU Lidar triggers and publish results over Zenoh SHM."""
+        triggers = []
+        while True:
+            raw = self.bridge.pop_sensor_trigger()
+            if raw is None:
+                break
+            parsed = parse_header(raw)
+            if parsed is None:
+                continue
+            msg_type, _, payload = parsed
+            if msg_type != MSG_SENSOR_TRIGGER:
+                continue
+            trig = decode_sensor_trigger(payload)
+            if trig is not None:
+                # Keep latest trigger per sensor if multiple backed up
+                triggers = [t for t in triggers if t.entity_id != trig.entity_id]
+                triggers.append(trig)
+
+        if not triggers:
+            return False
+
+        with self._suppress_watch():
+            if self._engine_dirty:
+                self._apply_engine_flags(scene)
+                self._engine_dirty = False
+            if self._world_dirty:
+                self.lighting.apply_world(scene, self.quality_flags)
+                self._world_dirty = False
+
+            ran = False
+            for trig in triggers:
+                if self.sensors.execute_trigger(
+                    scene,
+                    self.bridge,
+                    trig,
+                    self.quality_flags,
+                    _suppress_stdout(not self.verbose),
+                    keep_engine=self.no_viewport,
+                ):
+                    ran = True
+            return ran
+
     def step(self) -> bool:
         """Run one poll + optional adaptive render tick. Returns True if a frame was rendered."""
         scene = bpy.context.scene
@@ -1022,6 +1088,11 @@ class BlenderRendererSession:
 
             if dirty:
                 self._settings_fingerprint = self._capture_settings_fingerprint(scene)
+
+        # Service RGB-D / GPU Lidar triggers immediately after scene events & transforms
+        sensor_ran = self._drain_and_run_sensors(scene)
+        if self.no_viewport:
+            return sensor_ran
 
         # Detect live user edits made directly inside Blender's UI (objects, lights, materials,
         # viewport shading/overlays, render/color settings) and debounce so we never stall mid-drag.
@@ -1222,6 +1293,7 @@ class BlenderRendererSession:
 
     def close(self) -> None:
         self._unregister_blender_handlers()
+        self.sensors.close()
         self.bridge.close()
         try:
             if os.path.exists(self.tga_path):

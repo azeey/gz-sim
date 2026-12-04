@@ -5,6 +5,7 @@ mod mipmap;
 mod protocol;
 mod quality;
 mod scene_sync;
+mod sensors;
 mod sun_shadows;
 mod swapchain;
 mod tonemap_lut;
@@ -19,21 +20,22 @@ use bevy::app::ScheduleRunnerPlugin;
 use bevy::asset::{AssetEventSystems, UnapprovedPathMode};
 use bevy::gltf::GltfPlugin;
 use bevy::image::ImageSamplerDescriptor;
-use bevy::light::DirectionalLight;
+use bevy::light::{DirectionalLight, DirectionalLightShadowMap, PointLightShadowMap};
 use bevy::log::LogPlugin;
 use bevy::prelude::*;
+use bevy::render::pipelined_rendering::PipelinedRenderingPlugin;
 use bevy::window::{ExitCondition, WindowPlugin};
 use bevy::winit::WinitPlugin;
 
 use camera_control::{
-    GuiInputChannel, OrbitCameraState, process_gui_input_system, spawn_viewport_camera_system,
-    update_viewport_camera_system,
+    GuiInputChannel, OrbitCameraState, ViewportEnabled, process_gui_input_system,
+    spawn_viewport_camera_system, update_viewport_camera_system,
 };
 use protocol::{
     QUALITY_AGX, QUALITY_BLOOM, QUALITY_DEFAULT, QUALITY_IBL, QUALITY_MSAA, QUALITY_SHADOWS,
     QUALITY_SSAO,
 };
-use quality::{QualityState, apply_quality_settings_system};
+use quality::{EnvMapOverride, QualityState, QualityTier, apply_quality_settings_system};
 use scene_sync::{
     SceneSyncState, SdfLightMeta, process_scene_events_system, spawn_world_root_system,
 };
@@ -46,6 +48,7 @@ struct CliArgs {
     width: u32,
     height: u32,
     fps: f64,
+    quality_tier: QualityTier,
     quality_flags: u32,
     standalone_demo: bool,
     screenshot_out: Option<PathBuf>,
@@ -55,7 +58,8 @@ struct CliArgs {
     camera_hfov: f32,
     exposure_ev: Option<f32>,
     /// Bake diffuse global illumination (occluded sky light and bounced light).
-    gi: bool,
+    /// When `None`, follows `quality_tier.default_gi()`.
+    gi: Option<bool>,
     /// Overrides the preset's bloom setting when given.
     bloom: Option<bool>,
     /// `.cube` lookup table replacing Bevy's AgX display transform table.
@@ -64,6 +68,12 @@ struct CliArgs {
     sun_angular_diameter_deg: f32,
     /// Shadow-casting samples per directional light (1 = filtered shadow map only).
     sun_shadow_samples: u32,
+    /// Disable main GUI viewport rendering (headless RGB-D / GPU Lidar sensor server mode).
+    no_viewport: bool,
+    /// Environment map IBL override (`--env-map <path|none>` / `--no-default-ibl` / `GZ_BEVY_IBL_HDR`).
+    env_map_override: EnvMapOverride,
+    /// Optional override for IBL intensity in lux (`--ibl-intensity` / `GZ_BEVY_IBL_INTENSITY`).
+    ibl_intensity_override: Option<f32>,
 }
 
 /// Parse an on/off style switch; anything unrecognized keeps `default`.
@@ -75,7 +85,41 @@ fn parse_switch(value: &str, default: bool) -> bool {
     }
 }
 
+/// Parse an env-map CLI/env string (`none`/`off`/`false`/`0` disables IBL; non-empty loads path).
+fn parse_env_map_override(raw: &str) -> EnvMapOverride {
+    let trimmed = raw.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "" | "auto" => EnvMapOverride::Auto,
+        "none" | "off" | "false" | "0" => EnvMapOverride::Disabled,
+        "no_default" | "no-default" => EnvMapOverride::NoDefault,
+        _ => EnvMapOverride::Path(trimmed.to_string()),
+    }
+}
+
 fn parse_args() -> CliArgs {
+    let env_tier = std::env::var("GZ_BEVY_QUALITY_PRESET")
+        .ok()
+        .and_then(|v| QualityTier::parse(&v));
+    let initial_tier = env_tier.unwrap_or(QualityTier::High);
+    let initial_flags = env_tier
+        .map(QualityTier::default_flags)
+        .unwrap_or(QUALITY_DEFAULT);
+
+    let mut env_map_override = std::env::var("GZ_BEVY_IBL_HDR")
+        .ok()
+        .map(|v| parse_env_map_override(&v))
+        .unwrap_or(EnvMapOverride::Auto);
+    if env_map_override == EnvMapOverride::Auto {
+        if let Ok(v) = std::env::var("GZ_BEVY_DEFAULT_IBL") {
+            if !parse_switch(&v, true) {
+                env_map_override = EnvMapOverride::NoDefault;
+            }
+        }
+    }
+    let ibl_intensity_override = std::env::var("GZ_BEVY_IBL_INTENSITY")
+        .ok()
+        .and_then(|v| v.parse::<f32>().ok());
+
     let mut args = CliArgs {
         session: std::env::var("GZ_EXT_RENDER_SESSION").unwrap_or_else(|_| "default".into()),
         endpoint: std::env::var("GZ_EXT_RENDER_ENDPOINT")
@@ -83,7 +127,8 @@ fn parse_args() -> CliArgs {
         width: 1280,
         height: 720,
         fps: 60.0,
-        quality_flags: QUALITY_DEFAULT,
+        quality_tier: initial_tier,
+        quality_flags: initial_flags,
         standalone_demo: false,
         screenshot_out: None,
         screenshot_after_frames: 60,
@@ -94,8 +139,8 @@ fn parse_args() -> CliArgs {
             .ok()
             .and_then(|v| v.parse::<f32>().ok()),
         gi: std::env::var("GZ_BEVY_GI")
-            .map(|v| parse_switch(&v, true))
-            .unwrap_or(true),
+            .ok()
+            .map(|v| parse_switch(&v, true)),
         bloom: None,
         tonemap_lut: std::env::var("GZ_BEVY_TONEMAP_LUT")
             .ok()
@@ -109,6 +154,9 @@ fn parse_args() -> CliArgs {
             .ok()
             .and_then(|v| v.parse::<u32>().ok())
             .unwrap_or(1),
+        no_viewport: false,
+        env_map_override,
+        ibl_intensity_override,
     };
 
     let argv: Vec<String> = std::env::args().collect();
@@ -135,14 +183,38 @@ fn parse_args() -> CliArgs {
                 args.fps = argv[i + 1].parse().unwrap_or(60.0);
                 i += 2;
             }
+            "--quality" | "--quality-preset" if i + 1 < argv.len() => {
+                if let Some(tier) = QualityTier::parse(&argv[i + 1]) {
+                    args.quality_tier = tier;
+                    args.quality_flags = tier.default_flags();
+                }
+                i += 2;
+            }
             "--preset" if i + 1 < argv.len() => {
-                args.quality_flags = match argv[i + 1].as_str() {
-                    "strict" => QUALITY_SHADOWS | QUALITY_MSAA,
-                    "ssao" => {
-                        QUALITY_IBL | QUALITY_SSAO | QUALITY_BLOOM | QUALITY_AGX | QUALITY_SHADOWS
+                match argv[i + 1].to_ascii_lowercase().as_str() {
+                    "strict" => {
+                        args.quality_tier = QualityTier::Medium;
+                        args.quality_flags = QUALITY_SHADOWS | QUALITY_MSAA;
                     }
-                    _ => QUALITY_DEFAULT,
-                };
+                    "ssao" => {
+                        args.quality_tier = QualityTier::Ultra;
+                        args.quality_flags =
+                            QUALITY_IBL | QUALITY_SSAO | QUALITY_BLOOM | QUALITY_AGX | QUALITY_SHADOWS;
+                    }
+                    "default" => {
+                        args.quality_tier = QualityTier::High;
+                        args.quality_flags = QUALITY_DEFAULT;
+                    }
+                    other => {
+                        if let Some(tier) = QualityTier::parse(other) {
+                            args.quality_tier = tier;
+                            args.quality_flags = tier.default_flags();
+                        } else {
+                            args.quality_tier = QualityTier::High;
+                            args.quality_flags = QUALITY_DEFAULT;
+                        }
+                    }
+                }
                 i += 2;
             }
             "--standalone-demo" => {
@@ -178,7 +250,7 @@ fn parse_args() -> CliArgs {
                 i += 2;
             }
             "--gi" if i + 1 < argv.len() => {
-                args.gi = parse_switch(&argv[i + 1], args.gi);
+                args.gi = Some(parse_switch(&argv[i + 1], true));
                 i += 2;
             }
             "--bloom" if i + 1 < argv.len() => {
@@ -199,6 +271,24 @@ fn parse_args() -> CliArgs {
             }
             "--tonemap-lut" if i + 1 < argv.len() => {
                 args.tonemap_lut = Some(PathBuf::from(&argv[i + 1])).filter(|p| !p.as_os_str().is_empty());
+                i += 2;
+            }
+            "--no-viewport" | "--sensors-only" => {
+                args.no_viewport = true;
+                i += 1;
+            }
+            "--env-map" | "--ibl-hdr" if i + 1 < argv.len() => {
+                args.env_map_override = parse_env_map_override(&argv[i + 1]);
+                i += 2;
+            }
+            "--no-default-ibl" => {
+                if args.env_map_override == EnvMapOverride::Auto {
+                    args.env_map_override = EnvMapOverride::NoDefault;
+                }
+                i += 1;
+            }
+            "--ibl-intensity" if i + 1 < argv.len() => {
+                args.ibl_intensity_override = argv[i + 1].parse().ok();
                 i += 2;
             }
             _ => {
@@ -366,30 +456,46 @@ fn main() {
     let prefix = format!("gz_ext/{}", args.session);
     let service_name = format!("org.gazebosim.ext_renderer.{}", args.session);
 
-    // Open Zenoh 1.8 peer listener with POSIX SHM enabled
-    let z_sess = ZenohSession::open(&args.endpoint, true, 16 * 1024 * 1024);
-    let (scene_sub, scene_rx, snapshot_pub, input_sub, input_rx, slot_sub, slot_rx, frame_pub) =
-        if let Some(ref s) = z_sess {
-            let (ss, sr) = s
-                .declare_subscriber(&format!("{prefix}/scene/events"))
-                .unzip();
-            let sp = s.declare_publisher(&format!("{prefix}/scene/snapshot_req"));
-            let (is, ir) = s
-                .declare_subscriber(&format!("{prefix}/gui/input"))
-                .unzip();
-            let (ls, lr) = s
-                .declare_subscriber(&format!("{prefix}/gui/slot_acquired"))
-                .unzip();
-            let fp = s.declare_publisher(&format!("{prefix}/gui/frame_ready"));
-            (ss, sr, sp, is, ir, ls, lr, fp)
-        } else {
-            (None, None, None, None, None, None, None, None)
-        };
+    // Open Zenoh 1.8 peer listener with 64 MB POSIX SHM pool (for zero-copy RGB-D/Lidar publishing)
+    let z_sess = ZenohSession::open(&args.endpoint, true, 64 * 1024 * 1024);
+    let (
+        scene_sub,
+        scene_rx,
+        snapshot_pub,
+        input_sub,
+        input_rx,
+        slot_sub,
+        slot_rx,
+        frame_pub,
+        sensor_trig_sub,
+        sensor_trig_rx,
+        sensor_data_pub,
+    ) = if let Some(ref s) = z_sess {
+        let (ss, sr) = s
+            .declare_subscriber(&format!("{prefix}/scene/events"))
+            .unzip();
+        let sp = s.declare_publisher(&format!("{prefix}/scene/snapshot_req"));
+        let (is, ir) = s
+            .declare_subscriber(&format!("{prefix}/gui/input"))
+            .unzip();
+        let (ls, lr) = s
+            .declare_subscriber(&format!("{prefix}/gui/slot_acquired"))
+            .unzip();
+        let fp = s.declare_publisher(&format!("{prefix}/gui/frame_ready"));
+        let (sts, strx) = s
+            .declare_subscriber(&format!("{prefix}/sensor/trigger"))
+            .unzip();
+        let sdp = s.declare_publisher(&format!("{prefix}/sensor/data"));
+        (ss, sr, sp, is, ir, ls, lr, fp, sts, strx, sdp)
+    } else {
+        (None, None, None, None, None, None, None, None, None, None, None)
+    };
 
     let shared = Arc::new(SwapchainSharedState::new(&service_name, frame_pub));
-    shared
-        .quality_flags
-        .store(args.quality_flags, Ordering::Relaxed);
+    shared.quality_flags.store(
+        protocol::pack_quality_flags(args.quality_flags, args.quality_tier.to_wire_code()),
+        Ordering::Relaxed,
+    );
 
     let mut cam_state = OrbitCameraState::default();
     if let Some([x, y, z, roll, pitch, yaw]) = args.camera_pose_override {
@@ -407,53 +513,76 @@ fn main() {
     }
 
     let mut quality = QualityState::default();
+    quality.tier = args.quality_tier;
     quality.flags = args.quality_flags;
+    quality.env_map_override = args.env_map_override.clone();
+    quality.ibl_intensity_override = args.ibl_intensity_override;
     if let Some(ev) = args.exposure_ev {
         quality.exposure_ev = ev;
     }
     if args.standalone_demo {
         quality.world_has_sky = true;
     }
+    let gi_enabled = args.gi.unwrap_or_else(|| args.quality_tier.default_gi());
+    let aniso = args.quality_tier.anisotropy();
 
-    let frame_dt = Duration::from_secs_f64(1.0 / args.fps.clamp(5.0, 240.0));
+    let frame_dt = if args.no_viewport || args.fps <= 0.0 {
+        Duration::ZERO
+    } else {
+        Duration::from_secs_f64(1.0 / args.fps.clamp(5.0, 1000.0))
+    };
 
     let mut default_sampler = ImageSamplerDescriptor::linear();
-    default_sampler.set_anisotropic_filter(16);
+    default_sampler.set_anisotropic_filter(aniso);
+
+    let mut default_plugins = DefaultPlugins
+        .set(LogPlugin {
+            filter: "info,bevy_gltf::loader=error,wgpu=error".into(),
+            ..default()
+        })
+        .set(ImagePlugin {
+            default_sampler: default_sampler.clone(),
+        })
+        .set(GltfPlugin {
+            default_sampler,
+            ..default()
+        })
+        .set(AssetPlugin {
+            unapproved_path_mode: UnapprovedPathMode::Allow,
+            ..default()
+        })
+        .set(WindowPlugin {
+            primary_window: None,
+            exit_condition: ExitCondition::DontExit,
+            ..default()
+        })
+        .disable::<WinitPlugin>();
+    if args.no_viewport {
+        // In lockstep headless sensor mode, PipelinedRenderingPlugin's cross-thread sync
+        // only adds latency without overlapping frames.
+        default_plugins = default_plugins.disable::<PipelinedRenderingPlugin>();
+    }
 
     let mut app = App::new();
-    app.add_plugins(
-        DefaultPlugins
-            .set(LogPlugin {
-                filter: "info,bevy_gltf::loader=error,wgpu=error".into(),
-                ..default()
-            })
-            .set(ImagePlugin {
-                default_sampler: default_sampler.clone(),
-            })
-            .set(GltfPlugin {
-                default_sampler,
-                ..default()
-            })
-            .set(AssetPlugin {
-                unapproved_path_mode: UnapprovedPathMode::Allow,
-                ..default()
-            })
-            .set(WindowPlugin {
-                primary_window: None,
-                exit_condition: ExitCondition::DontExit,
-                ..default()
-            })
-            .disable::<WinitPlugin>(),
-    )
+    app.add_plugins(default_plugins)
     .add_plugins(ScheduleRunnerPlugin::run_loop(frame_dt))
     .add_plugins(ExternalSwapchainPlugin {
         shared: shared.clone(),
         initial_width: args.width,
         initial_height: args.height,
+        enabled: !args.no_viewport,
     })
+    .insert_resource(DirectionalLightShadowMap {
+        size: args.quality_tier.dir_shadow_map_size(),
+    })
+    .insert_resource(PointLightShadowMap {
+        size: args.quality_tier.local_shadow_map_size(),
+    })
+    .insert_resource(mipmap::MipmapConfig { anisotropy: aniso })
     .insert_resource(cam_state)
+    .insert_resource(ViewportEnabled(!args.no_viewport))
     .insert_resource(quality)
-    .insert_resource(gi_bake::GiBakeState::new(args.gi))
+    .insert_resource(gi_bake::GiBakeState::new(gi_enabled))
     .insert_resource(tonemap_lut::TonemapLutConfig {
         path: args.tonemap_lut.clone(),
     })
@@ -462,6 +591,13 @@ fn main() {
         samples: args.sun_shadow_samples.max(1),
     })
     .insert_resource(SceneSyncState::new(scene_sub, scene_rx, snapshot_pub))
+    .insert_resource(sensors::SensorManager::new(
+        sensor_trig_sub,
+        sensor_trig_rx,
+        sensor_data_pub,
+        args.no_viewport,
+    ))
+    .add_plugins(sensors::ExternalSensorsPlugin)
     .insert_resource(GuiInputChannel {
         _input_sub: input_sub,
         input_rx,
@@ -494,6 +630,7 @@ fn main() {
             sun_shadows::sun_shadow_system,
             gi_bake::gi_bake_system,
             gi_bake::sync_ambient_occlusion_radius_system,
+            sensors::process_sensors_main_system,
             update_viewport_camera_system,
             auto_screenshot_system,
         )

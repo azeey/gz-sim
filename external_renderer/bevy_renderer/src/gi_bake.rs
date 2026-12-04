@@ -1416,6 +1416,7 @@ pub fn gi_bake_system(
     let active = gi.enabled
         && (quality.flags & QUALITY_IBL) != 0
         && quality.env_map_cubemap.is_some()
+        && !quality.env_map_is_default
         && sync.received_snapshot;
     gi.active = active;
     if !active {

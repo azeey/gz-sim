@@ -16,6 +16,8 @@ find_package(gz-sim REQUIRED)
 find_package(gz-gui REQUIRED)
 find_package(gz-common REQUIRED COMPONENTS graphics)
 find_package(gz-math REQUIRED)
+find_package(gz-msgs REQUIRED)
+find_package(gz-transport REQUIRED)
 find_package(gz-plugin REQUIRED COMPONENTS register)
 find_package(sdformat REQUIRED)
 find_package(zenohc REQUIRED)
@@ -38,6 +40,8 @@ target_link_libraries(gz-sim-external-renderer-system PRIVATE
   gz-common::gz-common
   gz-common::graphics
   gz-math::gz-math
+  gz-msgs::gz-msgs
+  gz-transport::gz-transport
   gz-plugin::register
   sdformat::sdformat
   zenohc::lib

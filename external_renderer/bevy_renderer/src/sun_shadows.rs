@@ -19,7 +19,7 @@ use std::f32::consts::TAU;
 use bevy::light::{CascadeShadowConfig, DirectionalLight, DirectionalLightShadowMap};
 use bevy::prelude::*;
 
-use crate::camera_control::MainViewportCamera;
+use crate::camera_control::{MainViewportCamera, ViewportEnabled};
 use crate::protocol::{QUALITY_SHADOWS, QUALITY_SSAO};
 use crate::quality::QualityState;
 use crate::scene_sync::SdfLightMeta;
@@ -151,6 +151,7 @@ pub fn sun_shadow_system(
     settings: Res<SunShadowSettings>,
     quality: Res<QualityState>,
     shadow_map: Res<DirectionalLightShadowMap>,
+    vp_enabled: Option<Res<ViewportEnabled>>,
     cameras: Query<(&Projection, &GlobalTransform), With<MainViewportCamera>>,
     mut suns: Query<
         (
@@ -166,8 +167,11 @@ pub fn sun_shadow_system(
     >,
     mut samples: Query<(&mut DirectionalLight, &mut Transform, &SunSample)>,
 ) {
-    let soft_shadows =
-        (quality.flags & QUALITY_SHADOWS) != 0 && (quality.flags & QUALITY_SSAO) != 0;
+    let viewport_active = vp_enabled.map(|v| v.0).unwrap_or(true);
+    let soft_shadows = (quality.flags & QUALITY_SHADOWS) != 0
+        && (quality.flags & QUALITY_SSAO) != 0
+        && viewport_active
+        && quality.tier.pcss_enabled();
     let sun_count = suns.iter().count().max(1);
     let max_samples = (MAX_DIRECTIONAL_LIGHTS / sun_count).max(1) as u32;
     let camera = cameras.single().ok();

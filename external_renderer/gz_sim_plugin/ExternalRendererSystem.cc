@@ -5,9 +5,14 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
+#include <cstdlib>
 #include <filesystem>
 #include <iostream>
+#include <limits>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -24,32 +29,45 @@
 #include <gz/math/Pose3.hh>
 #include <gz/math/Vector2.hh>
 #include <gz/math/Vector3.hh>
+#include <gz/msgs/camera_info.pb.h>
+#include <gz/msgs/image.pb.h>
+#include <gz/msgs/laserscan.pb.h>
+#include <gz/msgs/pointcloud_packed.pb.h>
+#include <gz/msgs/PointCloudPackedUtils.hh>
+#include <gz/msgs/Utility.hh>
 #include <gz/plugin/Register.hh>
 #include <gz/sim/Util.hh>
 #include <gz/sim/components/CastShadows.hh>
 #include <gz/sim/components/Geometry.hh>
+#include <gz/sim/components/GpuLidar.hh>
 #include <gz/sim/components/Light.hh>
 #include <gz/sim/components/Material.hh>
 #include <gz/sim/components/Name.hh>
 #include <gz/sim/components/ParentEntity.hh>
 #include <gz/sim/components/Pose.hh>
+#include <gz/sim/components/RgbdCamera.hh>
 #include <gz/sim/components/Scene.hh>
 #include <gz/sim/components/SourceFilePath.hh>
 #include <gz/sim/components/Visual.hh>
 #include <gz/sim/components/World.hh>
+#include <gz/transport/Node.hh>
+#include <gz/transport/TopicUtils.hh>
 
 #include <sdf/Box.hh>
+#include <sdf/Camera.hh>
 #include <sdf/Capsule.hh>
 #include <sdf/Cone.hh>
 #include <sdf/Cylinder.hh>
 #include <sdf/Ellipsoid.hh>
 #include <sdf/Geometry.hh>
+#include <sdf/Lidar.hh>
 #include <sdf/Light.hh>
 #include <sdf/Material.hh>
 #include <sdf/Mesh.hh>
 #include <sdf/Pbr.hh>
 #include <sdf/Plane.hh>
 #include <sdf/Scene.hh>
+#include <sdf/Sensor.hh>
 #include <sdf/Sky.hh>
 #include <sdf/Sphere.hh>
 
@@ -150,8 +168,56 @@ class ExternalRendererSystemPrivate
   std::string zenohEndpoint;
   ext_render::ZenohNode zenoh;
   std::shared_ptr<ext_render::ZenohNode::Publisher> scenePub;
+  std::shared_ptr<ext_render::ZenohNode::Publisher> sensorTrigPub;
+  transport::Node gzNode;
 
   std::atomic<bool> snapshotRequested{true};
+  std::atomic<bool> rendererConnected{false};
+  bool initialConnectWaitDone{false};
+  bool syncSensors{false};
+  int syncSensorTimeoutMs{5000};
+  bool logSensorStats{false};
+
+  struct SensorEntry
+  {
+    Entity entity{kNullEntity};
+    ext_render::SensorKind kind{ext_render::SensorKind::RgbdCamera};
+    ext_render::SensorUpsertWire config{};
+    std::string topic;
+    std::string infoTopic;
+    std::string frameId;
+    double periodSec{1.0 / 30.0};
+    double nextTriggerSimTime{-1.0};
+    uint64_t nextSeq{1};
+    uint64_t inFlightSeq{0};
+    uint64_t lastCompletedSeq{0};
+    math::Pose3d lastTriggerPose;
+    std::chrono::steady_clock::time_point triggerWallTime;
+
+    // Gazebo transport publishers
+    transport::Node::Publisher imagePub;       // RGBD: <topic>/image
+    transport::Node::Publisher depthPub;       // RGBD: <topic>/depth_image
+    transport::Node::Publisher infoPub;        // RGBD: <topic>/camera_info
+    transport::Node::Publisher pointPub;       // RGBD & Lidar: <topic>/points
+    transport::Node::Publisher scanPub;        // Lidar: <topic>
+
+    // Reusable pre-initialized protobuf templates
+    msgs::PointCloudPacked rgbdCloudMsg;
+    msgs::PointCloudPacked lidarCloudMsg;
+    msgs::LaserScan scanMsg;
+    msgs::CameraInfo infoMsg;
+
+    // Performance counters
+    uint64_t framesReceived{0};
+    double sumRenderMs{0.0};
+    double sumRttMs{0.0};
+  };
+
+  std::mutex sensorMtx;
+  std::condition_variable sensorCv;
+  std::unordered_map<Entity, std::unique_ptr<SensorEntry>> sensors;
+  ext_render::PacketBuilder trigBuilder;
+
   struct RectLightConfig
   {
     uint64_t id{0};
@@ -172,6 +238,7 @@ class ExternalRendererSystemPrivate
   float configCameraHfov{1.0472f};
   std::string configEnvMapUri;
   float configEnvMapIntensity{350.0f};
+  bool configDisableDefaultIbl{false};
   bool hasConfigSkyIntensity{false};
   float configSkyIntensity{1.0f};
   std::vector<RectLightConfig> configRectLights;
@@ -686,6 +753,12 @@ class ExternalRendererSystemPrivate
     {
       cfg.sky_intensity = configSkyIntensity;
     }
+    if (configDisableDefaultIbl ||
+        (resolvedEnvMap.empty() && cfg.has_sky == 0 && hasConfigSkyIntensity &&
+         configSkyIntensity <= 1e-4f))
+    {
+      cfg.flags |= ext_render::kWorldCfgNoDefaultIbl;
+    }
 
     builder.Reset(ext_render::MsgType::WorldConfig, 1);
     builder.AppendPod(cfg);
@@ -733,6 +806,9 @@ class ExternalRendererSystemPrivate
     lw.color[3] = light.Diffuse().A();
     lw.inner_angle = static_cast<float>(light.SpotInnerAngle().Radian());
     lw.outer_angle = static_cast<float>(light.SpotOuterAngle().Radian());
+    lw.atten_constant = static_cast<float>(light.ConstantAttenuationFactor());
+    lw.atten_linear = static_cast<float>(light.LinearAttenuationFactor());
+    lw.atten_quadratic = static_cast<float>(light.QuadraticAttenuationFactor());
 
     builder.Reset(ext_render::MsgType::LightUpsert, 1);
     builder.AppendPod(lw);
@@ -923,6 +999,617 @@ class ExternalRendererSystemPrivate
     sentVisuals.insert(entity);
   }
 
+  static void SetStamp(msgs::Header *hdr, double simTimeSec)
+  {
+    if (!hdr) return;
+    double secWhole = std::floor(simTimeSec);
+    int64_t sec = static_cast<int64_t>(secWhole);
+    int32_t nsec = static_cast<int32_t>(std::llround((simTimeSec - secWhole) * 1e9));
+    if (nsec >= 1000000000)
+    {
+      sec += 1;
+      nsec -= 1000000000;
+    }
+    else if (nsec < 0)
+    {
+      sec -= 1;
+      nsec += 1000000000;
+    }
+    hdr->mutable_stamp()->set_sec(sec);
+    hdr->mutable_stamp()->set_nsec(nsec);
+  }
+
+  static void SetFrameId(msgs::Header *hdr, const std::string &frameId)
+  {
+    if (!hdr) return;
+    for (int i = 0; i < hdr->data_size(); ++i)
+    {
+      if (hdr->data(i).key() == "frame_id")
+      {
+        hdr->mutable_data(i)->clear_value();
+        hdr->mutable_data(i)->add_value(frameId);
+        return;
+      }
+    }
+    auto *d = hdr->add_data();
+    d->set_key("frame_id");
+    d->add_value(frameId);
+  }
+
+  static std::string ResolveSensorTopic(Entity entity,
+                                        const sdf::Sensor &sdfSensor,
+                                        const EntityComponentManager &ecm)
+  {
+    std::string topic = sdfSensor.Topic();
+    if (topic.empty())
+    {
+      topic = scopedName(entity, ecm, "/", false);
+    }
+    return transport::TopicUtils::AsValidTopic(topic);
+  }
+
+  void SendSensorUpsert(const SensorEntry &entry)
+  {
+    if (!scenePub) return;
+    builder.Reset(ext_render::MsgType::SensorUpsert, 1);
+    builder.AppendPod(entry.config);
+    scenePub->Publish(builder.Finish(), false);
+  }
+
+  void RegisterRgbdCamera(Entity entity,
+                          const sdf::Sensor &sdfSensor,
+                          const EntityComponentManager &ecm)
+  {
+    const sdf::Camera *cam = sdfSensor.CameraSensor();
+    if (!cam) return;
+    const uint32_t w = cam->ImageWidth();
+    const uint32_t h = cam->ImageHeight();
+    if (w == 0 || h == 0) return;
+
+    std::lock_guard<std::mutex> lk(sensorMtx);
+    auto it = sensors.find(entity);
+    if (it != sensors.end())
+    {
+      it->second->config.pose = ToPoseWire(worldPose(entity, ecm));
+      SendSensorUpsert(*it->second);
+      return;
+    }
+
+    auto entry = std::make_unique<SensorEntry>();
+    entry->entity = entity;
+    entry->kind = ext_render::SensorKind::RgbdCamera;
+    entry->topic = ResolveSensorTopic(entity, sdfSensor, ecm);
+    entry->infoTopic = !cam->CameraInfoTopic().empty()
+        ? transport::TopicUtils::AsValidTopic(cam->CameraInfoTopic())
+        : transport::TopicUtils::AsValidTopic(entry->topic + "/camera_info");
+    entry->frameId = scopedName(entity, ecm, "::", false);
+    const double rate = sdfSensor.UpdateRate() > 0.0 ? sdfSensor.UpdateRate() : 30.0;
+    entry->periodSec = 1.0 / rate;
+
+    auto &cfg = entry->config;
+    cfg.entity_id = static_cast<uint64_t>(entity);
+    cfg.kind = static_cast<uint8_t>(ext_render::SensorKind::RgbdCamera);
+    cfg.enabled = 1;
+    cfg.pose = ToPoseWire(worldPose(entity, ecm));
+    cfg.update_rate = static_cast<float>(rate);
+    cfg.width = w;
+    cfg.height = h;
+    cfg.hfov = static_cast<float>(cam->HorizontalFov().Radian());
+    cfg.near_clip = static_cast<float>(cam->NearClip());
+    cfg.far_clip = static_cast<float>(cam->FarClip());
+    cfg.depth_near = (cam->HasDepthCamera() && cam->HasDepthNearClip())
+        ? static_cast<float>(cam->DepthNearClip())
+        : 0.0f;
+    cfg.depth_far = (cam->HasDepthCamera() && cam->HasDepthFarClip())
+        ? static_cast<float>(cam->DepthFarClip())
+        : 0.0f;
+    cfg.output_mask = ext_render::kSensorOutRgb | ext_render::kSensorOutDepth;
+
+    // Advertise exact Gazebo RgbdCameraSensor topics
+    entry->imagePub = gzNode.Advertise<msgs::Image>(entry->topic + "/image");
+    entry->depthPub = gzNode.Advertise<msgs::Image>(entry->topic + "/depth_image");
+    entry->pointPub = gzNode.Advertise<msgs::PointCloudPacked>(entry->topic + "/points");
+    entry->infoPub = gzNode.Advertise<msgs::CameraInfo>(entry->infoTopic);
+
+    // Pre-initialize CameraInfo template
+    const double fx = static_cast<double>(w) / (2.0 * std::tan(cfg.hfov * 0.5));
+    const double fy = fx;
+    const double cx = static_cast<double>(w) * 0.5;
+    const double cy = static_cast<double>(h) * 0.5;
+    entry->infoMsg.set_width(w);
+    entry->infoMsg.set_height(h);
+    auto *intr = entry->infoMsg.mutable_intrinsics();
+    for (double v : {fx, 0.0, cx, 0.0, fy, cy, 0.0, 0.0, 1.0}) intr->add_k(v);
+    auto *proj = entry->infoMsg.mutable_projection();
+    for (double v : {fx, 0.0, cx, 0.0, 0.0, fy, cy, 0.0, 0.0, 0.0, 1.0, 0.0}) proj->add_p(v);
+    for (double v : {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0})
+      entry->infoMsg.add_rectification_matrix(v);
+    SetFrameId(entry->infoMsg.mutable_header(), entry->frameId);
+
+    // Pre-initialize RGB-D PointCloudPacked template (xyz + rgb)
+    msgs::InitPointCloudPacked(entry->rgbdCloudMsg, entry->frameId, true,
+        {{"xyz", msgs::PointCloudPacked::Field::FLOAT32},
+         {"rgb", msgs::PointCloudPacked::Field::FLOAT32}});
+    entry->rgbdCloudMsg.set_width(w);
+    entry->rgbdCloudMsg.set_height(h);
+    entry->rgbdCloudMsg.set_row_step(entry->rgbdCloudMsg.point_step() * w);
+
+    SendSensorUpsert(*entry);
+    gzmsg << "[ExternalRendererSystem] Registered RGB-D sensor '" << sdfSensor.Name()
+          << "' (" << w << "x" << h << " @ " << rate << " Hz) on "
+          << entry->topic << "/{image,depth_image,points,camera_info}" << std::endl;
+    sensors[entity] = std::move(entry);
+  }
+
+  void RegisterGpuLidar(Entity entity,
+                        const sdf::Sensor &sdfSensor,
+                        const EntityComponentManager &ecm)
+  {
+    const sdf::Lidar *lidar = sdfSensor.LidarSensor();
+    if (!lidar) return;
+    const uint32_t hCount = std::max(1u, lidar->HorizontalScanSamples());
+    const uint32_t vCount = std::max(1u, lidar->VerticalScanSamples());
+
+    std::lock_guard<std::mutex> lk(sensorMtx);
+    auto it = sensors.find(entity);
+    if (it != sensors.end())
+    {
+      it->second->config.pose = ToPoseWire(worldPose(entity, ecm));
+      SendSensorUpsert(*it->second);
+      return;
+    }
+
+    auto entry = std::make_unique<SensorEntry>();
+    entry->entity = entity;
+    entry->kind = ext_render::SensorKind::GpuLidar;
+    entry->topic = ResolveSensorTopic(entity, sdfSensor, ecm);
+    entry->frameId = scopedName(entity, ecm, "::", false);
+    const double rate = sdfSensor.UpdateRate() > 0.0 ? sdfSensor.UpdateRate() : 10.0;
+    entry->periodSec = 1.0 / rate;
+
+    auto &cfg = entry->config;
+    cfg.entity_id = static_cast<uint64_t>(entity);
+    cfg.kind = static_cast<uint8_t>(ext_render::SensorKind::GpuLidar);
+    cfg.enabled = 1;
+    cfg.pose = ToPoseWire(worldPose(entity, ecm));
+    cfg.update_rate = static_cast<float>(rate);
+    cfg.width = hCount;
+    cfg.height = vCount;
+    cfg.near_clip = static_cast<float>(lidar->RangeMin());
+    cfg.far_clip = static_cast<float>(lidar->RangeMax());
+    cfg.h_angle_min = static_cast<float>(lidar->HorizontalScanMinAngle().Radian());
+    cfg.h_angle_max = static_cast<float>(lidar->HorizontalScanMaxAngle().Radian());
+    cfg.v_angle_min = static_cast<float>(lidar->VerticalScanMinAngle().Radian());
+    cfg.v_angle_max = static_cast<float>(lidar->VerticalScanMaxAngle().Radian());
+    cfg.output_mask = ext_render::kSensorOutDepth;
+
+    // Advertise exact Gazebo GpuLidarSensor topics
+    entry->scanPub = gzNode.Advertise<msgs::LaserScan>(entry->topic);
+    entry->pointPub = gzNode.Advertise<msgs::PointCloudPacked>(entry->topic + "/points");
+
+    // Pre-initialize LaserScan template
+    const double hStep = hCount > 1
+        ? (cfg.h_angle_max - cfg.h_angle_min) / static_cast<double>(hCount - 1)
+        : 0.0;
+    const double vStep = vCount > 1
+        ? (cfg.v_angle_max - cfg.v_angle_min) / static_cast<double>(vCount - 1)
+        : 0.0;
+    entry->scanMsg.set_frame(entry->frameId);
+    entry->scanMsg.set_angle_min(cfg.h_angle_min);
+    entry->scanMsg.set_angle_max(cfg.h_angle_max);
+    entry->scanMsg.set_angle_step(hStep);
+    entry->scanMsg.set_count(hCount);
+    entry->scanMsg.set_vertical_angle_min(cfg.v_angle_min);
+    entry->scanMsg.set_vertical_angle_max(cfg.v_angle_max);
+    entry->scanMsg.set_vertical_angle_step(vStep);
+    entry->scanMsg.set_vertical_count(vCount);
+    entry->scanMsg.set_range_min(cfg.near_clip);
+    entry->scanMsg.set_range_max(cfg.far_clip);
+    SetFrameId(entry->scanMsg.mutable_header(), entry->frameId);
+
+    // Pre-initialize Lidar PointCloudPacked template (xyz + intensity + ring)
+    msgs::InitPointCloudPacked(entry->lidarCloudMsg, entry->frameId, false,
+        {{"xyz", msgs::PointCloudPacked::Field::FLOAT32},
+         {"intensity", msgs::PointCloudPacked::Field::FLOAT32},
+         {"ring", msgs::PointCloudPacked::Field::UINT16}});
+    entry->lidarCloudMsg.set_width(hCount);
+    entry->lidarCloudMsg.set_height(vCount);
+    entry->lidarCloudMsg.set_row_step(entry->lidarCloudMsg.point_step() * hCount);
+
+    SendSensorUpsert(*entry);
+    gzmsg << "[ExternalRendererSystem] Registered GPU Lidar sensor '" << sdfSensor.Name()
+          << "' (" << hCount << "x" << vCount << " @ " << rate << " Hz) on "
+          << entry->topic << " (+ /points)" << std::endl;
+    sensors[entity] = std::move(entry);
+  }
+
+  void OnSensorData(const uint8_t *data, size_t len, bool /*is_shm*/)
+  {
+    if (len < sizeof(ext_render::MsgHeader) + sizeof(ext_render::SensorDataWire)) return;
+    ext_render::MsgHeader hdr{};
+    std::memcpy(&hdr, data, sizeof(hdr));
+    if (hdr.magic != ext_render::kProtocolMagic ||
+        hdr.msg_type != static_cast<uint16_t>(ext_render::MsgType::SensorData))
+      return;
+
+    ext_render::SensorDataWire sd{};
+    std::memcpy(&sd, data + sizeof(hdr), sizeof(sd));
+    const size_t baseOff = sizeof(hdr) + sizeof(sd);
+    const size_t totalNeeded = baseOff + sd.rgb_bytes + sd.depth_bytes + sd.intensity_bytes;
+    if (len < totalNeeded) return;
+
+    const uint8_t *rgbPtr = (sd.has_rgb && sd.rgb_bytes > 0) ? (data + baseOff) : nullptr;
+    const uint8_t *depthBytesPtr = (sd.has_depth && sd.depth_bytes > 0)
+        ? (data + baseOff + sd.rgb_bytes)
+        : nullptr;
+    const uint8_t *intBytesPtr = (sd.has_intensity && sd.intensity_bytes > 0)
+        ? (data + baseOff + sd.rgb_bytes + sd.depth_bytes)
+        : nullptr;
+
+    rendererConnected.store(true, std::memory_order_release);
+
+    std::unique_lock<std::mutex> lk(sensorMtx);
+    auto it = sensors.find(static_cast<Entity>(sd.entity_id));
+    if (it == sensors.end()) return;
+    SensorEntry &entry = *it->second;
+
+    const auto now = std::chrono::steady_clock::now();
+    const double rttMs = std::chrono::duration<double, std::milli>(
+        now - entry.triggerWallTime).count();
+    entry.framesReceived += 1;
+    entry.sumRenderMs += sd.render_ms;
+    entry.sumRttMs += rttMs;
+    if (logSensorStats && (entry.framesReceived <= 3 || entry.framesReceived % 20 == 0))
+    {
+      gzmsg << "[ExtSensorStats] topic=" << entry.topic
+            << " kind=" << (entry.kind == ext_render::SensorKind::RgbdCamera ? "rgbd" : "lidar")
+            << " seq=" << sd.seq
+            << " render_ms=" << sd.render_ms
+            << " rtt_ms=" << rttMs << std::endl;
+    }
+
+    const uint32_t w = sd.width;
+    const uint32_t h = sd.height;
+    const size_t count = static_cast<size_t>(w) * h;
+
+    if (entry.kind == ext_render::SensorKind::RgbdCamera)
+    {
+      if (entry.infoPub && entry.infoPub.HasConnections())
+      {
+        SetStamp(entry.infoMsg.mutable_header(), sd.sim_time);
+        entry.infoPub.Publish(entry.infoMsg);
+      }
+
+      if (rgbPtr && sd.rgb_bytes >= count * 3 &&
+          entry.imagePub && entry.imagePub.HasConnections())
+      {
+        msgs::Image msg;
+        msg.set_width(w);
+        msg.set_height(h);
+        msg.set_step(w * 3);
+        msg.set_pixel_format_type(msgs::PixelFormatType::RGB_INT8);
+        SetStamp(msg.mutable_header(), sd.sim_time);
+        SetFrameId(msg.mutable_header(), entry.frameId);
+        msg.set_data(rgbPtr, count * 3);
+        entry.imagePub.Publish(msg);
+      }
+
+      if (depthBytesPtr && sd.depth_bytes >= count * sizeof(float))
+      {
+        if (entry.depthPub && entry.depthPub.HasConnections())
+        {
+          msgs::Image msg;
+          msg.set_width(w);
+          msg.set_height(h);
+          msg.set_step(w * sizeof(float));
+          msg.set_pixel_format_type(msgs::PixelFormatType::R_FLOAT32);
+          SetStamp(msg.mutable_header(), sd.sim_time);
+          SetFrameId(msg.mutable_header(), entry.frameId);
+          msg.set_data(depthBytesPtr, count * sizeof(float));
+          entry.depthPub.Publish(msg);
+        }
+
+        if (rgbPtr && sd.rgb_bytes >= count * 3 &&
+            entry.pointPub && entry.pointPub.HasConnections())
+        {
+          // Fill RGB-D PointCloudPacked matching gz-sensors PointCloudUtil::FillMsg
+          auto &pmsg = entry.rgbdCloudMsg;
+          SetStamp(pmsg.mutable_header(), sd.sim_time);
+          std::string *buf = pmsg.mutable_data();
+          buf->resize(static_cast<size_t>(pmsg.row_step()) * h);
+          char *dst = buf->data();
+          const uint32_t pstep = pmsg.point_step();
+          const uint32_t offX = pmsg.field(0).offset();
+          const uint32_t offY = pmsg.field(1).offset();
+          const uint32_t offZ = pmsg.field(2).offset();
+          const uint32_t offRgb = pmsg.field(3).offset();
+          const double fl = static_cast<double>(w) /
+              (2.0 * std::tan(static_cast<double>(entry.config.hfov) * 0.5));
+          const double invFl = (fl > 0.0) ? (1.0 / fl) : 0.0;
+          bool isDense = true;
+          for (uint32_t j = 0; j < h; ++j)
+          {
+            const float tanP = (h > 1)
+                ? static_cast<float>((static_cast<double>(h - j - 1) - 0.5 * (h - 1)) * invFl)
+                : 0.0f;
+            for (uint32_t i = 0; i < w; ++i)
+            {
+              float d = 0.0f;
+              std::memcpy(&d, depthBytesPtr + (static_cast<size_t>(j) * w + i) * sizeof(float), sizeof(float));
+              if (isDense && (std::isnan(d) || std::isinf(d))) isDense = false;
+              const float tanY = (w > 1)
+                  ? static_cast<float>((0.5 * (w - 1) - static_cast<double>(i)) * invFl)
+                  : 0.0f;
+              const float x = d;
+              const float y = d * tanY;
+              const float z = d * tanP;
+              std::memcpy(dst + offX, &x, 4);
+              std::memcpy(dst + offY, &y, 4);
+              std::memcpy(dst + offZ, &z, 4);
+              const size_t rgbOff = (static_cast<size_t>(j) * w + i) * 3;
+              dst[offRgb + 0] = static_cast<char>(rgbPtr[rgbOff + 2]);
+              dst[offRgb + 1] = static_cast<char>(rgbPtr[rgbOff + 1]);
+              dst[offRgb + 2] = static_cast<char>(rgbPtr[rgbOff + 0]);
+              dst[offRgb + 3] = static_cast<char>(0xFF);
+              dst += pstep;
+            }
+          }
+          pmsg.set_is_dense(isDense);
+          entry.pointPub.Publish(pmsg);
+        }
+      }
+    }
+    else if (entry.kind == ext_render::SensorKind::GpuLidar &&
+             depthBytesPtr && sd.depth_bytes >= count * sizeof(float))
+    {
+      if (entry.scanPub && entry.scanPub.HasConnections())
+      {
+        auto &smsg = entry.scanMsg;
+        SetStamp(smsg.mutable_header(), sd.sim_time);
+        msgs::Set(smsg.mutable_world_pose(), entry.lastTriggerPose);
+        if (static_cast<size_t>(smsg.ranges_size()) != count)
+        {
+          smsg.clear_ranges();
+          smsg.clear_intensities();
+          smsg.mutable_ranges()->Resize(static_cast<int>(count), 0.0);
+          smsg.mutable_intensities()->Resize(static_cast<int>(count), 0.0);
+        }
+        auto *ranges = smsg.mutable_ranges()->mutable_data();
+        auto *intens = smsg.mutable_intensities()->mutable_data();
+        for (size_t idx = 0; idx < count; ++idx)
+        {
+          float r = 0.0f;
+          std::memcpy(&r, depthBytesPtr + idx * sizeof(float), sizeof(float));
+          ranges[idx] = static_cast<double>(r);
+          float iv = 0.0f;
+          if (intBytesPtr && sd.intensity_bytes >= (idx + 1) * sizeof(float))
+          {
+            std::memcpy(&iv, intBytesPtr + idx * sizeof(float), sizeof(float));
+          }
+          intens[idx] = static_cast<double>(iv);
+        }
+        entry.scanPub.Publish(smsg);
+      }
+
+      if (entry.pointPub && entry.pointPub.HasConnections())
+      {
+        auto &pmsg = entry.lidarCloudMsg;
+        SetStamp(pmsg.mutable_header(), sd.sim_time);
+        std::string *buf = pmsg.mutable_data();
+        buf->resize(static_cast<size_t>(pmsg.row_step()) * h);
+        char *dst = buf->data();
+        const uint32_t pstep = pmsg.point_step();
+        const uint32_t offX = pmsg.field(0).offset();
+        const uint32_t offY = pmsg.field(1).offset();
+        const uint32_t offZ = pmsg.field(2).offset();
+        const uint32_t offInt = pmsg.field(3).offset();
+        const uint32_t offRing = pmsg.field(4).offset();
+        const double hStep = w > 1
+            ? (entry.config.h_angle_max - entry.config.h_angle_min) / static_cast<double>(w - 1)
+            : 0.0;
+        const double vStep = h > 1
+            ? (entry.config.v_angle_max - entry.config.v_angle_min) / static_cast<double>(h - 1)
+            : 0.0;
+        bool isDense = true;
+        for (uint32_t j = 0; j < h; ++j)
+        {
+          const double inc = entry.config.v_angle_min + j * vStep;
+          const double cosInc = std::cos(inc);
+          const double sinInc = std::sin(inc);
+          const uint16_t ring = static_cast<uint16_t>(j);
+          for (uint32_t i = 0; i < w; ++i)
+          {
+            const size_t idx = static_cast<size_t>(j) * w + i;
+            float r = 0.0f;
+            std::memcpy(&r, depthBytesPtr + idx * sizeof(float), sizeof(float));
+            if (isDense && (std::isnan(r) || std::isinf(r))) isDense = false;
+            const double az = entry.config.h_angle_min + i * hStep;
+            const float x = static_cast<float>(r * cosInc * std::cos(az));
+            const float y = static_cast<float>(r * cosInc * std::sin(az));
+            const float z = static_cast<float>(r * sinInc);
+            float iv = 0.0f;
+            if (intBytesPtr && sd.intensity_bytes >= (idx + 1) * sizeof(float))
+            {
+              std::memcpy(&iv, intBytesPtr + idx * sizeof(float), sizeof(float));
+            }
+            std::memcpy(dst + offX, &x, 4);
+            std::memcpy(dst + offY, &y, 4);
+            std::memcpy(dst + offZ, &z, 4);
+            std::memcpy(dst + offInt, &iv, 4);
+            std::memcpy(dst + offRing, &ring, 2);
+            dst += pstep;
+          }
+        }
+        pmsg.set_is_dense(isDense);
+        entry.pointPub.Publish(pmsg);
+      }
+    }
+
+    if (sd.seq >= entry.lastCompletedSeq)
+    {
+      entry.lastCompletedSeq = sd.seq;
+    }
+    if (entry.inFlightSeq == sd.seq)
+    {
+      entry.inFlightSeq = 0;
+    }
+    lk.unlock();
+    sensorCv.notify_all();
+  }
+
+  void FlushDirtyTransforms(double simTimeSec, const EntityComponentManager &ecm)
+  {
+    std::vector<ext_render::TransformItemWire> dirty;
+    for (Entity e : sentVisuals)
+    {
+      const math::Pose3d wp = worldPose(e, ecm);
+      auto it = lastPoses.find(e);
+      if (it == lastPoses.end() || PoseChanged(wp, it->second))
+      {
+        lastPoses[e] = wp;
+        ext_render::TransformItemWire item{};
+        item.entity_id = static_cast<uint64_t>(e);
+        item.pose = ToPoseWire(wp);
+        dirty.push_back(item);
+      }
+    }
+    if (!dirty.empty())
+    {
+      ext_render::TransformBatchHeaderWire bh{};
+      bh.sim_time = simTimeSec;
+      builder.Reset(ext_render::MsgType::TransformBatch, static_cast<uint32_t>(dirty.size()));
+      builder.AppendPod(bh);
+      builder.AppendBytes(dirty.data(), dirty.size() * sizeof(ext_render::TransformItemWire));
+      scenePub->Publish(builder.Finish(), true);
+    }
+  }
+
+  void TriggerDueSensors(const UpdateInfo &info, const EntityComponentManager &ecm)
+  {
+    if (!sensorTrigPub || sensors.empty()) return;
+    const double simTimeSec = std::chrono::duration<double>(info.simTime).count();
+
+    // Brief one-time wait before the first synchronous sensor batch so a
+    // concurrently starting renderer has a chance to send its SnapshotRequest
+    // (if the renderer started first, it already received the initial snapshot).
+    if (syncSensors && !rendererConnected.load(std::memory_order_acquire) && !initialConnectWaitDone)
+    {
+      initialConnectWaitDone = true;
+      const auto deadline = std::chrono::steady_clock::now() +
+          std::chrono::milliseconds(300);
+      while (!rendererConnected.load(std::memory_order_acquire) &&
+             std::chrono::steady_clock::now() < deadline)
+      {
+        if (snapshotRequested.exchange(false, std::memory_order_acq_rel))
+        {
+          SendFullSnapshot(ecm);
+          break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      }
+    }
+
+    std::vector<std::pair<Entity, uint64_t>> triggered;
+    bool flushedTransforms = false;
+
+    {
+      std::lock_guard<std::mutex> lk(sensorMtx);
+      for (auto &[entity, entryPtr] : sensors)
+      {
+        SensorEntry &entry = *entryPtr;
+        if (entry.nextTriggerSimTime >= 0.0 && simTimeSec + 1e-6 < entry.nextTriggerSimTime)
+        {
+          continue;
+        }
+
+        uint32_t outMask = 0;
+        if (entry.kind == ext_render::SensorKind::RgbdCamera)
+        {
+          const bool hasPts = entry.pointPub && entry.pointPub.HasConnections();
+          const bool hasRgb = (entry.imagePub && entry.imagePub.HasConnections()) || hasPts;
+          const bool hasDepth = (entry.depthPub && entry.depthPub.HasConnections()) || hasPts;
+          const bool hasInfo = entry.infoPub && entry.infoPub.HasConnections();
+          if (hasRgb) outMask |= ext_render::kSensorOutRgb;
+          if (hasDepth) outMask |= ext_render::kSensorOutDepth;
+          if (outMask == 0)
+          {
+            if (hasInfo)
+            {
+              SetStamp(entry.infoMsg.mutable_header(), simTimeSec);
+              entry.infoPub.Publish(entry.infoMsg);
+              entry.nextTriggerSimTime = simTimeSec + entry.periodSec;
+            }
+            continue;
+          }
+        }
+        else if (entry.kind == ext_render::SensorKind::GpuLidar)
+        {
+          const bool hasScan = entry.scanPub && entry.scanPub.HasConnections();
+          const bool hasPts = entry.pointPub && entry.pointPub.HasConnections();
+          if (!hasScan && !hasPts) continue;
+          outMask |= ext_render::kSensorOutDepth;
+        }
+
+        // In async mode, skip if a frame for this sensor is already in flight
+        if (!syncSensors && entry.inFlightSeq != 0)
+        {
+          const auto elapsed = std::chrono::steady_clock::now() - entry.triggerWallTime;
+          if (elapsed < std::chrono::milliseconds(2000))
+          {
+            continue;
+          }
+        }
+
+        if (!flushedTransforms)
+        {
+          FlushDirtyTransforms(simTimeSec, ecm);
+          flushedTransforms = true;
+        }
+
+        const math::Pose3d wp = worldPose(entity, ecm);
+        const uint64_t seq = entry.nextSeq++;
+        entry.inFlightSeq = seq;
+        entry.lastTriggerPose = wp;
+        entry.triggerWallTime = std::chrono::steady_clock::now();
+        entry.nextTriggerSimTime = simTimeSec + entry.periodSec;
+
+        ext_render::SensorTriggerWire trig{};
+        trig.entity_id = static_cast<uint64_t>(entity);
+        trig.seq = seq;
+        trig.sim_time = simTimeSec;
+        trig.pose = ToPoseWire(wp);
+        trig.output_mask = outMask;
+
+        trigBuilder.Reset(ext_render::MsgType::SensorTrigger, 1);
+        trigBuilder.AppendPod(trig);
+        sensorTrigPub->Publish(trigBuilder.Finish(), false);
+        triggered.emplace_back(entity, seq);
+      }
+    }
+
+    if (syncSensors && !triggered.empty())
+    {
+      const auto deadline = std::chrono::steady_clock::now() +
+          std::chrono::milliseconds(syncSensorTimeoutMs);
+      std::unique_lock<std::mutex> lk(sensorMtx);
+      sensorCv.wait_until(lk, deadline, [&]() {
+        if (snapshotRequested.load(std::memory_order_acquire))
+        {
+          return true;
+        }
+        for (const auto &[e, seq] : triggered)
+        {
+          auto it = sensors.find(e);
+          if (it != sensors.end() && it->second->lastCompletedSeq < seq)
+          {
+            return false;
+          }
+        }
+        return true;
+      });
+    }
+  }
+
   void SendFullSnapshot(const EntityComponentManager &ecm)
   {
     if (!scenePub) return;
@@ -984,11 +1671,23 @@ class ExternalRendererSystemPrivate
           return true;
         });
 
+    // Sensors (RGB-D cameras & GPU lidars)
+    ecm.Each<components::RgbdCamera>(
+        [&](const Entity &e, const components::RgbdCamera *rgbd) -> bool {
+          RegisterRgbdCamera(e, rgbd->Data(), ecm);
+          return true;
+        });
+    ecm.Each<components::GpuLidar>(
+        [&](const Entity &e, const components::GpuLidar *lidar) -> bool {
+          RegisterGpuLidar(e, lidar->Data(), ecm);
+          return true;
+        });
+
     gzmsg << "[ExternalRendererSystem] Sent snapshot: " << sentVisuals.size()
           << " visuals, " << sentLights.size() << " sdf lights, "
-          << configRectLights.size() << " area lights, " << sentMeshes.size()
-          << " streamed submeshes, " << sentTextures.size() << " streamed textures (SHM="
-          << (zenoh.HasShm() ? "on" : "off") << ")" << std::endl;
+          << configRectLights.size() << " area lights, " << sensors.size() << " sensors, "
+          << sentMeshes.size() << " streamed submeshes, " << sentTextures.size()
+          << " streamed textures (SHM=" << (zenoh.HasShm() ? "on" : "off") << ")" << std::endl;
   }
 };
 
@@ -997,7 +1696,24 @@ ExternalRendererSystem::ExternalRendererSystem()
 {
 }
 
-ExternalRendererSystem::~ExternalRendererSystem() = default;
+ExternalRendererSystem::~ExternalRendererSystem()
+{
+  if (this->dataPtr)
+  {
+    std::lock_guard<std::mutex> lk(this->dataPtr->sensorMtx);
+    for (const auto &[e, s] : this->dataPtr->sensors)
+    {
+      if (s->framesReceived > 0)
+      {
+        gzmsg << "[ExtSensorSummary] topic=" << s->topic
+              << " kind=" << (s->kind == ext_render::SensorKind::RgbdCamera ? "rgbd" : "lidar")
+              << " frames=" << s->framesReceived
+              << " avg_render_ms=" << (s->sumRenderMs / s->framesReceived)
+              << " avg_rtt_ms=" << (s->sumRttMs / s->framesReceived) << std::endl;
+      }
+    }
+  }
+}
 
 void ExternalRendererSystem::Configure(const Entity & /*_entity*/,
                                        const std::shared_ptr<const sdf::Element> &_sdf,
@@ -1030,7 +1746,23 @@ void ExternalRendererSystem::Configure(const Entity & /*_entity*/,
     }
     if (_sdf->HasElement("environment_map"))
     {
-      this->dataPtr->configEnvMapUri = _sdf->Get<std::string>("environment_map");
+      std::string uri = _sdf->Get<std::string>("environment_map");
+      std::string lower = uri;
+      std::transform(lower.begin(), lower.end(), lower.begin(),
+                     [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+      if (lower == "none" || lower == "off" || lower == "false" || lower == "0")
+      {
+        this->dataPtr->configEnvMapUri.clear();
+        this->dataPtr->configDisableDefaultIbl = true;
+      }
+      else
+      {
+        this->dataPtr->configEnvMapUri = uri;
+      }
+    }
+    if (_sdf->HasElement("default_ibl"))
+    {
+      this->dataPtr->configDisableDefaultIbl = !_sdf->Get<bool>("default_ibl");
     }
     if (_sdf->HasElement("environment_intensity"))
     {
@@ -1113,6 +1845,27 @@ void ExternalRendererSystem::Configure(const Entity & /*_entity*/,
     };
     parseAreaLights("rect_light", false);
     parseAreaLights("area_light", true);
+
+    if (_sdf->HasElement("sync_sensors"))
+    {
+      this->dataPtr->syncSensors = _sdf->Get<bool>("sync_sensors");
+    }
+    if (_sdf->HasElement("sync_sensor_timeout_ms"))
+    {
+      this->dataPtr->syncSensorTimeoutMs = _sdf->Get<int>("sync_sensor_timeout_ms");
+    }
+  }
+
+  if (const char *envSync = std::getenv("GZ_EXT_RENDER_SYNC_SENSORS"))
+  {
+    std::string s(envSync);
+    if (s == "1" || s == "true" || s == "on") this->dataPtr->syncSensors = true;
+    else if (s == "0" || s == "false" || s == "off") this->dataPtr->syncSensors = false;
+  }
+  if (const char *envStats = std::getenv("GZ_EXT_RENDER_SENSOR_STATS"))
+  {
+    std::string s(envStats);
+    this->dataPtr->logSensorStats = (s == "1" || s == "true" || s == "on");
   }
 
   // Open Zenoh peer connecting to Bevy's listener with 128 MB POSIX SHM pool for heavy meshes/textures
@@ -1125,10 +1878,18 @@ void ExternalRendererSystem::Configure(const Entity & /*_entity*/,
 
   const std::string prefix = "gz_ext/" + this->dataPtr->sessionName;
   this->dataPtr->scenePub = this->dataPtr->zenoh.DeclarePublisher(prefix + "/scene/events");
+  this->dataPtr->sensorTrigPub = this->dataPtr->zenoh.DeclarePublisher(prefix + "/sensor/trigger");
   this->dataPtr->zenoh.DeclareSubscriber(
       prefix + "/scene/snapshot_req",
       [this](const uint8_t *, size_t, bool) {
+        this->dataPtr->rendererConnected.store(true, std::memory_order_release);
         this->dataPtr->snapshotRequested.store(true, std::memory_order_release);
+        this->dataPtr->sensorCv.notify_all();
+      });
+  this->dataPtr->zenoh.DeclareSubscriber(
+      prefix + "/sensor/data",
+      [this](const uint8_t *data, size_t len, bool is_shm) {
+        this->dataPtr->OnSensorData(data, len, is_shm);
       });
 
   this->dataPtr->configured = true;
@@ -1137,7 +1898,8 @@ void ExternalRendererSystem::Configure(const Entity & /*_entity*/,
 
   gzmsg << "[ExternalRendererSystem] Configured session='" << this->dataPtr->sessionName
         << "' endpoint='" << this->dataPtr->zenohEndpoint
-        << "' SHM=" << (this->dataPtr->zenoh.HasShm() ? "enabled" : "disabled") << std::endl;
+        << "' SHM=" << (this->dataPtr->zenoh.HasShm() ? "enabled" : "disabled")
+        << " sync_sensors=" << (this->dataPtr->syncSensors ? "true" : "false") << std::endl;
 }
 
 void ExternalRendererSystem::PostUpdate(const UpdateInfo &_info,
@@ -1145,14 +1907,17 @@ void ExternalRendererSystem::PostUpdate(const UpdateInfo &_info,
 {
   if (!this->dataPtr->configured || !this->dataPtr->scenePub) return;
 
-  // 1. Handle late-joiner SnapshotRequest from Bevy
+  // 1. Handle late-joiner SnapshotRequest from external renderer
   if (this->dataPtr->snapshotRequested.exchange(false, std::memory_order_acq_rel))
   {
     this->dataPtr->SendFullSnapshot(_ecm);
-    return;
+    if (!this->dataPtr->syncSensors)
+    {
+      return;
+    }
   }
 
-  // 2. Incrementally sync newly spawned visuals & lights
+  // 2. Incrementally sync newly spawned visuals, lights, and sensors
   _ecm.EachNew<components::Light>(
       [&](const Entity &e, const components::Light *lightComp) -> bool {
         this->dataPtr->SendLight(e, lightComp->Data(), _ecm);
@@ -1169,7 +1934,19 @@ void ExternalRendererSystem::PostUpdate(const UpdateInfo &_info,
         return true;
       });
 
-  // 3. Despawn removed visuals & lights
+  _ecm.EachNew<components::RgbdCamera>(
+      [&](const Entity &e, const components::RgbdCamera *rgbd) -> bool {
+        this->dataPtr->RegisterRgbdCamera(e, rgbd->Data(), _ecm);
+        return true;
+      });
+
+  _ecm.EachNew<components::GpuLidar>(
+      [&](const Entity &e, const components::GpuLidar *lidar) -> bool {
+        this->dataPtr->RegisterGpuLidar(e, lidar->Data(), _ecm);
+        return true;
+      });
+
+  // 3. Despawn removed visuals, lights, and sensors
   _ecm.EachRemoved<components::Visual>(
       [&](const Entity &e, const components::Visual *) -> bool {
         this->dataPtr->sentVisuals.erase(e);
@@ -1191,40 +1968,39 @@ void ExternalRendererSystem::PostUpdate(const UpdateInfo &_info,
         return true;
       });
 
-  // 4. Stream dirty world transforms at up to ~60Hz wall-clock
+  auto removeSensor = [&](const Entity &e) {
+    {
+      std::lock_guard<std::mutex> lk(this->dataPtr->sensorMtx);
+      this->dataPtr->sensors.erase(e);
+    }
+    ext_render::DespawnEntityWire de{static_cast<uint64_t>(e)};
+    this->dataPtr->builder.Reset(ext_render::MsgType::DespawnEntity, 1);
+    this->dataPtr->builder.AppendPod(de);
+    this->dataPtr->scenePub->Publish(this->dataPtr->builder.Finish(), false);
+  };
+  _ecm.EachRemoved<components::RgbdCamera>(
+      [&](const Entity &e, const components::RgbdCamera *) -> bool {
+        removeSensor(e);
+        return true;
+      });
+  _ecm.EachRemoved<components::GpuLidar>(
+      [&](const Entity &e, const components::GpuLidar *) -> bool {
+        removeSensor(e);
+        return true;
+      });
+
+  // 4. Trigger any RGB-D or GPU Lidar sensors due at this simTime
+  this->dataPtr->TriggerDueSensors(_info, _ecm);
+
+  // 5. Stream dirty world transforms at up to ~60Hz wall-clock for interactive viewport
   const auto now = std::chrono::steady_clock::now();
   if (now - this->dataPtr->lastTransformSend < std::chrono::milliseconds(16))
   {
     return;
   }
   this->dataPtr->lastTransformSend = now;
-
-  std::vector<ext_render::TransformItemWire> dirty;
-  for (Entity e : this->dataPtr->sentVisuals)
-  {
-    const math::Pose3d wp = worldPose(e, _ecm);
-    auto it = this->dataPtr->lastPoses.find(e);
-    if (it == this->dataPtr->lastPoses.end() || PoseChanged(wp, it->second))
-    {
-      this->dataPtr->lastPoses[e] = wp;
-      ext_render::TransformItemWire item{};
-      item.entity_id = static_cast<uint64_t>(e);
-      item.pose = ToPoseWire(wp);
-      dirty.push_back(item);
-    }
-  }
-
-  if (!dirty.empty())
-  {
-    ext_render::TransformBatchHeaderWire bh{};
-    bh.sim_time = std::chrono::duration<double>(_info.simTime).count();
-    this->dataPtr->builder.Reset(ext_render::MsgType::TransformBatch,
-                                 static_cast<uint32_t>(dirty.size()));
-    this->dataPtr->builder.AppendPod(bh);
-    this->dataPtr->builder.AppendBytes(dirty.data(),
-                                       dirty.size() * sizeof(ext_render::TransformItemWire));
-    this->dataPtr->scenePub->Publish(this->dataPtr->builder.Finish(), true);
-  }
+  const double simTimeSec = std::chrono::duration<double>(_info.simTime).count();
+  this->dataPtr->FlushDirtyTransforms(simTimeSec, _ecm);
 }
 
 }  // namespace gz::sim::systems

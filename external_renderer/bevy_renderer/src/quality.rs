@@ -4,9 +4,9 @@ use bevy::core_pipeline::prepass::{DepthPrepass, MotionVectorPrepass, NormalPrep
 use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::light::atmosphere::ScatteringMedium;
 use bevy::light::{
-    Atmosphere, AtmosphereEnvironmentMapLight, DirectionalLight, EnvironmentMapLight,
-    GeneratedEnvironmentMapLight, GlobalAmbientLight, PointLight, ShadowFilteringMethod, Skybox,
-    SpotLight,
+    Atmosphere, AtmosphereEnvironmentMapLight, CascadeShadowConfigBuilder, DirectionalLight,
+    DirectionalLightShadowMap, EnvironmentMapLight, GeneratedEnvironmentMapLight,
+    GlobalAmbientLight, PointLight, PointLightShadowMap, ShadowFilteringMethod, Skybox, SpotLight,
 };
 use bevy::pbr::{
     AtmosphereSettings, ScreenSpaceAmbientOcclusion, ScreenSpaceAmbientOcclusionQualityLevel,
@@ -18,13 +18,14 @@ use bevy::render::view::Msaa;
 
 use std::sync::Arc;
 
-use crate::camera_control::MainViewportCamera;
+use crate::camera_control::{MainViewportCamera, ViewportEnabled};
 use crate::env_map::{ExtractedSun, SkyEquirect, gz_to_bevy_dir};
-use crate::sun_shadows::SunDisc;
 use crate::protocol::{
     QUALITY_AGX, QUALITY_BLOOM, QUALITY_DEFAULT, QUALITY_IBL, QUALITY_MSAA, QUALITY_SHADOWS,
     QUALITY_SSAO,
 };
+use crate::scene_sync::SdfLightMeta;
+use crate::sun_shadows::SunDisc;
 
 /// Reach of screen-space ambient occlusion in metres (Bevy's default).
 pub const SSAO_RADIUS: f32 = 0.7285;
@@ -33,13 +34,197 @@ pub const SSAO_RADIUS: f32 = 0.7285;
 #[derive(Component)]
 pub struct EnvironmentSunLight;
 
+/// Scalability tier mirroring Filament's `low` / `medium` / `high` / `ultra` presets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum QualityTier {
+    /// Integrated / low-end GPUs: zero shadow passes, fast IBL + AgX, no GI/SSAO.
+    Low,
+    /// Fast real-time (Filament Medium parity): 2×1024 dir cascades, 512 local shadows (cap 2),
+    /// Hardware2x2 PCF, IBL + AgX, no GI bake/SSAO/PCSS.
+    Medium,
+    /// Balanced PBR + baked GI: 3×2048 dir cascades, 1024 local shadows (cap 4),
+    /// Castano Gaussian PCF, baked GI + IBL + AgX, SSAO Medium (viewport).
+    High,
+    /// Maximum Cycles-matched fidelity: 4×2048 dir cascades, all shadow-casting lights,
+    /// HDR sun shadows, baked GI + IBL + AgX LUT, SSAO High + TAA + PCSS (viewport).
+    Ultra,
+}
+
+impl QualityTier {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "0" | "low" | "fast" => Some(Self::Low),
+            "1" | "medium" | "med" => Some(Self::Medium),
+            "2" | "high" | "default" => Some(Self::High),
+            "3" | "ultra" | "max" | "ssao" => Some(Self::Ultra),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Ultra => "ultra",
+        }
+    }
+
+    pub const fn to_wire_code(self) -> u32 {
+        match self {
+            Self::Low => 0,
+            Self::Medium => 1,
+            Self::High => 2,
+            Self::Ultra => 3,
+        }
+    }
+
+    pub const fn from_wire_code(code: u32) -> Self {
+        match code & 0x3 {
+            0 => Self::Low,
+            1 => Self::Medium,
+            2 => Self::High,
+            _ => Self::Ultra,
+        }
+    }
+
+    pub fn default_flags(self) -> u32 {
+        match self {
+            Self::Low => QUALITY_IBL | QUALITY_AGX,
+            Self::Medium => QUALITY_IBL | QUALITY_AGX | QUALITY_SHADOWS,
+            Self::High => QUALITY_IBL | QUALITY_AGX | QUALITY_SHADOWS | QUALITY_SSAO,
+            Self::Ultra => QUALITY_IBL | QUALITY_AGX | QUALITY_SHADOWS | QUALITY_SSAO,
+        }
+    }
+
+    pub fn default_gi(self) -> bool {
+        matches!(self, Self::High | Self::Ultra)
+    }
+
+    pub fn dir_shadow_map_size(self) -> usize {
+        match self {
+            Self::Low => 512,
+            Self::Medium => 1024,
+            Self::High | Self::Ultra => 2048,
+        }
+    }
+
+    pub fn local_shadow_map_size(self) -> usize {
+        match self {
+            Self::Low => 256,
+            Self::Medium => 512,
+            Self::High | Self::Ultra => 1024,
+        }
+    }
+
+    pub fn dir_cascade_config(self) -> bevy::light::CascadeShadowConfig {
+        match self {
+            Self::Low => CascadeShadowConfigBuilder {
+                num_cascades: 1,
+                minimum_distance: 0.1,
+                maximum_distance: 35.0,
+                first_cascade_far_bound: 35.0,
+                overlap_proportion: 0.1,
+            }
+            .build(),
+            Self::Medium => CascadeShadowConfigBuilder {
+                num_cascades: 2,
+                minimum_distance: 0.1,
+                maximum_distance: 45.0,
+                first_cascade_far_bound: 10.0,
+                overlap_proportion: 0.15,
+            }
+            .build(),
+            Self::High => CascadeShadowConfigBuilder {
+                num_cascades: 3,
+                minimum_distance: 0.1,
+                maximum_distance: 75.0,
+                first_cascade_far_bound: 10.0,
+                overlap_proportion: 0.2,
+            }
+            .build(),
+            Self::Ultra => CascadeShadowConfigBuilder::default().build(),
+        }
+    }
+
+    /// Maximum number of local (spot/point) lights allowed to render shadow maps simultaneously.
+    /// Non-shadow-casting lights still illuminate the scene.
+    pub fn max_local_shadow_lights(self) -> usize {
+        match self {
+            Self::Low => 0,
+            Self::Medium => 2,
+            Self::High => 4,
+            Self::Ultra => usize::MAX,
+        }
+    }
+
+    /// Whether the HDR-extracted environment sun should be spawned alongside an existing SDF
+    /// DirectionalLight (both casting shadows). Below High, when an SDF DirectionalLight already
+    /// exists, we keep a single primary directional sun to halve shadow-cascade cost without
+    /// flooding shaded walls with an unshadowed duplicate sun.
+    pub fn allow_duplicate_env_sun(self) -> bool {
+        matches!(self, Self::High | Self::Ultra)
+    }
+
+    pub fn anisotropy(self) -> u16 {
+        match self {
+            Self::Low => 2,
+            Self::Medium => 4,
+            Self::High => 8,
+            Self::Ultra => 16,
+        }
+    }
+
+    pub fn sensor_shadow_filtering(self) -> ShadowFilteringMethod {
+        match self {
+            Self::Low | Self::Medium => ShadowFilteringMethod::Hardware2x2,
+            Self::High | Self::Ultra => ShadowFilteringMethod::Gaussian,
+        }
+    }
+
+    pub fn viewport_ssao_quality(self) -> ScreenSpaceAmbientOcclusionQualityLevel {
+        match self {
+            Self::Ultra => ScreenSpaceAmbientOcclusionQualityLevel::High,
+            Self::Low | Self::Medium | Self::High => {
+                ScreenSpaceAmbientOcclusionQualityLevel::Medium
+            }
+        }
+    }
+
+    pub fn pcss_enabled(self) -> bool {
+        matches!(self, Self::Ultra)
+    }
+}
+
+/// User-level override for environment-map IBL (via CLI flags or `GZ_BEVY_IBL_*` env vars).
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub enum EnvMapOverride {
+    /// Follow SDF `<environment_map>` / `<sky>`, falling back to procedural studio IBL when
+    /// neither is set (unless the SDF disables `<default_ibl>`).
+    #[default]
+    Auto,
+    /// Disable the automatic procedural studio fallback, while still honoring explicit SDF
+    /// `<environment_map>` or `<sky>`.
+    NoDefault,
+    /// Force environment-map IBL completely off (overrides SDF `<environment_map>` and skips
+    /// default studio fallback).
+    Disabled,
+    /// Force a specific `.hdr` environment map (overrides SDF).
+    Path(String),
+}
+
 #[derive(Resource)]
 pub struct QualityState {
+    pub tier: QualityTier,
     pub flags: u32,
     pub dirty: bool,
     pub world_has_sky: bool,
     pub sky_intensity: f32,
+    pub env_map_override: EnvMapOverride,
+    pub ibl_intensity_override: Option<f32>,
     pub env_map_path: Option<String>,
+    /// True when `env_map_cubemap` is the synthesized procedural studio fallback (IBL-only).
+    pub env_map_is_default: bool,
     /// Cubemap used for image-based lighting (sun removed).
     pub env_map_cubemap: Option<Handle<Image>>,
     /// Cubemap shown as the visible skybox (sun kept).
@@ -62,11 +247,15 @@ pub struct QualityState {
 impl Default for QualityState {
     fn default() -> Self {
         Self {
+            tier: QualityTier::High,
             flags: QUALITY_DEFAULT,
             dirty: true,
             world_has_sky: false,
             sky_intensity: 1.0,
+            env_map_override: EnvMapOverride::Auto,
+            ibl_intensity_override: None,
             env_map_path: None,
+            env_map_is_default: false,
             env_map_cubemap: None,
             env_sky_cubemap: None,
             env_sun: None,
@@ -75,8 +264,8 @@ impl Default for QualityState {
             env_map_intensity: 350.0,
             env_map_dirty: false,
             env_map_active: false,
-            ambient_color: Color::srgb(0.4, 0.4, 0.4),
-            ambient_brightness: 260.0,
+            ambient_color: Color::linear_rgb(0.4, 0.4, 0.4),
+            ambient_brightness: 280.0,
             exposure_ev: Exposure::BLENDER.ev100,
             atmosphere_entity: None,
             scattering_medium: None,
@@ -84,25 +273,33 @@ impl Default for QualityState {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn apply_quality_settings_system(
     mut commands: Commands,
     mut quality: ResMut<QualityState>,
     mut scattering_media: ResMut<Assets<ScatteringMedium>>,
     mut ambient: ResMut<GlobalAmbientLight>,
-    camera_q: Query<Entity, With<MainViewportCamera>>,
-    mut dir_lights: Query<(&mut DirectionalLight, &crate::scene_sync::SdfLightMeta)>,
-    mut point_lights: Query<(&mut PointLight, &crate::scene_sync::SdfLightMeta)>,
-    mut spot_lights: Query<(&mut SpotLight, &crate::scene_sync::SdfLightMeta)>,
+    mut dir_shadow_map: ResMut<DirectionalLightShadowMap>,
+    mut local_shadow_map: ResMut<PointLightShadowMap>,
+    vp_enabled: Option<Res<ViewportEnabled>>,
+    camera_q: Query<(Entity, &GlobalTransform), With<MainViewportCamera>>,
+    mut dir_lights: Query<
+        (Entity, &mut DirectionalLight, &SdfLightMeta, Option<&EnvironmentSunLight>),
+    >,
+    mut point_lights: Query<(Entity, &mut PointLight, &GlobalTransform, &SdfLightMeta)>,
+    mut spot_lights: Query<(Entity, &mut SpotLight, &GlobalTransform, &SdfLightMeta)>,
     gi: Res<crate::gi_bake::GiBakeState>,
 ) {
     if !quality.dirty {
         return;
     }
-    let Ok(cam_entity) = camera_q.single() else {
+    let Ok((cam_entity, cam_gtf)) = camera_q.single() else {
         return;
     };
     quality.dirty = false;
 
+    let tier = quality.tier;
+    let viewport_active = vp_enabled.map(|v| v.0).unwrap_or(true);
     let flags = quality.flags;
     let use_ibl = (flags & QUALITY_IBL) != 0;
     let use_ssao = (flags & QUALITY_SSAO) != 0;
@@ -110,10 +307,34 @@ pub fn apply_quality_settings_system(
     let use_agx = (flags & QUALITY_AGX) != 0;
     let use_shadows = (flags & QUALITY_SHADOWS) != 0;
     let use_msaa = (flags & QUALITY_MSAA) != 0 && !use_ssao;
+    let use_pcss = use_shadows && use_ssao && viewport_active && tier.pcss_enabled();
 
-    // IBL: prefer explicit HDR environment probe (indoor/studio) over procedural sky Atmosphere
-    let has_env_probe = quality.env_map_cubemap.is_some();
-    if use_ibl && has_env_probe {
+    let target_dir_size = tier.dir_shadow_map_size();
+    if dir_shadow_map.size != target_dir_size {
+        dir_shadow_map.size = target_dir_size;
+    }
+    let target_local_size = tier.local_shadow_map_size();
+    if local_shadow_map.size != target_local_size {
+        local_shadow_map.size = target_local_size;
+    }
+
+    // IBL: prefer explicit HDR environment probe (or procedural studio fallback) over procedural sky Atmosphere
+    let ibl_forced_off = quality.env_map_override == EnvMapOverride::Disabled
+        || quality.ibl_intensity_override.is_some_and(|v| v <= 1e-4);
+    let has_env_probe = quality.env_map_cubemap.is_some() && !ibl_forced_off;
+    // Without baked GI occlusion (Low/Medium), an open-sky cubemap illuminates shaded outdoor
+    // walls/courtyards with 100% unoccluded sky radiance; attenuate slightly for realistic contrast.
+    let ibl_sky_scale = if !gi.enabled && quality.world_has_sky && !quality.env_map_is_default {
+        0.38
+    } else {
+        1.0
+    };
+    let effective_ibl_intensity = quality
+        .ibl_intensity_override
+        .unwrap_or(quality.env_map_intensity * ibl_sky_scale)
+        .max(0.0);
+    let env_probe_active = use_ibl && has_env_probe && effective_ibl_intensity > 1e-4;
+    if env_probe_active {
         if let Some(atmo_ent) = quality.atmosphere_entity.take() {
             commands.entity(atmo_ent).despawn();
         }
@@ -129,11 +350,11 @@ pub fn apply_quality_settings_system(
                 ecmd.remove::<EnvironmentMapLight>()
                     .insert(GeneratedEnvironmentMapLight {
                         environment_map: cubemap.clone(),
-                        intensity: quality.env_map_intensity.max(1.0),
+                        intensity: effective_ibl_intensity,
                         rotation: Quat::IDENTITY,
                         affects_lightmapped_mesh_diffuse: true,
                     });
-                if quality.world_has_sky {
+                if quality.world_has_sky && !quality.env_map_is_default {
                     // The visible sky keeps its sun disc; only the lighting copy has it removed.
                     let sky_image = quality
                         .env_sky_cubemap
@@ -151,7 +372,7 @@ pub fn apply_quality_settings_system(
                 quality.env_map_active = true;
             }
         }
-    } else if use_ibl && quality.world_has_sky {
+    } else if use_ibl && !ibl_forced_off && quality.world_has_sky {
         if quality.env_map_active {
             commands
                 .entity(cam_entity)
@@ -191,10 +412,23 @@ pub fn apply_quality_settings_system(
 
     // Sun split off from the HDR environment: light it analytically so it casts shadows.
     // Left inside the environment map it would light every surface with no occlusion.
-    if let Some(ent) = quality.env_sun_entity.take() {
-        commands.entity(ent).despawn();
+    // On Low/Medium, if an SDF DirectionalLight already provides direct sunlight, skip spawning
+    // a duplicate HDR sun so we never pay for a second set of shadow cascades or flood shaded
+    // surfaces with an unshadowed duplicate sun.
+    let has_sdf_dir = dir_lights
+        .iter()
+        .any(|(_, _, _, env_tag)| env_tag.is_none());
+    let spawn_env_sun = !has_sdf_dir || tier.allow_duplicate_env_sun();
+    let env_sun_shadows = use_shadows && spawn_env_sun;
+    let cascade_cfg = tier.dir_cascade_config();
+
+    let despawned_env_sun = quality.env_sun_entity.take();
+    if let Some(ent) = despawned_env_sun {
+        if let Ok(mut ecmd) = commands.get_entity(ent) {
+            ecmd.despawn();
+        }
     }
-    if use_ibl && has_env_probe {
+    if use_ibl && has_env_probe && spawn_env_sun {
         if let Some(sun) = quality.env_sun.clone() {
             let irradiance = sun.irradiance * quality.env_map_intensity.max(1.0);
             let peak = irradiance.max_element().max(1e-6);
@@ -213,12 +447,15 @@ pub fn apply_quality_settings_system(
                             irradiance.z / peak,
                         ),
                         illuminance: peak,
-                        shadow_maps_enabled: use_shadows,
+                        shadow_maps_enabled: env_sun_shadows,
                         contact_shadows_enabled: false,
                         ..default()
                     },
+                    cascade_cfg.clone(),
                     Transform::IDENTITY.looking_to(light_dir, up),
-                    crate::scene_sync::SdfLightMeta { cast_shadows: true },
+                    SdfLightMeta {
+                        cast_shadows: env_sun_shadows,
+                    },
                     EnvironmentSunLight,
                     // The size of the bright region in the map is the size of its sun.
                     SunDisc {
@@ -234,13 +471,11 @@ pub fn apply_quality_settings_system(
         }
     }
 
-    // Shadow filtering:
-    // - SSAO + TAA mode: Temporal filtering + PCSS soft shadows (denoised cleanly by TAA)
-    // - MSAA mode: Deterministic Castano '13 Gaussian PCF (zero blue-noise grain/speckle)
+    // Shadow filtering for main viewport camera
     commands.entity(cam_entity).insert(if use_ssao {
         ShadowFilteringMethod::Temporal
     } else {
-        ShadowFilteringMethod::Gaussian
+        tier.sensor_shadow_filtering()
     });
 
     // HDR + Exposure + Tonemapping
@@ -271,10 +506,11 @@ pub fn apply_quality_settings_system(
     // and TemporalJitter remain stuck on the camera in MSAA mode, undersampling
     // mipmaps by 2x and causing severe brick-wall aliasing/shimmering.
     if use_ssao {
+        let ssao_lvl = tier.viewport_ssao_quality();
         commands.entity(cam_entity).insert((
             Msaa::Off,
             ScreenSpaceAmbientOcclusion {
-                quality_level: ScreenSpaceAmbientOcclusionQualityLevel::High,
+                quality_level: ssao_lvl,
                 constant_object_thickness: 0.25,
                 radius: gi.ambient_occlusion_radius(SSAO_RADIUS),
             },
@@ -294,38 +530,88 @@ pub fn apply_quality_settings_system(
     }
 
     // Ambient light: the SDF <ambient> term is a stand-in for missing indirect light, so it is
-    // dropped once an HDR environment supplies that light (a flat, unoccluded term would
+    // dropped once an HDR or studio environment supplies that light (a flat, unoccluded term would
     // otherwise lift every shadow).
     ambient.color = quality.ambient_color;
-    ambient.brightness = if use_ibl && has_env_probe {
+    ambient.brightness = if env_probe_active {
         0.0
-    } else if use_ibl && quality.world_has_sky {
-        quality.ambient_brightness * 0.28
+    } else if use_ibl && !ibl_forced_off && quality.world_has_sky {
+        quality.ambient_brightness * 0.05
     } else {
         quality.ambient_brightness
     };
 
-    // Shadow toggle across all SDF lights (enable PCSS variable penumbra only when TAA is active
-    // so MSAA stays 100% noise-free)
-    for (mut l, meta) in &mut dir_lights {
-        let on = use_shadows && meta.cast_shadows;
+    // Directional shadow configuration & cascades per tier
+    for (ent, mut l, meta, env_tag) in &mut dir_lights {
+        if Some(ent) == despawned_env_sun {
+            continue;
+        }
+        let on = if env_tag.is_some() {
+            env_sun_shadows
+        } else {
+            use_shadows && meta.cast_shadows
+        };
         l.shadow_maps_enabled = on;
         l.contact_shadows_enabled = false;
+        if let Ok(mut ecmd) = commands.get_entity(ent) {
+            ecmd.insert(cascade_cfg.clone());
+        }
     }
-    for (mut l, meta) in &mut point_lights {
-        let on = use_shadows && meta.cast_shadows;
-        l.shadow_maps_enabled = on;
-        l.contact_shadows_enabled = false;
-        l.soft_shadows_enabled = on && use_ssao;
+
+    // Local (spot + point) shadow budget per tier: prioritize lights by intensity / (1 + dist^2)
+    // relative to the reference camera so nearby lights keep shadows while distant lights still
+    // illuminate without burning shadow-map draw calls.
+    let ref_pos = cam_gtf.translation();
+    let local_cap = if use_shadows {
+        tier.max_local_shadow_lights()
+    } else {
+        0
+    };
+    let mut local_candidates: Vec<(Entity, f32)> = Vec::new();
+    for (ent, l, gtf, meta) in &point_lights {
+        if meta.cast_shadows {
+            let d2 = gtf.translation().distance_squared(ref_pos);
+            let score = l.intensity / (1.0 + d2);
+            local_candidates.push((ent, score));
+        }
     }
-    for (mut l, meta) in &mut spot_lights {
-        let on = use_shadows && meta.cast_shadows;
+    for (ent, l, gtf, meta) in &spot_lights {
+        if meta.cast_shadows {
+            let d2 = gtf.translation().distance_squared(ref_pos);
+            let score = l.intensity / (1.0 + d2);
+            local_candidates.push((ent, score));
+        }
+    }
+    local_candidates.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    let allowed_local: std::collections::HashSet<Entity> = local_candidates
+        .into_iter()
+        .take(local_cap)
+        .map(|(e, _)| e)
+        .collect();
+
+    for (ent, mut l, _, meta) in &mut point_lights {
+        let on = use_shadows && meta.cast_shadows && allowed_local.contains(&ent);
         l.shadow_maps_enabled = on;
         l.contact_shadows_enabled = false;
-        l.soft_shadows_enabled = on && use_ssao;
+        l.soft_shadows_enabled = on && use_pcss;
+    }
+    for (ent, mut l, _, meta) in &mut spot_lights {
+        let on = use_shadows && meta.cast_shadows && allowed_local.contains(&ent);
+        l.shadow_maps_enabled = on;
+        l.contact_shadows_enabled = false;
+        l.soft_shadows_enabled = on && use_pcss;
     }
 
     info!(
-        "Applied Bevy quality flags=0x{flags:02x} (IBL={use_ibl}, SSAO+TAA={use_ssao}, Bloom={use_bloom}, AgX={use_agx}, Shadows={use_shadows}, MSAA={use_msaa})"
+        "Applied Bevy quality tier={} flags=0x{flags:02x} (IBL={use_ibl}, SSAO+TAA={use_ssao}, Shadows={use_shadows} [dir={}x{}, local={} cap={}], PCSS={use_pcss}, AgX={use_agx})",
+        tier.name(),
+        cascade_cfg.bounds.len(),
+        target_dir_size,
+        target_local_size,
+        if local_cap == usize::MAX {
+            "all".to_string()
+        } else {
+            local_cap.to_string()
+        }
     );
 }

@@ -132,11 +132,24 @@ fn downsample_nchan_unorm(src: &[u8], src_w: usize, src_h: usize, ch: usize) -> 
 /// `ExtractSchedule` uploads `GpuImage` and BEFORE `MaterialPlugin` builds GPU
 /// bind groups (otherwise `PreparedMaterial` would permanently bind the initial
 /// 1-mip texture view and anisotropy=1 sampler).
+#[derive(Resource, Clone, Copy)]
+pub struct MipmapConfig {
+    pub anisotropy: u16,
+}
+
+impl Default for MipmapConfig {
+    fn default() -> Self {
+        Self { anisotropy: 16 }
+    }
+}
+
 pub fn generate_texture_mipmaps_system(
     mut events: MessageReader<AssetEvent<Image>>,
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    cfg: Option<Res<MipmapConfig>>,
 ) {
+    let aniso = cfg.map(|c| c.anisotropy.clamp(1, 16)).unwrap_or(16);
     let mut generated_ids: HashSet<AssetId<Image>> = HashSet::new();
 
     for ev in events.read() {
@@ -215,17 +228,17 @@ pub fn generate_texture_mipmaps_system(
 
         img.texture_descriptor.mip_level_count = mip_count;
 
-        // Ensure trilinear + 16x anisotropic filtering on the sampler
+        // Ensure trilinear + tier-configured anisotropic filtering on the sampler
         match &mut img.sampler {
             ImageSampler::Descriptor(d) => {
                 d.mag_filter = ImageFilterMode::Linear;
                 d.min_filter = ImageFilterMode::Linear;
                 d.mipmap_filter = ImageFilterMode::Linear;
-                d.anisotropy_clamp = 16;
+                d.anisotropy_clamp = aniso;
             }
             ImageSampler::Default => {
                 let mut d = ImageSamplerDescriptor::linear();
-                d.set_anisotropic_filter(16);
+                d.set_anisotropic_filter(aniso);
                 img.sampler = ImageSampler::Descriptor(d);
             }
         }

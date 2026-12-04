@@ -16,6 +16,17 @@ pub const MSG_SNAPSHOT_REQUEST: u16 = 9;
 pub const MSG_GUI_INPUT: u16 = 10;
 pub const MSG_FRAME_READY: u16 = 11;
 pub const MSG_SLOT_ACQUIRED: u16 = 12;
+pub const MSG_SENSOR_UPSERT: u16 = 13;
+pub const MSG_SENSOR_TRIGGER: u16 = 14;
+pub const MSG_SENSOR_DATA: u16 = 15;
+
+pub const SENSOR_KIND_RGBD_CAMERA: u8 = 0;
+pub const SENSOR_KIND_GPU_LIDAR: u8 = 1;
+
+pub const SENSOR_OUT_RGB: u32 = 1 << 0;
+pub const SENSOR_OUT_DEPTH: u32 = 1 << 1;
+#[allow(dead_code)]
+pub const SENSOR_OUT_INTENSITY: u32 = 1 << 2;
 
 pub const QUALITY_IBL: u32 = 1 << 0;
 pub const QUALITY_SSAO: u32 = 1 << 1;
@@ -23,8 +34,31 @@ pub const QUALITY_BLOOM: u32 = 1 << 2;
 pub const QUALITY_AGX: u32 = 1 << 3;
 pub const QUALITY_SHADOWS: u32 = 1 << 4;
 pub const QUALITY_MSAA: u32 = 1 << 5;
+pub const QUALITY_FEATURE_MASK: u32 = 0x3F;
+pub const QUALITY_TIER_SHIFT: u32 = 8;
+pub const QUALITY_TIER_MASK: u32 = 0x3 << QUALITY_TIER_SHIFT;
+pub const QUALITY_TIER_SET: u32 = 1 << 10;
 pub const QUALITY_DEFAULT: u32 =
     QUALITY_IBL | QUALITY_BLOOM | QUALITY_AGX | QUALITY_SHADOWS | QUALITY_MSAA;
+
+#[inline]
+pub const fn pack_quality_flags(feature_flags: u32, tier_code: u32) -> u32 {
+    (feature_flags & QUALITY_FEATURE_MASK)
+        | ((tier_code & 0x3) << QUALITY_TIER_SHIFT)
+        | QUALITY_TIER_SET
+}
+
+#[inline]
+pub const fn unpack_quality_tier(wire_flags: u32) -> Option<u32> {
+    if (wire_flags & QUALITY_TIER_SET) != 0 {
+        Some((wire_flags & QUALITY_TIER_MASK) >> QUALITY_TIER_SHIFT)
+    } else {
+        None
+    }
+}
+
+/// WorldConfigWire::flags bitmask (matches common/protocol.hh)
+pub const WORLD_CFG_NO_DEFAULT_IBL: u16 = 1 << 0;
 
 #[repr(C, packed)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -55,7 +89,7 @@ pub struct WorldConfigWire {
     pub background: [f32; 4],
     pub has_sky: u8,
     pub has_camera_pose: u8,
-    pub _pad: u16,
+    pub flags: u16,
     pub sky_intensity: f32,
     pub camera_pose: PoseWire,
     pub camera_hfov: f32,
@@ -139,6 +173,9 @@ pub struct LightUpsertWire {
     pub color: [f32; 4],
     pub inner_angle: f32,
     pub outer_angle: f32,
+    pub atten_constant: f32,
+    pub atten_linear: f32,
+    pub atten_quadratic: f32,
 }
 
 #[repr(C, packed)]
@@ -204,6 +241,60 @@ pub struct SlotAcquiredWire {
     pub active_slot: u32,
 }
 
+#[repr(C, packed)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct SensorUpsertWire {
+    pub entity_id: u64,
+    pub kind: u8,
+    pub enabled: u8,
+    pub _pad: u16,
+    pub pose: PoseWire,
+    pub update_rate: f32,
+    pub width: u32,
+    pub height: u32,
+    pub hfov: f32,
+    pub near_clip: f32,
+    pub far_clip: f32,
+    pub depth_near: f32,
+    pub depth_far: f32,
+    pub h_angle_min: f32,
+    pub h_angle_max: f32,
+    pub v_angle_min: f32,
+    pub v_angle_max: f32,
+    pub output_mask: u32,
+    pub _pad2: u32,
+}
+
+#[repr(C, packed)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct SensorTriggerWire {
+    pub entity_id: u64,
+    pub seq: u64,
+    pub sim_time: f64,
+    pub pose: PoseWire,
+    pub output_mask: u32,
+    pub _pad: u32,
+}
+
+#[repr(C, packed)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct SensorDataWire {
+    pub entity_id: u64,
+    pub seq: u64,
+    pub sim_time: f64,
+    pub kind: u8,
+    pub has_rgb: u8,
+    pub has_depth: u8,
+    pub has_intensity: u8,
+    pub width: u32,
+    pub height: u32,
+    pub render_ms: f32,
+    pub rgb_bytes: u32,
+    pub depth_bytes: u32,
+    pub intensity_bytes: u32,
+    pub _pad: u32,
+}
+
 // Compile-time size verification against common/protocol.hh
 const _: () = {
     assert!(std::mem::size_of::<MsgHeader>() == 16);
@@ -214,13 +305,16 @@ const _: () = {
     assert!(std::mem::size_of::<PbrMaterialWire>() == 88);
     assert!(std::mem::size_of::<SpawnVisualWire>() == 192);
     assert!(std::mem::size_of::<DespawnEntityWire>() == 8);
-    assert!(std::mem::size_of::<LightUpsertWire>() == 84);
+    assert!(std::mem::size_of::<LightUpsertWire>() == 96);
     assert!(std::mem::size_of::<TransformBatchHeaderWire>() == 8);
     assert!(std::mem::size_of::<TransformItemWire>() == 40);
     assert!(std::mem::size_of::<SnapshotRequestWire>() == 8);
     assert!(std::mem::size_of::<GuiInputWire>() == 88);
     assert!(std::mem::size_of::<FrameReadyWire>() == 40);
     assert!(std::mem::size_of::<SlotAcquiredWire>() == 8);
+    assert!(std::mem::size_of::<SensorUpsertWire>() == 96);
+    assert!(std::mem::size_of::<SensorTriggerWire>() == 60);
+    assert!(std::mem::size_of::<SensorDataWire>() == 56);
 };
 
 pub fn parse_header(bytes: &[u8]) -> Option<(MsgHeader, &[u8])> {

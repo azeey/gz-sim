@@ -444,3 +444,98 @@ pub fn load_environment(path: &str, face_size: u32) -> Option<LoadedEnvironment>
         sky,
     })
 }
+
+/// Recommended IBL intensity (lux, matched to Exposure::BLENDER EV100=9.7) for the procedural
+/// studio fallback derived from SDF `<ambient>`.
+pub fn default_studio_ibl_intensity(ambient: [f32; 4]) -> f32 {
+    let amb_lum = ((ambient[0].max(0.0) + ambient[1].max(0.0) + ambient[2].max(0.0)) / 3.0)
+        .clamp(0.15, 0.85);
+    amb_lum * 1400.0
+}
+
+/// Synthesize a lightweight procedural studio HDR cubemap (IBL-only, no skybox or extracted sun)
+/// when an SDF omits both `<sky>` and `<environment_map>`.
+///
+/// The horizon band blends cleanly into SDF `<background>` so glossy ground planes never develop a
+/// bright artificial horizon seam, while the upper hemisphere provides a soft ambient-tinted
+/// studio dome plus overhead/angled softbox panels so metallic surfaces catch realistic highlights.
+pub fn synthesize_studio_environment(
+    ambient: [f32; 4],
+    background: [f32; 4],
+    face_size: u32,
+) -> Image {
+    let face_size = face_size.next_power_of_two().clamp(32, 128);
+    let fs = face_size as usize;
+    let amb = Vec3::new(
+        ambient[0].max(0.0),
+        ambient[1].max(0.0),
+        ambient[2].max(0.0),
+    );
+    let bg = Vec3::new(
+        background[0].max(0.0),
+        background[1].max(0.0),
+        background[2].max(0.0),
+    );
+    let amb_lum = (amb.x + amb.y + amb.z) / 3.0;
+    let raw_tint = if amb_lum > 1e-4 {
+        (amb / amb_lum).clamp(Vec3::splat(0.55), Vec3::splat(1.5))
+    } else {
+        Vec3::ONE
+    };
+    let tint = Vec3::ONE.lerp(raw_tint, 0.65);
+
+    // Horizon radiance normalized to studio intensity units so grazing floor reflections match the
+    // scene backdrop smoothly (dark backdrop -> dark horizon, bright backdrop -> bright horizon).
+    let studio_scale = (default_studio_ibl_intensity(ambient) / 998.1).max(0.05);
+    let horizon_col = (bg / studio_scale).clamp(Vec3::splat(0.02), Vec3::splat(1.0));
+    let nadir_col = (horizon_col * 0.6 + tint * 0.08).min(Vec3::splat(0.35));
+
+    let key_dir = Vec3::new(0.45, -0.45, 0.77).normalize();
+    let fill_dir = Vec3::new(-0.62, 0.52, 0.59).normalize();
+    let panel_tint = Vec3::new(0.96, 0.98, 1.0);
+
+    let smoothstep = |e0: f32, e1: f32, x: f32| -> f32 {
+        let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+
+    let mut data = Vec::with_capacity(6 * fs * fs * 8);
+    let one_f16 = f32_to_f16_bits(1.0).to_le_bytes();
+
+    for face in 0..6 {
+        for y in 0..fs {
+            let vf = ((y as f32 + 0.5) / fs as f32) * 2.0 - 1.0;
+            for x in 0..fs {
+                let uf = ((x as f32 + 0.5) / fs as f32) * 2.0 - 1.0;
+                // Gazebo Z-up direction
+                let g = bevy_to_gz_dir(cube_face_dir(face, uf, vf));
+
+                let base = if g.z >= 0.0 {
+                    let sky_blend = smoothstep(0.06, 0.45, g.z);
+                    let dome = tint * (0.45 + 0.65 * g.z);
+                    horizon_col.lerp(dome, sky_blend)
+                } else {
+                    let ground_blend = smoothstep(0.0, 0.35, -g.z);
+                    horizon_col.lerp(nadir_col, ground_blend)
+                };
+
+                // Keep studio softboxes well above the horizon (g.z > 0.12) so distant grazing
+                // floor reflections stay clean while metals and bevels catch crisp studio light.
+                let upper_mask = smoothstep(0.10, 0.32, g.z);
+                let strip = ((g.z - 0.68) / 0.32).max(0.0);
+                let grid = 0.5 + 0.5 * (g.x * 5.0).cos() * (g.y * 5.0).cos();
+                let ceiling = strip * strip * (0.55 + 1.25 * grid);
+                let key_lobe = g.dot(key_dir).max(0.0).powi(8) * 1.45 * upper_mask;
+                let fill_lobe = g.dot(fill_dir).max(0.0).powi(6) * 0.70 * upper_mask;
+
+                let c = base + panel_tint * (ceiling + key_lobe) + tint * fill_lobe;
+
+                data.extend_from_slice(&f32_to_f16_bits(c.x).to_le_bytes());
+                data.extend_from_slice(&f32_to_f16_bits(c.y).to_le_bytes());
+                data.extend_from_slice(&f32_to_f16_bits(c.z).to_le_bytes());
+                data.extend_from_slice(&one_f16);
+            }
+        }
+    }
+    cubemap_image_from_rgba16f(face_size, data)
+}
