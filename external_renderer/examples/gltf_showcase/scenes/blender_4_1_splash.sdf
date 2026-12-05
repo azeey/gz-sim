@@ -1,0 +1,154 @@
+<?xml version="1.0" ?>
+<!--
+  Blender 4.1 Splash Screen ("Lynxsdesign" interior gallery) exported to glTF.
+  Original .blend by Lynxsdesign (CC-BY 4.0) from blender.org/download/demo-files/.
+-->
+<sdf version="1.9">
+  <world name="blender_4_1_splash">
+    <physics name="1ms" type="ignored">
+      <max_step_size>0.001</max_step_size>
+      <real_time_factor>1.0</real_time_factor>
+    </physics>
+
+    <plugin filename="gz-sim-physics-system" name="gz::sim::systems::Physics"/>
+    <plugin filename="gz-sim-user-commands-system" name="gz::sim::systems::UserCommands"/>
+    <plugin filename="gz-sim-scene-broadcaster-system" name="gz::sim::systems::SceneBroadcaster"/>
+    <plugin filename="gz-sim-sensors-system" name="gz::sim::systems::Sensors">
+      <render_engine>ogre2</render_engine>
+    </plugin>
+
+    <gui fullscreen="0">
+      <plugin filename="MinimalScene" name="3D View">
+        <gz-gui>
+          <title>3D View</title>
+          <property type="bool" key="showTitleBar">false</property>
+          <property type="string" key="state">docked</property>
+        </gz-gui>
+        <engine>ogre2</engine>
+        <scene>scene</scene>
+        <ambient_light>0.35 0.35 0.35</ambient_light>
+        <background_color>0.08 0.09 0.11</background_color>
+        <camera_pose>-14.823 -5.454 1.710 0 0 1.5708</camera_pose>
+        <horizontal_fov>85</horizontal_fov>
+        <camera_clip>
+          <near>0.05</near>
+          <far>200</far>
+        </camera_clip>
+      </plugin>
+      <plugin filename="GzSceneManager" name="Scene Manager">
+        <gz-gui>
+          <property key="resizable" type="bool">false</property>
+          <property key="width" type="double">5</property>
+          <property key="height" type="double">5</property>
+          <property key="state" type="string">floating</property>
+          <property key="showTitleBar" type="bool">false</property>
+        </gz-gui>
+      </plugin>
+      <plugin filename="InteractiveViewControl" name="Interactive view control">
+        <gz-gui>
+          <property key="resizable" type="bool">false</property>
+          <property key="width" type="double">5</property>
+          <property key="height" type="double">5</property>
+          <property key="state" type="string">floating</property>
+          <property key="showTitleBar" type="bool">false</property>
+        </gz-gui>
+      </plugin>
+    </gui>
+
+    <scene>
+      <ambient>0.35 0.35 0.35 1</ambient>
+      <background>0.08 0.09 0.11 1</background>
+      <shadows>true</shadows>
+    </scene>
+
+    <!-- Main interior gallery lights matched to the Blender 4.1 splash scene -->
+    <light type="point" name="gallery_front_fill">
+      <cast_shadows>true</cast_shadows>
+      <pose>-14.9 -3.2 3.2 0 0 0</pose>
+      <diffuse>1.0 0.96 0.90 1</diffuse>
+      <specular>0.6 0.58 0.54 1</specular>
+      <intensity>1.1</intensity>
+      <attenuation>
+        <range>16</range>
+        <constant>0.4</constant>
+        <linear>0.06</linear>
+        <quadratic>0.015</quadratic>
+      </attenuation>
+    </light>
+
+    <light type="point" name="gallery_ceiling_cool">
+      <cast_shadows>true</cast_shadows>
+      <pose>-15.2 1.0 5.4 0 0 0</pose>
+      <diffuse>0.92 0.96 1.0 1</diffuse>
+      <specular>0.6 0.65 0.7 1</specular>
+      <intensity>1.5</intensity>
+      <attenuation>
+        <range>18</range>
+        <constant>0.4</constant>
+        <linear>0.05</linear>
+        <quadratic>0.01</quadratic>
+      </attenuation>
+    </light>
+
+    <light type="point" name="gallery_mid_ceiling">
+      <cast_shadows>false</cast_shadows>
+      <pose>-10.45 -2.8 4.4 0 0 0</pose>
+      <diffuse>1.0 0.95 0.88 1</diffuse>
+      <specular>0.5 0.48 0.44 1</specular>
+      <intensity>1.2</intensity>
+      <attenuation>
+        <range>18</range>
+        <constant>0.4</constant>
+        <linear>0.05</linear>
+        <quadratic>0.01</quadratic>
+      </attenuation>
+    </light>
+
+    <light type="point" name="gallery_lounge_ceiling">
+      <cast_shadows>false</cast_shadows>
+      <pose>-6.6 1.8 4.4 0 0 0</pose>
+      <diffuse>1.0 0.96 0.90 1</diffuse>
+      <specular>0.5 0.48 0.45 1</specular>
+      <intensity>1.2</intensity>
+      <attenuation>
+        <range>20</range>
+        <constant>0.4</constant>
+        <linear>0.05</linear>
+        <quadratic>0.01</quadratic>
+      </attenuation>
+    </light>
+
+    <light type="point" name="gallery_far_ceiling">
+      <cast_shadows>false</cast_shadows>
+      <pose>1.14 0.0 5.3 0 0 0</pose>
+      <diffuse>1.0 0.97 0.92 1</diffuse>
+      <specular>0.6 0.58 0.55 1</specular>
+      <intensity>1.6</intensity>
+      <attenuation>
+        <range>22</range>
+        <constant>0.4</constant>
+        <linear>0.04</linear>
+        <quadratic>0.008</quadratic>
+      </attenuation>
+    </light>
+
+    <!--
+      glTF is Y-up; Gazebo is Z-up.
+      Rotate +90 deg around X to map glTF Y-up into Gazebo Z-up.
+    -->
+    <model name="blender_4_1_splash">
+      <static>true</static>
+      <pose>0 0 0 1.5707963 0 0</pose>
+      <link name="link">
+        <visual name="visual">
+          <geometry>
+            <mesh>
+              <uri>assets/Blender41Splash/blender_4_1_splash.glb</uri>
+              <scale>1 1 1</scale>
+            </mesh>
+          </geometry>
+        </visual>
+      </link>
+    </model>
+  </world>
+</sdf>

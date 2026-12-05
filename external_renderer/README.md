@@ -62,7 +62,34 @@ Self-contained SDF 1.9 + glTF 2.0 scenes in `examples/robotics_render_comparison
 ```
 See [examples/robotics_render_comparison/README.md](examples/robotics_render_comparison/README.md) for batch rendering and FPS benchmarking scripts.
 
-### 2. Warehouse Case Study (Bevy & Blender Tuned Worlds)
+### 2. glTF 2.0 PBR & Interior Showcase (6 Scenes)
+Self-contained Khronos glTF 2.0 PBR assets plus the Blender 4.1 splash interior gallery (`examples/gltf_showcase/`):
+
+| ID | Aliases | Scene |
+|----|---------|-------|
+| `damaged_helmet` | `1`, `helmet` | Khronos `DamagedHelmet` (metallic/roughness, emissive, normal, AO) |
+| `antique_camera` | `2`, `camera` | Khronos `AntiqueCamera` (leather, brass, glass, wood tripod) |
+| `metal_rough_spheres` | `3`, `spheres` | Khronos `MetalRoughSpheres` (11×11 PBR calibration grid) |
+| `a_beautiful_game` | `4`, `chess` | Khronos `ABeautifulGame` (marble, brass & glass chess set) |
+| `toy_car` | `5`, `car` | Khronos `ToyCar` (clearcoat, transmission & velvet sheen) |
+| `blender_4_1_splash` | `6`, `splash`, `lynxsdesign` | Blender 4.1 Splash interior gallery (`Lynxsdesign`, exported to glTF) |
+
+```bash
+# Interactive Gazebo GUI with Bevy 0.20 (default)
+./examples/gltf_showcase/run_scene.py helmet
+./examples/gltf_showcase/run_scene.py camera
+./examples/gltf_showcase/run_scene.py spheres
+./examples/gltf_showcase/run_scene.py chess
+./examples/gltf_showcase/run_scene.py toy_car
+./examples/gltf_showcase/run_scene.py splash
+
+# Interactive Gazebo GUI with Blender 5.0 Cycles or stock Ogre2
+./examples/gltf_showcase/run_scene.py chess blender-gz
+./examples/gltf_showcase/run_scene.py splash ogre2
+```
+See [examples/gltf_showcase/README.md](examples/gltf_showcase/README.md) for details.
+
+### 3. Warehouse Case Study (Bevy & Blender Tuned Worlds)
 Tuned warehouse worlds with rectangular LTC / physical area lights and indoor HDR probe (`warehouse_case_study/study/warehouse_probe.hdr`):
 
 ```bash
@@ -73,7 +100,7 @@ Tuned warehouse worlds with rectangular LTC / physical area lights and indoor HD
 ./scripts/run_with_blender.sh --engine cycles warehouse_case_study/study/warehouse_blender.sdf -r
 ```
 
-### 3. Any Stock Gazebo World (e.g. `shapes.sdf`, `kinematic_workshop.sdf`)
+### 4. Any Stock Gazebo World (e.g. `shapes.sdf`, `kinematic_workshop.sdf`)
 `run_with_bevy.sh` and `run_with_blender.sh` automatically inject `ExternalRendererSystem` and launch Gazebo's Qt GUI with `ExternalRendererGui`:
 
 ```bash
