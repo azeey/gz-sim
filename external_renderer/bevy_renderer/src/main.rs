@@ -3,9 +3,12 @@ mod env_map;
 mod gi_bake;
 mod mipmap;
 mod protocol;
+mod protocol_v2;
 mod quality;
+mod remote_v2;
 mod scene_sync;
 mod sensors;
+mod shm_ring;
 mod sun_shadows;
 mod swapchain;
 mod tonemap_lut;
@@ -43,6 +46,7 @@ use swapchain::{ExternalSwapchain, ExternalSwapchainPlugin, SwapchainSharedState
 use zenoh_ffi::ZenohSession;
 
 struct CliArgs {
+    protocol: String,
     session: String,
     endpoint: String,
     width: u32,
@@ -74,6 +78,14 @@ struct CliArgs {
     env_map_override: EnvMapOverride,
     /// Optional override for IBL intensity in lux (`--ibl-intensity` / `GZ_BEVY_IBL_INTENSITY`).
     ibl_intensity_override: Option<f32>,
+    /// Verbose Protocol v2 diagnostics (`--verbose` / `-v`).
+    verbose: bool,
+    /// Optional frame limit for automated smoke tests (`--max-frames <N>`).
+    max_frames: u64,
+    /// Idle overlay client garbage-collection timeout in seconds (`--client-timeout <sec>`).
+    client_timeout_sec: f64,
+    /// Pre-create a default SHM viewport at startup in Protocol v2 mode (`--enable-default-viewport`).
+    enable_default_viewport: bool,
 }
 
 /// Parse an on/off style switch; anything unrecognized keeps `default`.
@@ -120,7 +132,11 @@ fn parse_args() -> CliArgs {
         .ok()
         .and_then(|v| v.parse::<f32>().ok());
 
+    let mut session_from_cli = false;
+    let mut endpoint_from_cli = false;
+
     let mut args = CliArgs {
+        protocol: std::env::var("GZ_BEVY_PROTOCOL").unwrap_or_else(|_| "v1".into()),
         session: std::env::var("GZ_EXT_RENDER_SESSION").unwrap_or_else(|_| "default".into()),
         endpoint: std::env::var("GZ_EXT_RENDER_ENDPOINT")
             .unwrap_or_else(|_| "tcp/127.0.0.1:17447".into()),
@@ -157,18 +173,28 @@ fn parse_args() -> CliArgs {
         no_viewport: false,
         env_map_override,
         ibl_intensity_override,
+        verbose: false,
+        max_frames: 0,
+        client_timeout_sec: 30.0,
+        enable_default_viewport: false,
     };
 
     let argv: Vec<String> = std::env::args().collect();
     let mut i = 1;
     while i < argv.len() {
         match argv[i].as_str() {
+            "--protocol" if i + 1 < argv.len() => {
+                args.protocol = argv[i + 1].clone();
+                i += 2;
+            }
             "--session" if i + 1 < argv.len() => {
                 args.session = argv[i + 1].clone();
+                session_from_cli = true;
                 i += 2;
             }
             "--endpoint" if i + 1 < argv.len() => {
                 args.endpoint = argv[i + 1].clone();
+                endpoint_from_cli = true;
                 i += 2;
             }
             "--width" if i + 1 < argv.len() => {
@@ -179,7 +205,7 @@ fn parse_args() -> CliArgs {
                 args.height = argv[i + 1].parse().unwrap_or(720);
                 i += 2;
             }
-            "--fps" if i + 1 < argv.len() => {
+            "--fps" | "--target-fps" if i + 1 < argv.len() => {
                 args.fps = argv[i + 1].parse().unwrap_or(60.0);
                 i += 2;
             }
@@ -291,8 +317,40 @@ fn parse_args() -> CliArgs {
                 args.ibl_intensity_override = argv[i + 1].parse().ok();
                 i += 2;
             }
+            "--verbose" | "-v" => {
+                args.verbose = true;
+                i += 1;
+            }
+            "--max-frames" if i + 1 < argv.len() => {
+                args.max_frames = argv[i + 1].parse().unwrap_or(0);
+                i += 2;
+            }
+            "--client-timeout" if i + 1 < argv.len() => {
+                args.client_timeout_sec = argv[i + 1].parse().unwrap_or(30.0);
+                i += 2;
+            }
+            "--enable-default-viewport" | "--default-viewport" => {
+                args.enable_default_viewport = true;
+                i += 1;
+            }
             _ => {
                 i += 1;
+            }
+        }
+    }
+    if args.protocol.eq_ignore_ascii_case("v2") || args.protocol == "2" {
+        if !session_from_cli {
+            if let Ok(v) = std::env::var("GZ_RENDERING_REMOTE_SESSION") {
+                if !v.is_empty() {
+                    args.session = v;
+                }
+            }
+        }
+        if !endpoint_from_cli {
+            if let Ok(v) = std::env::var("GZ_RENDERING_REMOTE_ENDPOINT") {
+                if !v.is_empty() {
+                    args.endpoint = v;
+                }
             }
         }
     }
@@ -451,8 +509,128 @@ fn euler_rpy_to_quat(roll: f32, pitch: f32, yaw: f32) -> Quat {
     Quat::from_rotation_z(yaw) * Quat::from_rotation_y(pitch) * Quat::from_rotation_x(roll)
 }
 
+fn run_protocol_v2(args: CliArgs) {
+    let mut quality = QualityState::default();
+    quality.tier = args.quality_tier;
+    quality.flags = args.quality_flags;
+    quality.env_map_override = args.env_map_override.clone();
+    quality.ibl_intensity_override = args.ibl_intensity_override;
+    if let Some(ev) = args.exposure_ev {
+        quality.exposure_ev = ev;
+    }
+    let gi_enabled = args.gi.unwrap_or_else(|| args.quality_tier.default_gi());
+    let aniso = args.quality_tier.anisotropy();
+
+    let mut default_sampler = ImageSamplerDescriptor::linear();
+    default_sampler.set_anisotropic_filter(aniso);
+
+    let log_filter = if args.verbose {
+        "info,gz_bevy_renderer=debug,bevy_gltf::loader=error,wgpu=error".to_string()
+    } else {
+        "info,bevy_gltf::loader=error,wgpu=error".to_string()
+    };
+
+    let default_plugins = DefaultPlugins
+        .set(LogPlugin {
+            filter: log_filter,
+            ..default()
+        })
+        .set(ImagePlugin {
+            default_sampler: default_sampler.clone(),
+        })
+        .set(GltfPlugin {
+            default_sampler,
+            ..default()
+        })
+        .set(AssetPlugin {
+            unapproved_path_mode: UnapprovedPathMode::Allow,
+            ..default()
+        })
+        .set(WindowPlugin {
+            primary_window: None,
+            exit_condition: ExitCondition::DontExit,
+            ..default()
+        })
+        .disable::<WinitPlugin>()
+        // Disable pipelined rendering in v2 mode so lockstep SensorBatch and
+        // synchronous first-frame ViewportConfig replies match the exact frame
+        // with zero cross-thread pipeline skew.
+        .disable::<PipelinedRenderingPlugin>();
+
+    let v2_cfg = remote_v2::V2ServerConfig {
+        session: args.session.clone(),
+        endpoint: args.endpoint.clone(),
+        width: args.width,
+        height: args.height,
+        target_fps: args.fps,
+        client_timeout_sec: args.client_timeout_sec,
+        enable_default_viewport: args.enable_default_viewport,
+        screenshot_out: args.screenshot_out.clone(),
+        screenshot_after_frames: args.screenshot_after_frames,
+        exit_after_screenshot: args.exit_after_screenshot,
+        camera_pose_override: args.camera_pose_override,
+        camera_hfov: args.camera_hfov,
+        max_frames: args.max_frames,
+        verbose: args.verbose,
+    };
+
+    let mut app = App::new();
+    app.add_plugins(default_plugins)
+        .add_plugins(ScheduleRunnerPlugin::run_loop(Duration::ZERO))
+        .add_plugins(bevy::pbr::wireframe::WireframePlugin::default())
+        .add_plugins(remote_v2::RemoteV2Plugin { config: v2_cfg })
+        .insert_resource(DirectionalLightShadowMap {
+            size: args.quality_tier.dir_shadow_map_size(),
+        })
+        .insert_resource(PointLightShadowMap {
+            size: args.quality_tier.local_shadow_map_size(),
+        })
+        .insert_resource(mipmap::MipmapConfig { anisotropy: aniso })
+        .insert_resource(ViewportEnabled(!args.no_viewport))
+        .insert_resource(quality)
+        .insert_resource(gi_bake::GiBakeState::new(gi_enabled))
+        .insert_resource(tonemap_lut::TonemapLutConfig {
+            path: args.tonemap_lut.clone(),
+        })
+        .insert_resource(sun_shadows::SunShadowSettings {
+            angular_diameter: args.sun_angular_diameter_deg.clamp(0.05, 20.0).to_radians(),
+            samples: args.sun_shadow_samples.max(1),
+        })
+        .insert_resource(SceneSyncState::new(None, None, None))
+        .add_systems(
+            Startup,
+            (
+                spawn_world_root_system,
+                tonemap_lut::install_tonemap_lut_system,
+            ),
+        )
+        .add_systems(
+            Update,
+            (
+                apply_quality_settings_system,
+                sun_shadows::sun_shadow_system,
+                gi_bake::gi_bake_system,
+                gi_bake::sync_ambient_occlusion_radius_system,
+            )
+                .chain()
+                .after(remote_v2::v2_server_update_system)
+                .before(remote_v2::sync_v2_visual_overrides_system),
+        )
+        .add_systems(
+            PostUpdate,
+            mipmap::generate_texture_mipmaps_system.after(AssetEventSystems),
+        );
+
+    app.run();
+}
+
 fn main() {
     let args = parse_args();
+    if args.protocol.eq_ignore_ascii_case("v2") || args.protocol == "2" {
+        run_protocol_v2(args);
+        return;
+    }
+
     let prefix = format!("gz_ext/{}", args.session);
     let service_name = format!("org.gazebosim.ext_renderer.{}", args.session);
 

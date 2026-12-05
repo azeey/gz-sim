@@ -1,0 +1,8101 @@
+//! Bevy 0.20 Wire Protocol v2 (`gz-rendering-remote`) External Renderer Backend.
+//!
+//! Activated with `--protocol v2` (leaving Protocol v1 untouched as default).
+//! Implements:
+//! - Zenoh v2 Queryables (`Handshake`, `Snapshot`, `SceneMeta`, `RayPick`,
+//!   `SensorBatch`, `ViewportConfig`, `AssetBlob`) and reliable Pub/Sub
+//!   (`SceneDeltaBatch`, `ClientDisconnect`, `ViewportFrameNotify`).
+//! - Dual namespaces (`world` vs `gui/<client_id>`) with `scene_config` guard
+//!   and automatic overlay client garbage collection.
+//! - Universal Tier 1 lock-free triple-buffered CPU SHM viewport ring fed by a
+//!   2-slot async `wgpu` staging readback ring (zero main-loop stalls in steady
+//!   state; immediate first-frame guarantee on `ViewportConfig` / resize).
+//! - URI-first assets (native Bevy `.glb`/`.gltf`, `.obj`, `.stl`, `.dae`,
+//!   primitives with unit-mesh + `local_scale` semantics, `InlineMeshData`, and
+//!   `AssetBlob` serving) + `PropertyKV` photorealism extensions (clearcoat,
+//!   transmission, IOR, subsurface, anisotropy, sheen, AO map, HDRI, exposure EV,
+//!   LTC `RectArea` lights).
+//! - All 5 GUI overlay & pick primitives (`DynamicGeometryUpsert`,
+//!   `VisualFlagsUpdate` preserving PBR colors/textures, `RayPickQueryable`
+//!   supporting both explicit rays & camera-UV picks with `visibility_mask`).
+//! - Strict-priority `SensorBatchQueryable` supporting `Camera`, `DepthCamera`,
+//!   `RgbdCamera`, `GpuRays` (uniform spherical AND explicit rolling-shutter
+//!   `RayTable` + intensity + multi-return + semantic ID), `ThermalCamera`, and
+//!   `SegmentationCamera`.
+
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use bevy::anti_alias::taa::TemporalAntiAliasing;
+use bevy::asset::RenderAssetUsages;
+use bevy::ecs::system::SystemParam;
+use bevy::camera::visibility::RenderLayers;
+use bevy::camera::{
+    Exposure, Hdr, ImageRenderTarget, OrthographicProjection, RenderTarget, ScalingMode,
+    ShadowLodOrigin,
+};
+use bevy::core_pipeline::prepass::{
+    DepthPrepass, MotionVectorPrepass, NormalPrepass, ViewPrepassTextures,
+};
+use bevy::core_pipeline::tonemapping::Tonemapping;
+use bevy::gltf::GltfAssetLabel;
+use bevy::image::{ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor};
+use bevy::light::{
+    AtmosphereEnvironmentMapLight, DirectionalLight, EnvironmentMapLight,
+    GeneratedEnvironmentMapLight, NotShadowCaster, NotShadowReceiver, PointLight, RectLight,
+    ShadowFilteringMethod, Skybox, SpotLight,
+};
+use bevy::mesh::{Indices, PrimitiveTopology, VertexAttributeValues};
+use bevy::pbr::wireframe::{Wireframe, WireframeColor};
+use bevy::pbr::{
+    AtmosphereSettings, ScreenSpaceAmbientOcclusion, ScreenSpaceTransmission,
+    ScreenSpaceTransmissionQuality,
+};
+use bevy::post_process::bloom::Bloom;
+use bevy::prelude::*;
+use bevy::render::camera::{MipBias, TemporalJitter};
+use bevy::render::extract_resource::{ExtractResource, ExtractResourcePlugin};
+use bevy::render::render_asset::RenderAssets;
+use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat, TextureUsages};
+use bevy::render::renderer::{RenderDevice, RenderGraph, RenderGraphSystems, RenderQueue};
+use bevy::render::sync_world::MainEntity;
+use bevy::render::texture::GpuImage;
+use bevy::render::view::{Msaa, ViewDepthStencilTexture};
+use bevy::render::{Render, RenderApp};
+use bytemuck::{Pod, Zeroable};
+use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
+
+use crate::camera_control::MainViewportCamera;
+use crate::env_map::{bevy_to_gz_dir, gz_to_bevy_dir};
+use crate::gi_bake::GiBakeState;
+use crate::protocol::{QUALITY_AGX, QUALITY_BLOOM, QUALITY_IBL, QUALITY_MSAA, QUALITY_SHADOWS, QUALITY_SSAO};
+use crate::protocol_v2::*;
+use crate::quality::{EnvMapOverride, EnvironmentSunLight, QualityState, SSAO_RADIUS};
+use crate::scene_sync::{SceneSyncState, SdfLightMeta};
+use crate::shm_ring::{
+    ShmPixelFormat, ShmViewportReader, ShmViewportWriter, make_client_shm_viewport_name,
+};
+use crate::sun_shadows::{SunDisc, SunSample};
+use crate::zenoh_ffi::{
+    ReceivedSample, ZenohPublisher, ZenohQueryable, ZenohSession, ZenohWakeSubscriber,
+};
+
+// ============================================================================
+// WGSL Compute Shaders (Unified Two-Level SAH BVH Raytracer + RGB-D Depth)
+// ============================================================================
+
+const V2_RGBD_DEPTH_WGSL: &str = r#"
+struct RgbdDepthParams {
+    width: u32,
+    height: u32,
+    near_plane: f32,
+    depth_near: f32,
+    depth_far_sq: f32,
+    fx: f32,
+    fy: f32,
+    cx: f32,
+    cy: f32,
+    _p0: f32,
+    _p1: f32,
+    _p2: f32,
+};
+
+@group(0) @binding(0) var depth_tex: texture_depth_2d;
+@group(0) @binding(1) var<uniform> params: RgbdDepthParams;
+@group(0) @binding(2) var<storage, read_write> out_depth: array<f32>;
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= params.width || gid.y >= params.height) {
+        return;
+    }
+    let d = textureLoad(depth_tex, vec2<i32>(i32(gid.x), i32(gid.y)), 0);
+    let pos_inf = bitcast<f32>(0x7f800000u);
+    let neg_inf = bitcast<f32>(0xff800000u);
+    var res = pos_inf;
+    if (d > 1e-12) {
+        let z = params.near_plane / d;
+        if (z < params.depth_near) {
+            res = neg_inf;
+        } else {
+            let kx = (f32(gid.x) + 0.5 - params.cx) / params.fx;
+            let ky = (f32(gid.y) + 0.5 - params.cy) / params.fy;
+            let r2 = z * z * (1.0 + kx * kx + ky * ky);
+            if (r2 > params.depth_far_sq) {
+                res = pos_inf;
+            } else {
+                res = z;
+            }
+        }
+    }
+    out_depth[gid.y * params.width + gid.x] = res;
+}
+"#;
+
+const V2_RAYTRACE_WGSL: &str = r#"
+struct BvhNode {
+    bmin: vec3<f32>,
+    left_or_first: u32,
+    bmax: vec3<f32>,
+    count: u32,
+};
+
+struct Tri {
+    v0: vec3<f32>,
+    _p0: f32,
+    e1: vec3<f32>,
+    _p1: f32,
+    e2: vec3<f32>,
+    _p2: f32,
+};
+
+struct Instance {
+    inv_world: mat4x4<f32>,
+    blas_node_offset: u32,
+    blas_tri_offset: u32,
+    visibility_mask: u32,
+    semantic_label: u32,
+    temperature: f32,
+    reflectivity: f32,
+    instance_id: u32,
+    has_temperature: u32,
+    lin_vel_bevy: vec3<f32>,
+    _p0: f32,
+    ang_vel_bevy: vec3<f32>,
+    _p1: f32,
+    pivot_bevy: vec3<f32>,
+    _p2: f32,
+};
+
+struct RayTableEntry {
+    origin_local: vec3<f32>,
+    time_offset_s: f32,
+    dir_local: vec3<f32>,
+    _pad: f32,
+};
+
+struct TraceParams {
+    origin: vec3<f32>,
+    range_min: f32,
+    basis_x: vec3<f32>,
+    range_max: f32,
+    basis_y: vec3<f32>,
+    h_min: f32,
+    basis_z: vec3<f32>,
+    h_step: f32,
+    width: u32,
+    height: u32,
+    v_min: f32,
+    v_step: f32,
+    tlas_node_count: u32,
+    ray_count: u32,
+    mode: u32,              // 0=uniform spherical, 1=ray table, 2=pinhole camera
+    visibility_mask: u32,
+    tan_half_h: f32,
+    tan_half_v: f32,
+    ambient_temp: f32,
+    seg_type: u32,          // 0=semantic, 1=panoptic
+};
+
+struct RayHitOut {
+    distance: f32,
+    aux: f32,               // intensity (mode 0/1) or temperature K (mode 2)
+    semantic_id: u32,
+    return_index: u32,
+};
+
+@group(0) @binding(0) var<storage, read> blas_nodes: array<BvhNode>;
+@group(0) @binding(1) var<storage, read> blas_tris: array<Tri>;
+@group(0) @binding(2) var<storage, read> tlas_nodes: array<BvhNode>;
+@group(0) @binding(3) var<storage, read> tlas_instances: array<Instance>;
+@group(0) @binding(4) var<storage, read> ray_table: array<RayTableEntry>;
+@group(0) @binding(5) var<uniform> params: TraceParams;
+@group(0) @binding(6) var<storage, read_write> out_hits: array<RayHitOut>;
+
+fn safe_inv_dir(d: vec3<f32>) -> vec3<f32> {
+    let eps = 1e-12;
+    let ix = select(1.0 / d.x, select(1e12, -1e12, d.x < 0.0), abs(d.x) < eps);
+    let iy = select(1.0 / d.y, select(1e12, -1e12, d.y < 0.0), abs(d.y) < eps);
+    let iz = select(1.0 / d.z, select(1e12, -1e12, d.z < 0.0), abs(d.z) < eps);
+    return vec3<f32>(ix, iy, iz);
+}
+
+fn hit_aabb(orig: vec3<f32>, inv_dir: vec3<f32>, bmin: vec3<f32>, bmax: vec3<f32>, t_max: f32) -> f32 {
+    let t0 = (bmin - orig) * inv_dir;
+    let t1 = (bmax - orig) * inv_dir;
+    let tmin = max(max(min(t0.x, t1.x), min(t0.y, t1.y)), max(min(t0.z, t1.z), 1e-4));
+    let tmax = min(min(max(t0.x, t1.x), max(t0.y, t1.y)), min(max(t0.z, t1.z), t_max));
+    if (tmax >= tmin) {
+        return tmin;
+    }
+    return 1e30;
+}
+
+struct BlasHit {
+    t: f32,
+    normal_local: vec3<f32>,
+    hit: u32,
+};
+
+fn trace_blas(orig: vec3<f32>, dir: vec3<f32>, node_off: u32, tri_off: u32, best_t_in: f32) -> BlasHit {
+    let inv_dir = safe_inv_dir(dir);
+    var res = BlasHit(best_t_in, vec3<f32>(0.0, 1.0, 0.0), 0u);
+    var stack: array<u32, 32>;
+    var sp: u32 = 1u;
+    stack[0] = 0u;
+
+    while (sp > 0u) {
+        sp -= 1u;
+        let idx = stack[sp];
+        let node = blas_nodes[node_off + idx];
+        if (hit_aabb(orig, inv_dir, node.bmin, node.bmax, res.t) >= res.t) {
+            continue;
+        }
+        if (node.count > 0u) {
+            let first = tri_off + node.left_or_first;
+            for (var k: u32 = 0u; k < node.count; k += 1u) {
+                let tri = blas_tris[first + k];
+                let pvec = cross(dir, tri.e2);
+                let det = dot(tri.e1, pvec);
+                if (abs(det) < 1e-8) {
+                    continue;
+                }
+                let inv_det = 1.0 / det;
+                let tvec = orig - tri.v0;
+                let u = dot(tvec, pvec) * inv_det;
+                if (u < 0.0 || u > 1.0) {
+                    continue;
+                }
+                let qvec = cross(tvec, tri.e1);
+                let v = dot(dir, qvec) * inv_det;
+                if (v < 0.0 || u + v > 1.0) {
+                    continue;
+                }
+                let t = dot(tri.e2, qvec) * inv_det;
+                if (t > 1e-4 && t < res.t) {
+                    res.t = t;
+                    res.normal_local = normalize(cross(tri.e1, tri.e2));
+                    res.hit = 1u;
+                }
+            }
+        } else {
+            let left = node.left_or_first;
+            let right = left + 1u;
+            let dl = hit_aabb(orig, inv_dir, blas_nodes[node_off + left].bmin, blas_nodes[node_off + left].bmax, res.t);
+            let dr = hit_aabb(orig, inv_dir, blas_nodes[node_off + right].bmin, blas_nodes[node_off + right].bmax, res.t);
+            if (dl < dr) {
+                if (dr < res.t && sp < 32u) { stack[sp] = right; sp += 1u; }
+                if (dl < res.t && sp < 32u) { stack[sp] = left; sp += 1u; }
+            } else {
+                if (dl < res.t && sp < 32u) { stack[sp] = left; sp += 1u; }
+                if (dr < res.t && sp < 32u) { stack[sp] = right; sp += 1u; }
+            }
+        }
+    }
+    return res;
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let ray_idx = gid.x;
+    if (ray_idx >= params.ray_count) {
+        return;
+    }
+
+    let pos_inf = bitcast<f32>(0x7f800000u);
+    let neg_inf = bitcast<f32>(0xff800000u);
+
+    if (params.tlas_node_count == 0u) {
+        let miss_aux = select(0.0, params.ambient_temp, params.mode == 2u);
+        out_hits[ray_idx] = RayHitOut(pos_inf, miss_aux, 0u, 0u);
+        return;
+    }
+
+    var ray_origin = params.origin;
+    var dir_world = vec3<f32>(1.0, 0.0, 0.0);
+    var dt_s = 0.0;
+
+    if (params.mode == 0u) {
+        let j = ray_idx / params.width;
+        let i = ray_idx - j * params.width;
+        let az = params.h_min + f32(i) * params.h_step;
+        let inc = params.v_min + f32(j) * params.v_step;
+        let cos_inc = cos(inc);
+        let dir_local = vec3<f32>(cos_inc * cos(az), cos_inc * sin(az), sin(inc));
+        dir_world = normalize(
+            params.basis_x * dir_local.x +
+            params.basis_y * dir_local.y +
+            params.basis_z * dir_local.z
+        );
+    } else if (params.mode == 1u) {
+        let rt = ray_table[ray_idx];
+        ray_origin = params.origin +
+            params.basis_x * rt.origin_local.x +
+            params.basis_y * rt.origin_local.y +
+            params.basis_z * rt.origin_local.z;
+        dir_world = normalize(
+            params.basis_x * rt.dir_local.x +
+            params.basis_y * rt.dir_local.y +
+            params.basis_z * rt.dir_local.z
+        );
+        dt_s = rt.time_offset_s;
+    } else {
+        // Pinhole camera rays (top-down row order)
+        let py = ray_idx / params.width;
+        let px = ray_idx - py * params.width;
+        let ndc_x = ((f32(px) + 0.5) / f32(params.width)) * 2.0 - 1.0;
+        let ndc_y = 1.0 - ((f32(py) + 0.5) / f32(params.height)) * 2.0;
+        let dir_local = normalize(vec3<f32>(1.0, -ndc_x * params.tan_half_h, ndc_y * params.tan_half_v));
+        dir_world = normalize(
+            params.basis_x * dir_local.x +
+            params.basis_y * dir_local.y +
+            params.basis_z * dir_local.z
+        );
+    }
+
+    let inv_world_dir = safe_inv_dir(dir_world);
+    var best_t = params.range_max * 1.001 + 0.01;
+    var hit_any = false;
+    var best_aux = select(0.0, params.ambient_temp, params.mode == 2u);
+    var best_sem: u32 = 0u;
+
+    var stack: array<u32, 32>;
+    var sp: u32 = 1u;
+    stack[0] = 0u;
+
+    while (sp > 0u) {
+        sp -= 1u;
+        let idx = stack[sp];
+        let node = tlas_nodes[idx];
+        if (hit_aabb(ray_origin, inv_world_dir, node.bmin, node.bmax, best_t) >= best_t) {
+            continue;
+        }
+        if (node.count > 0u) {
+            for (var k: u32 = 0u; k < node.count; k += 1u) {
+                let inst = tlas_instances[node.left_or_first + k];
+                if ((inst.visibility_mask & params.visibility_mask) == 0u) {
+                    continue;
+                }
+                var eff_orig = ray_origin;
+                var eff_dir = dir_world;
+                if (abs(dt_s) > 1e-9) {
+                    // Rigid-body rolling-shutter compensation: transform ray by inverse motion over dt_s
+                    eff_orig = eff_orig - inst.lin_vel_bevy * dt_s;
+                    let w_vec = inst.ang_vel_bevy * (-dt_s);
+                    let angle = length(w_vec);
+                    if (angle > 1e-7) {
+                        let axis = w_vec / angle;
+                        let c = cos(angle);
+                        let s = sin(angle);
+                        let rel = eff_orig - inst.pivot_bevy;
+                        eff_orig = inst.pivot_bevy + rel * c + cross(axis, rel) * s + axis * dot(axis, rel) * (1.0 - c);
+                        eff_dir = eff_dir * c + cross(axis, eff_dir) * s + axis * dot(axis, eff_dir) * (1.0 - c);
+                    }
+                }
+                let o_l = (inst.inv_world * vec4<f32>(eff_orig, 1.0)).xyz;
+                let d_l = (inst.inv_world * vec4<f32>(eff_dir, 0.0)).xyz;
+                let bh = trace_blas(o_l, d_l, inst.blas_node_offset, inst.blas_tri_offset, best_t);
+                if (bh.hit != 0u && bh.t < best_t) {
+                    best_t = bh.t;
+                    hit_any = true;
+                    if (params.mode == 2u) {
+                        best_aux = select(params.ambient_temp, inst.temperature, inst.has_temperature != 0u);
+                    } else {
+                        let ndotl = abs(dot(normalize(bh.normal_local), normalize(d_l)));
+                        best_aux = inst.reflectivity * max(0.15, ndotl);
+                    }
+                    if (params.seg_type == 1u) {
+                        best_sem = ((inst.semantic_label & 0xFFu) << 16u) | (inst.instance_id & 0xFFFFu);
+                    } else {
+                        best_sem = inst.semantic_label;
+                    }
+                }
+            }
+        } else {
+            let left = node.left_or_first;
+            let right = left + 1u;
+            let dl = hit_aabb(ray_origin, inv_world_dir, tlas_nodes[left].bmin, tlas_nodes[left].bmax, best_t);
+            let dr = hit_aabb(ray_origin, inv_world_dir, tlas_nodes[right].bmin, tlas_nodes[right].bmax, best_t);
+            if (dl < dr) {
+                if (dr < best_t && sp < 32u) { stack[sp] = right; sp += 1u; }
+                if (dl < best_t && sp < 32u) { stack[sp] = left; sp += 1u; }
+            } else {
+                if (dl < best_t && sp < 32u) { stack[sp] = left; sp += 1u; }
+                if (dr < best_t && sp < 32u) { stack[sp] = right; sp += 1u; }
+            }
+        }
+    }
+
+    if (!hit_any || best_t > params.range_max) {
+        let miss_aux = select(0.0, params.ambient_temp, params.mode == 2u);
+        out_hits[ray_idx] = RayHitOut(pos_inf, miss_aux, 0u, 0u);
+    } else if (best_t < params.range_min) {
+        let near_aux = select(0.0, best_aux, params.mode == 2u);
+        out_hits[ray_idx] = RayHitOut(neg_inf, near_aux, best_sem, 0u);
+    } else {
+        out_hits[ray_idx] = RayHitOut(best_t, best_aux, best_sem, 0u);
+    }
+}
+"#;
+
+// ============================================================================
+// GPU POD Structs
+// ============================================================================
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct V2RgbdDepthParams {
+    width: u32,
+    height: u32,
+    near_plane: f32,
+    depth_near: f32,
+    depth_far_sq: f32,
+    fx: f32,
+    fy: f32,
+    cx: f32,
+    cy: f32,
+    _p0: f32,
+    _p1: f32,
+    _p2: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct V2BvhNode {
+    pub bmin: [f32; 3],
+    pub left_or_first: u32,
+    pub bmax: [f32; 3],
+    pub count: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct V2Tri {
+    pub v0: [f32; 3],
+    pub _p0: f32,
+    pub e1: [f32; 3],
+    pub _p1: f32,
+    pub e2: [f32; 3],
+    pub _p2: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct V2GpuInstance {
+    pub inv_world: [[f32; 4]; 4],
+    pub blas_node_offset: u32,
+    pub blas_tri_offset: u32,
+    pub visibility_mask: u32,
+    pub semantic_label: u32,
+    pub temperature: f32,
+    pub reflectivity: f32,
+    pub instance_id: u32,
+    pub has_temperature: u32,
+    pub lin_vel_bevy: [f32; 3],
+    pub _p0: f32,
+    pub ang_vel_bevy: [f32; 3],
+    pub _p1: f32,
+    pub pivot_bevy: [f32; 3],
+    pub _p2: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct V2RayTableEntry {
+    origin_local: [f32; 3],
+    time_offset_s: f32,
+    dir_local: [f32; 3],
+    _pad: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct V2TraceParams {
+    origin: [f32; 3],
+    range_min: f32,
+    basis_x: [f32; 3],
+    range_max: f32,
+    basis_y: [f32; 3],
+    h_min: f32,
+    basis_z: [f32; 3],
+    h_step: f32,
+    width: u32,
+    height: u32,
+    v_min: f32,
+    v_step: f32,
+    tlas_node_count: u32,
+    ray_count: u32,
+    mode: u32,
+    visibility_mask: u32,
+    tan_half_h: f32,
+    tan_half_v: f32,
+    ambient_temp: f32,
+    seg_type: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct V2RayHitOut {
+    distance: f32,
+    aux: f32,
+    semantic_id: u32,
+    return_index: u32,
+}
+
+// ============================================================================
+// Configuration & Transport
+// ============================================================================
+
+#[derive(Clone, Debug)]
+pub struct V2ServerConfig {
+    pub session: String,
+    pub endpoint: String,
+    pub width: u32,
+    pub height: u32,
+    pub target_fps: f64,
+    pub client_timeout_sec: f64,
+    pub enable_default_viewport: bool,
+    pub screenshot_out: Option<PathBuf>,
+    pub screenshot_after_frames: u64,
+    pub exit_after_screenshot: bool,
+    pub camera_pose_override: Option<[f32; 6]>,
+    pub camera_hfov: f32,
+    pub max_frames: u64,
+    pub verbose: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RpcKind {
+    Handshake,
+    Snapshot,
+    SceneMeta,
+    RayPick,
+    SensorBatch,
+    ViewportConfig,
+    AssetBlob,
+}
+
+struct PendingRpc {
+    kind: RpcKind,
+    payload: Vec<u8>,
+    reply_tx: Sender<Vec<Vec<u8>>>,
+}
+
+/// Condvar wake signal triggered whenever ANY Zenoh subscriber or queryable receives work.
+#[derive(Default)]
+struct WakeSignal {
+    mtx: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl WakeSignal {
+    fn notify(&self) {
+        if let Ok(mut guard) = self.mtx.lock() {
+            *guard = true;
+            self.cv.notify_one();
+        }
+    }
+
+    fn wait_timeout(&self, dur: Duration) {
+        if let Ok(mut guard) = self.mtx.lock() {
+            if !*guard {
+                let (mut g, _) = self.cv.wait_timeout(guard, dur).unwrap_or_else(|e| e.into_inner());
+                *g = false;
+            } else {
+                *guard = false;
+            }
+        }
+    }
+}
+
+struct V2Transport {
+    session: ZenohSession,
+    wake: Arc<WakeSignal>,
+    stopping: Arc<AtomicBool>,
+    _queryables: Vec<ZenohQueryable>,
+    _delta_sub: ZenohWakeSubscriber,
+    _disconnect_sub: ZenohWakeSubscriber,
+    sensor_batch_rx: Receiver<PendingRpc>,
+    ctrl_rpc_rx: Receiver<PendingRpc>,
+    delta_rx: Receiver<ReceivedSample>,
+    disconnect_rx: Receiver<ReceivedSample>,
+}
+
+impl V2Transport {
+    fn open(session_name: &str, endpoint: &str) -> Option<Self> {
+        let session = ZenohSession::open(endpoint, true, 64 * 1024 * 1024)?;
+        let wake = Arc::new(WakeSignal::default());
+        let stopping = Arc::new(AtomicBool::new(false));
+
+        let (sensor_tx, sensor_batch_rx) = unbounded::<PendingRpc>();
+        let (ctrl_tx, ctrl_rpc_rx) = unbounded::<PendingRpc>();
+
+        let mut queryables = Vec::new();
+
+        let register_rpc = |qlist: &mut Vec<ZenohQueryable>,
+                            key: String,
+                            kind: RpcKind,
+                            tx: Sender<PendingRpc>|
+         -> bool {
+            let wake_c = wake.clone();
+            let stop_c = stopping.clone();
+            let q = session.declare_queryable(&key, move |req_data, send_reply| {
+                if stop_c.load(Ordering::Acquire) {
+                    return;
+                }
+                let (rtx, rrx) = bounded::<Vec<Vec<u8>>>(1);
+                let rpc = PendingRpc {
+                    kind,
+                    payload: req_data.to_vec(),
+                    reply_tx: rtx,
+                };
+                if tx.send(rpc).is_err() {
+                    return;
+                }
+                wake_c.notify();
+                // Wait cleanly in short increments so shutdown never hangs Zenoh workers.
+                let deadline = Instant::now() + Duration::from_secs(30);
+                while Instant::now() < deadline {
+                    if stop_c.load(Ordering::Acquire) {
+                        return;
+                    }
+                    match rrx.recv_timeout(Duration::from_millis(50)) {
+                        Ok(chunks) => {
+                            for chunk in chunks {
+                                send_reply(&chunk, chunk.len() >= 4096);
+                            }
+                            return;
+                        }
+                        Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+                        Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return,
+                    }
+                }
+            });
+            if let Some(q) = q {
+                qlist.push(q);
+                true
+            } else {
+                false
+            }
+        };
+
+        let mut ok = true;
+        ok &= register_rpc(
+            &mut queryables,
+            topics::handshake_query(session_name),
+            RpcKind::Handshake,
+            ctrl_tx.clone(),
+        );
+        ok &= register_rpc(
+            &mut queryables,
+            topics::snapshot_query(session_name),
+            RpcKind::Snapshot,
+            ctrl_tx.clone(),
+        );
+        ok &= register_rpc(
+            &mut queryables,
+            topics::scene_meta_query(session_name),
+            RpcKind::SceneMeta,
+            ctrl_tx.clone(),
+        );
+        ok &= register_rpc(
+            &mut queryables,
+            topics::ray_pick_query(session_name),
+            RpcKind::RayPick,
+            ctrl_tx.clone(),
+        );
+        ok &= register_rpc(
+            &mut queryables,
+            topics::sensor_batch_query(session_name),
+            RpcKind::SensorBatch,
+            sensor_tx,
+        );
+        ok &= register_rpc(
+            &mut queryables,
+            topics::viewport_config_query(session_name),
+            RpcKind::ViewportConfig,
+            ctrl_tx.clone(),
+        );
+        ok &= register_rpc(
+            &mut queryables,
+            topics::asset_blob_query(session_name),
+            RpcKind::AssetBlob,
+            ctrl_tx,
+        );
+        if !ok {
+            error!("[bevy-v2] Failed to register one or more Zenoh v2 queryables");
+            return None;
+        }
+
+        let wake_d = wake.clone();
+        let (_delta_sub, delta_rx) = session.declare_subscriber_with_wake(
+            &topics::scene_delta_pub(session_name),
+            move || wake_d.notify(),
+        )?;
+
+        let wake_dc = wake.clone();
+        let (_disconnect_sub, disconnect_rx) = session.declare_subscriber_with_wake(
+            &topics::client_disconnect_pub(session_name),
+            move || wake_dc.notify(),
+        )?;
+
+        info!(
+            "[bevy-v2] Ready: session='{}' endpoint='{}' (Wire Protocol v2 + Tier 1 CPU SHM Ring)",
+            session_name, endpoint
+        );
+
+        Some(Self {
+            session,
+            wake,
+            stopping,
+            _queryables: queryables,
+            _delta_sub,
+            _disconnect_sub,
+            sensor_batch_rx,
+            ctrl_rpc_rx,
+            delta_rx,
+            disconnect_rx,
+        })
+    }
+
+    fn has_pending_work(&self) -> bool {
+        !self.sensor_batch_rx.is_empty()
+            || !self.ctrl_rpc_rx.is_empty()
+            || !self.delta_rx.is_empty()
+            || !self.disconnect_rx.is_empty()
+    }
+}
+
+impl Drop for V2Transport {
+    fn drop(&mut self) {
+        self.stopping.store(true, Ordering::Release);
+        self.wake.notify();
+    }
+}
+
+// ============================================================================
+// Coordinate, Visibility, Material, Light & Asset Helpers
+// ============================================================================
+
+/// Map Gazebo 32-bit `visibility_mask` onto Bevy `RenderLayers` (single inline `u64`),
+/// swapping bit 0 (`GZ_VISIBILITY_GUI`) and bit 1 (`GZ_VISIBILITY_SELECTABLE`) so that
+/// normal world objects + Bevy default lights + unloaded glTF children naturally inhabit Layer 0,
+/// while GUI-only overlays (`0x0000_0001`) inhabit Layer 1 (invisible to sensor cameras `0x0FFF_FFFE`).
+pub fn visibility_mask_to_render_layers(mask: u32) -> RenderLayers {
+    if mask == 0 {
+        return RenderLayers::none();
+    }
+    let mut layers = RenderLayers::none();
+    if (mask & (1u32 << 1)) != 0 {
+        layers = layers.with(0);
+    }
+    if (mask & (1u32 << 0)) != 0 {
+        layers = layers.with(1);
+    }
+    for bit in 2..32usize {
+        if (mask & (1u32 << bit)) != 0 {
+            layers = layers.with(bit);
+        }
+    }
+    layers
+}
+
+fn all_render_layers() -> RenderLayers {
+    visibility_mask_to_render_layers(0xFFFF_FFFF)
+}
+
+#[inline]
+pub fn pose3d_to_gz_pos_rot(p: &Pose3d) -> (Vec3, Quat) {
+    let q = Quat::from_xyzw(p.qx as f32, p.qy as f32, p.qz as f32, p.qw as f32);
+    let rot = if q.length_squared() > 1e-10 {
+        q.normalize()
+    } else {
+        Quat::IDENTITY
+    };
+    (Vec3::new(p.px as f32, p.py as f32, p.pz as f32), rot)
+}
+
+#[inline]
+pub fn gz_pose_to_bevy_camera_transform(pose: &Pose3d) -> Transform {
+    let (p_gz, q_gz) = pose3d_to_gz_pos_rot(pose);
+    let pos_bevy = gz_to_bevy_dir(p_gz);
+    let fwd_bevy = gz_to_bevy_dir(q_gz * Vec3::X).normalize_or_zero();
+    let up_bevy = gz_to_bevy_dir(q_gz * Vec3::Z).normalize_or_zero();
+    if fwd_bevy.length_squared() < 1e-6 || up_bevy.length_squared() < 1e-6 {
+        return Transform::from_translation(pos_bevy);
+    }
+    Transform::from_translation(pos_bevy).looking_to(fwd_bevy, up_bevy)
+}
+
+#[inline]
+pub fn gz_pose_to_bevy_basis(pose: &Pose3d) -> (Vec3, Vec3, Vec3, Vec3) {
+    let (p_gz, q_gz) = pose3d_to_gz_pos_rot(pose);
+    let origin = gz_to_bevy_dir(p_gz);
+    let bx = gz_to_bevy_dir(q_gz * Vec3::X).normalize_or(Vec3::X);
+    let by = gz_to_bevy_dir(q_gz * Vec3::Y).normalize_or(Vec3::NEG_Z);
+    let bz = gz_to_bevy_dir(q_gz * Vec3::Z).normalize_or(Vec3::Y);
+    (origin, bx, by, bz)
+}
+
+/// Compute a world-space Gazebo camera pick ray `(origin_gz, dir_gz)` from camera pose + `(u, v)`.
+/// Matches `RemoteOgre2Server::HandleRayPick` (`u ∈ [0,1]` left-to-right, `v ∈ [0,1]` top-to-bottom).
+pub fn camera_uv_to_gz_ray(
+    cam_pose: &Pose3d,
+    hfov_rad: f64,
+    width: u32,
+    height: u32,
+    u: f32,
+    v: f32,
+    is_orthographic: bool,
+) -> (Vec3, Vec3) {
+    let (pos_gz, q_gz) = pose3d_to_gz_pos_rot(cam_pose);
+    let ndc_x = u * 2.0 - 1.0;
+    let ndc_y = 1.0 - v * 2.0;
+    let aspect = (width.max(1) as f32) / (height.max(1) as f32);
+    if is_orthographic {
+        let half_h = 5.0f32;
+        let half_w = half_h * aspect;
+        let local_off = Vec3::new(0.0, -ndc_x * half_w, ndc_y * half_h);
+        let origin = pos_gz + q_gz * local_off;
+        let dir = (q_gz * Vec3::X).normalize_or(Vec3::X);
+        (origin, dir)
+    } else {
+        let hfov = (hfov_rad as f32).clamp(0.05, 3.10);
+        let tan_half_h = (hfov * 0.5).tan();
+        let tan_half_v = tan_half_h / aspect.max(1e-4);
+        let local_dir = Vec3::new(1.0, -ndc_x * tan_half_h, ndc_y * tan_half_v).normalize();
+        let dir = (q_gz * local_dir).normalize_or(Vec3::X);
+        (pos_gz, dir)
+    }
+}
+
+fn euler_rpy_to_pose3d(pose6: [f32; 6]) -> Pose3d {
+    let q = Quat::from_rotation_z(pose6[5])
+        * Quat::from_rotation_y(pose6[4])
+        * Quat::from_rotation_x(pose6[3]);
+    Pose3d {
+        px: pose6[0] as f64,
+        py: pose6[1] as f64,
+        pz: pose6[2] as f64,
+        qx: q.x as f64,
+        qy: q.y as f64,
+        qz: q.z as f64,
+        qw: q.w as f64,
+    }
+}
+
+fn spot_inner_angle_for_linear_falloff(inner: f32, outer: f32) -> f32 {
+    let (cos_inner, cos_outer) = (inner.cos(), outer.cos());
+    (cos_outer + FRAC_1_SQRT_2 * (cos_inner - cos_outer))
+        .clamp(-1.0, 1.0)
+        .acos()
+        .clamp(0.0, outer)
+}
+
+fn sdf_local_light_lumens(
+    is_point: bool,
+    intensity: f32,
+    range: f32,
+    atten_c: f32,
+    atten_l: f32,
+    atten_q: f32,
+) -> f32 {
+    const BLENDER_EV_LUX: f32 = 998.1;
+    let c = atten_c.max(0.0);
+    let l = atten_l.max(0.0);
+    let q = atten_q.max(0.0);
+    let is_pure_inv_sq = c < 1e-4 && l < 1e-4 && (q - 1.0).abs() < 0.05;
+    let is_uninitialized = c < 1e-6 && l < 1e-6 && q < 1e-6;
+    if is_pure_inv_sq || is_uninitialized {
+        let base = if is_point { 60_000.0 } else { 30_000.0 };
+        return intensity.max(0.1) * base;
+    }
+    let d_ref = (range * 0.30).clamp(0.5, 12.0);
+    let denom = (c + l * d_ref + q * d_ref * d_ref).max(1e-4);
+    let ogre_irrad_at_ref = intensity.max(0.05) / denom;
+    let lumens = 4.0 * PI * BLENDER_EV_LUX * (d_ref * d_ref) * ogre_irrad_at_ref;
+    lumens.clamp(200.0, 5_000_000.0)
+}
+
+/// Convert blackbody color temperature in Kelvin (1000..40000 K) to linear RGB multiplier.
+fn color_temp_k_to_rgb(kelvin: f32) -> [f32; 3] {
+    let temp = (kelvin.clamp(1000.0, 40_000.0)) / 100.0;
+    let r = if temp <= 66.0 {
+        1.0
+    } else {
+        (329.69873 * (temp - 60.0).powf(-0.13320476) / 255.0).clamp(0.0, 1.0)
+    };
+    let g = if temp <= 66.0 {
+        ((99.4708 * temp.ln() - 161.11957) / 255.0).clamp(0.0, 1.0)
+    } else {
+        (288.12216 * (temp - 60.0).powf(-0.07551485) / 255.0).clamp(0.0, 1.0)
+    };
+    let b = if temp >= 66.0 {
+        1.0
+    } else if temp <= 19.0 {
+        0.0
+    } else {
+        ((138.51773 * (temp - 10.0).ln() - 305.0448) / 255.0).clamp(0.0, 1.0)
+    };
+    [r, g, b]
+}
+
+fn strip_uri_prefix(uri: &str) -> &str {
+    uri.strip_prefix("file://").unwrap_or(uri)
+}
+
+fn strip_model_prefix(uri: &str) -> &str {
+    if let Some(s) = uri.strip_prefix("model://") {
+        return s;
+    }
+    if let Some(s) = uri.strip_prefix("package://") {
+        return s;
+    }
+    uri
+}
+
+fn guess_asset_kind(path: &str) -> AssetKind {
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "glb" | "gltf" => AssetKind::MeshGltf,
+        "usd" | "usda" | "usdc" => AssetKind::MeshUsd,
+        "dae" => AssetKind::MeshCollada,
+        "obj" => AssetKind::MeshObj,
+        "stl" => AssetKind::MeshStl,
+        "png" | "jpg" | "jpeg" | "ktx2" | "tga" | "bmp" => AssetKind::Texture2D,
+        "hdr" | "exr" => AssetKind::EnvironmentHdr,
+        "mtlx" => AssetKind::MaterialX,
+        "ies" => AssetKind::IesProfile,
+        _ => AssetKind::Unknown,
+    }
+}
+
+fn resolve_asset_uri(uri: &str, asset_roots: &[String]) -> Option<String> {
+    if uri.is_empty() {
+        return None;
+    }
+    let cleaned = strip_uri_prefix(uri);
+    let p = Path::new(cleaned);
+    if p.is_file() {
+        return Some(cleaned.to_string());
+    }
+
+    let rel = strip_model_prefix(cleaned);
+    for root in asset_roots {
+        let cand = Path::new(strip_uri_prefix(root)).join(rel);
+        if cand.is_file() {
+            return Some(cand.to_string_lossy().into_owned());
+        }
+    }
+
+    for env_name in ["GZ_SIM_RESOURCE_PATH", "IGN_GAZEBO_RESOURCE_PATH", "SDF_PATH"] {
+        if let Ok(val) = std::env::var(env_name) {
+            for dir in val.split(':').filter(|d| !d.is_empty()) {
+                let cand = Path::new(dir).join(rel);
+                if cand.is_file() {
+                    return Some(cand.to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn load_texture_image(
+    path: &str,
+    srgb: bool,
+    cache: &mut HashMap<(String, bool), Handle<Image>>,
+    images: &mut Assets<Image>,
+) -> Option<Handle<Image>> {
+    let key = (path.to_string(), srgb);
+    if let Some(h) = cache.get(&key) {
+        return Some(h.clone());
+    }
+    let dyn_img = image::open(path).ok()?;
+    let rgba = dyn_img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let format = if srgb {
+        TextureFormat::Rgba8UnormSrgb
+    } else {
+        TextureFormat::Rgba8Unorm
+    };
+    let mut img = Image::new(
+        Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        rgba.into_raw(),
+        format,
+        RenderAssetUsages::default(),
+    );
+    img.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+        address_mode_u: ImageAddressMode::Repeat,
+        address_mode_v: ImageAddressMode::Repeat,
+        address_mode_w: ImageAddressMode::Repeat,
+        mag_filter: ImageFilterMode::Linear,
+        min_filter: ImageFilterMode::Linear,
+        mipmap_filter: ImageFilterMode::Linear,
+        anisotropy_clamp: 16,
+        ..default()
+    });
+    let handle = images.add(img);
+    cache.insert(key, handle.clone());
+    Some(handle)
+}
+
+/// Pack separate Gazebo `roughness_map` (G) and `metalness_map` (B) into Bevy's glTF-convention
+/// `metallic_roughness_texture`.
+fn load_metallic_roughness_image(
+    rough_path: Option<&str>,
+    metal_path: Option<&str>,
+    cache: &mut HashMap<(String, bool), Handle<Image>>,
+    images: &mut Assets<Image>,
+) -> Option<Handle<Image>> {
+    if rough_path.is_none() && metal_path.is_none() {
+        return None;
+    }
+    let cache_key = (
+        format!(
+            "__mr__:{}:{}",
+            rough_path.unwrap_or(""),
+            metal_path.unwrap_or("")
+        ),
+        false,
+    );
+    if let Some(h) = cache.get(&cache_key) {
+        return Some(h.clone());
+    }
+    let r_img = rough_path.and_then(|p| image::open(p).ok()).map(|i| i.to_rgba8());
+    let m_img = metal_path.and_then(|p| image::open(p).ok()).map(|i| i.to_rgba8());
+    if r_img.is_none() && m_img.is_none() {
+        return None;
+    }
+    let (w, h) = match (&r_img, &m_img) {
+        (Some(r), _) => r.dimensions(),
+        (None, Some(m)) => m.dimensions(),
+        _ => return None,
+    };
+    let mut packed = vec![255u8; (w as usize) * (h as usize) * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let idx = ((y as usize) * (w as usize) + (x as usize)) * 4;
+            let g = if let Some(ref ri) = r_img {
+                let px = ri.get_pixel(x.min(ri.width() - 1), y.min(ri.height() - 1));
+                px[1]
+            } else {
+                255u8
+            };
+            let b = if let Some(ref mi) = m_img {
+                let px = mi.get_pixel(x.min(mi.width() - 1), y.min(mi.height() - 1));
+                px[2]
+            } else {
+                255u8
+            };
+            packed[idx] = 255;
+            packed[idx + 1] = g;
+            packed[idx + 2] = b;
+            packed[idx + 3] = 255;
+        }
+    }
+    let mut img = Image::new(
+        Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        packed,
+        TextureFormat::Rgba8Unorm,
+        RenderAssetUsages::default(),
+    );
+    img.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+        address_mode_u: ImageAddressMode::Repeat,
+        address_mode_v: ImageAddressMode::Repeat,
+        address_mode_w: ImageAddressMode::Repeat,
+        mag_filter: ImageFilterMode::Linear,
+        min_filter: ImageFilterMode::Linear,
+        mipmap_filter: ImageFilterMode::Linear,
+        anisotropy_clamp: 16,
+        ..default()
+    });
+    let handle = images.add(img);
+    cache.insert(cache_key, handle.clone());
+    Some(handle)
+}
+
+fn build_v2_standard_material(
+    m: &MaterialUpsert,
+    asset_roots: &[String],
+    tex_cache: &mut HashMap<(String, bool), Handle<Image>>,
+    images: &mut Assets<Image>,
+) -> StandardMaterial {
+    let transp = m.transparency.clamp(0.0, 1.0);
+    let base_alpha = (m.diffuse[3] * (1.0 - transp)).clamp(0.0, 1.0);
+    let base_color = Color::srgba(m.diffuse[0], m.diffuse[1], m.diffuse[2], base_alpha);
+    let emissive = LinearRgba::rgb(m.emissive[0], m.emissive[1], m.emissive[2]);
+
+    let alpha_mode = match m.alpha_mode {
+        AlphaModeV2::Mask => AlphaMode::Mask(m.alpha_cutoff),
+        AlphaModeV2::Blend => AlphaMode::Blend,
+        AlphaModeV2::Opaque => {
+            if base_alpha < 0.995 || transp > 0.001 {
+                AlphaMode::Blend
+            } else {
+                AlphaMode::Opaque
+            }
+        }
+    };
+
+    let base_color_texture = (!m.albedo_map.is_empty())
+        .then(|| resolve_asset_uri(&m.albedo_map.uri, asset_roots))
+        .flatten()
+        .and_then(|p| load_texture_image(&p, true, tex_cache, images));
+
+    let normal_map_texture = (!m.normal_map.is_empty())
+        .then(|| resolve_asset_uri(&m.normal_map.uri, asset_roots))
+        .flatten()
+        .and_then(|p| load_texture_image(&p, false, tex_cache, images));
+
+    let rough_path = (!m.roughness_map.is_empty())
+        .then(|| resolve_asset_uri(&m.roughness_map.uri, asset_roots))
+        .flatten();
+    let metal_path = (!m.metalness_map.is_empty())
+        .then(|| resolve_asset_uri(&m.metalness_map.uri, asset_roots))
+        .flatten();
+    let metallic_roughness_texture = load_metallic_roughness_image(
+        rough_path.as_deref(),
+        metal_path.as_deref(),
+        tex_cache,
+        images,
+    );
+
+    let emissive_texture = (!m.emissive_map.is_empty())
+        .then(|| resolve_asset_uri(&m.emissive_map.uri, asset_roots))
+        .flatten()
+        .and_then(|p| load_texture_image(&p, true, tex_cache, images));
+
+    let ao_uri = find_prop(&m.properties, props::AO_MAP)
+        .and_then(|kv| kv.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .or_else(|| (!m.light_map.is_empty()).then(|| m.light_map.uri.clone()));
+    let occlusion_texture = ao_uri
+        .and_then(|u| resolve_asset_uri(&u, asset_roots))
+        .and_then(|p| load_texture_image(&p, false, tex_cache, images));
+
+    let mut std_mat = StandardMaterial {
+        base_color,
+        base_color_texture,
+        emissive,
+        emissive_texture,
+        metallic: m.metallic.clamp(0.0, 1.0),
+        perceptual_roughness: if metallic_roughness_texture.is_some() {
+            m.roughness.max(0.05)
+        } else {
+            m.roughness.clamp(0.04, 1.0)
+        },
+        metallic_roughness_texture,
+        normal_map_texture,
+        occlusion_texture,
+        double_sided: m.double_sided,
+        cull_mode: if m.double_sided {
+            None
+        } else {
+            Some(wgpu::Face::Back)
+        },
+        unlit: !m.lighting_enabled,
+        alpha_mode,
+        depth_bias: if m.depth_check_enabled { 0.0 } else { 500_000.0 },
+        ..default()
+    };
+
+    // Photorealism PBR PropertyKV extensions
+    if let Some(v) = find_prop(&m.properties, props::CLEARCOAT).and_then(|kv| kv.as_f32()) {
+        std_mat.clearcoat = v.clamp(0.0, 1.0);
+    }
+    if let Some(v) = find_prop(&m.properties, props::CLEARCOAT_ROUGHNESS).and_then(|kv| kv.as_f32())
+    {
+        std_mat.clearcoat_perceptual_roughness = v.clamp(0.04, 1.0);
+    }
+    if let Some(v) = find_prop(&m.properties, props::TRANSMISSION).and_then(|kv| kv.as_f32()) {
+        std_mat.specular_transmission = v.clamp(0.0, 1.0);
+    }
+    if let Some(v) = find_prop(&m.properties, props::IOR).and_then(|kv| kv.as_f32()) {
+        std_mat.ior = v.clamp(1.0, 3.0);
+    }
+    if let Some(v) = find_prop(&m.properties, props::SUBSURFACE).and_then(|kv| kv.as_f32()) {
+        std_mat.diffuse_transmission = v.clamp(0.0, 1.0);
+    }
+    if let Some(v) = find_prop(&m.properties, props::ANISOTROPY).and_then(|kv| kv.as_f32()) {
+        std_mat.anisotropy_strength = v.clamp(0.0, 1.0);
+    }
+    if let Some(v) = find_prop(&m.properties, props::SHEEN).and_then(|kv| kv.as_f32()) {
+        // Approximate fabric sheen gently via grazing reflectance + subtle soft clearcoat
+        let s = v.clamp(0.0, 1.0);
+        if s > 0.01 && std_mat.clearcoat < 0.01 {
+            std_mat.clearcoat = s * 0.25;
+            std_mat.clearcoat_perceptual_roughness = 0.75;
+        }
+    }
+
+    std_mat
+}
+
+fn build_inline_mesh(im: &InlineMeshData) -> Option<Mesh> {
+    let vcount = im.positions.len() / 3;
+    if vcount == 0 {
+        return None;
+    }
+    let positions: Vec<[f32; 3]> = im.positions[..vcount * 3]
+        .chunks_exact(3)
+        .map(|c| [c[0], c[1], c[2]])
+        .collect();
+    let mut mesh = Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::default(),
+    );
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+
+    let has_norm = im.normals.len() >= vcount * 3;
+    if has_norm {
+        let normals: Vec<[f32; 3]> = im.normals[..vcount * 3]
+            .chunks_exact(3)
+            .map(|c| [c[0], c[1], c[2]])
+            .collect();
+        mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
+    }
+    let has_uv = im.uvs.len() >= vcount * 2;
+    if has_uv {
+        let uvs: Vec<[f32; 2]> = im.uvs[..vcount * 2]
+            .chunks_exact(2)
+            .map(|c| [c[0], c[1]])
+            .collect();
+        mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
+    }
+    if !im.indices.is_empty() {
+        mesh.insert_indices(Indices::U32(im.indices.clone()));
+    }
+    if !has_norm {
+        mesh.compute_smooth_normals();
+    }
+    if has_uv {
+        let _ = mesh.generate_tangents();
+    }
+    Some(mesh)
+}
+
+/// Lightweight pure-Rust Wavefront `.obj` loader (supports v/vt/vn, quads/n-gon fan, negative indices).
+fn load_obj_mesh(path: &str) -> Option<Mesh> {
+    let text = fs::read_to_string(path).ok()?;
+    let mut raw_pos: Vec<[f32; 3]> = Vec::new();
+    let mut raw_uv: Vec<[f32; 2]> = Vec::new();
+    let mut raw_norm: Vec<[f32; 3]> = Vec::new();
+
+    let mut out_pos: Vec<[f32; 3]> = Vec::new();
+    let mut out_uv: Vec<[f32; 2]> = Vec::new();
+    let mut out_norm: Vec<[f32; 3]> = Vec::new();
+    let mut has_any_norm = false;
+    let mut has_any_uv = false;
+
+    let resolve_idx = |raw: i64, len: usize| -> Option<usize> {
+        if raw > 0 {
+            let idx = (raw - 1) as usize;
+            (idx < len).then_some(idx)
+        } else if raw < 0 {
+            let back = (-raw) as usize;
+            (back <= len).then_some(len - back)
+        } else {
+            None
+        }
+    };
+
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(tag) = parts.next() else { continue };
+        match tag {
+            "v" => {
+                if let (Some(x), Some(y), Some(z)) = (
+                    parts.next().and_then(|s| s.parse::<f32>().ok()),
+                    parts.next().and_then(|s| s.parse::<f32>().ok()),
+                    parts.next().and_then(|s| s.parse::<f32>().ok()),
+                ) {
+                    raw_pos.push([x, y, z]);
+                }
+            }
+            "vt" => {
+                if let (Some(u), Some(v)) = (
+                    parts.next().and_then(|s| s.parse::<f32>().ok()),
+                    parts.next().and_then(|s| s.parse::<f32>().ok()),
+                ) {
+                    raw_uv.push([u, 1.0 - v]);
+                }
+            }
+            "vn" => {
+                if let (Some(x), Some(y), Some(z)) = (
+                    parts.next().and_then(|s| s.parse::<f32>().ok()),
+                    parts.next().and_then(|s| s.parse::<f32>().ok()),
+                    parts.next().and_then(|s| s.parse::<f32>().ok()),
+                ) {
+                    raw_norm.push([x, y, z]);
+                }
+            }
+            "f" => {
+                let mut verts: Vec<([f32; 3], [f32; 2], [f32; 3])> = Vec::new();
+                for tok in parts {
+                    let mut segs = tok.split('/');
+                    let pi = segs
+                        .next()
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .and_then(|i| resolve_idx(i, raw_pos.len()));
+                    let Some(pi) = pi else { continue };
+                    let ti = segs
+                        .next()
+                        .and_then(|s| (!s.is_empty()).then_some(s))
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .and_then(|i| resolve_idx(i, raw_uv.len()));
+                    let ni = segs
+                        .next()
+                        .and_then(|s| (!s.is_empty()).then_some(s))
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .and_then(|i| resolve_idx(i, raw_norm.len()));
+                    if ti.is_some() {
+                        has_any_uv = true;
+                    }
+                    if ni.is_some() {
+                        has_any_norm = true;
+                    }
+                    verts.push((
+                        raw_pos[pi],
+                        ti.map(|i| raw_uv[i]).unwrap_or([0.0, 0.0]),
+                        ni.map(|i| raw_norm[i]).unwrap_or([0.0, 0.0, 1.0]),
+                    ));
+                }
+                for k in 1..verts.len().saturating_sub(1) {
+                    for &v in &[verts[0], verts[k], verts[k + 1]] {
+                        out_pos.push(v.0);
+                        out_uv.push(v.1);
+                        out_norm.push(v.2);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if out_pos.is_empty() {
+        return None;
+    }
+    let mut mesh = Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::default(),
+    );
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, out_pos);
+    if has_any_norm {
+        mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, out_norm);
+    } else {
+        mesh.compute_flat_normals();
+    }
+    if has_any_uv {
+        mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, out_uv);
+        let _ = mesh.generate_tangents();
+    }
+    Some(mesh)
+}
+
+/// Lightweight pure-Rust binary + ASCII `.stl` loader.
+fn load_stl_mesh(path: &str) -> Option<Mesh> {
+    let data = fs::read(path).ok()?;
+    if data.len() < 84 {
+        return None;
+    }
+    let tri_count = u32::from_le_bytes(data[80..84].try_into().ok()?) as usize;
+    let expected_bin_len = 84usize.saturating_add(tri_count.saturating_mul(50));
+    let mut positions: Vec<[f32; 3]> = Vec::new();
+    let mut normals: Vec<[f32; 3]> = Vec::new();
+
+    if data.len() == expected_bin_len && tri_count > 0 {
+        positions.reserve(tri_count * 3);
+        normals.reserve(tri_count * 3);
+        let mut off = 84usize;
+        for _ in 0..tri_count {
+            let nx = f32::from_le_bytes(data[off..off + 4].try_into().ok()?);
+            let ny = f32::from_le_bytes(data[off + 4..off + 8].try_into().ok()?);
+            let nz = f32::from_le_bytes(data[off + 8..off + 12].try_into().ok()?);
+            off += 12;
+            let mut n = Vec3::new(nx, ny, nz);
+            let mut vs = [[0.0f32; 3]; 3];
+            for v in &mut vs {
+                v[0] = f32::from_le_bytes(data[off..off + 4].try_into().ok()?);
+                v[1] = f32::from_le_bytes(data[off + 4..off + 8].try_into().ok()?);
+                v[2] = f32::from_le_bytes(data[off + 8..off + 12].try_into().ok()?);
+                off += 12;
+            }
+            off += 2; // attr byte count
+            if n.length_squared() < 1e-8 {
+                let e1 = Vec3::from_array(vs[1]) - Vec3::from_array(vs[0]);
+                let e2 = Vec3::from_array(vs[2]) - Vec3::from_array(vs[0]);
+                n = e1.cross(e2).normalize_or(Vec3::Z);
+            } else {
+                n = n.normalize();
+            }
+            for v in vs {
+                positions.push(v);
+                normals.push(n.to_array());
+            }
+        }
+    } else {
+        // ASCII STL fallback
+        let text = std::str::from_utf8(&data).ok()?;
+        let mut cur_n = [0.0f32, 0.0, 1.0];
+        for line in text.lines() {
+            let line = line.trim();
+            if let Some(rest) = line.strip_prefix("facet normal") {
+                let nums: Vec<f32> = rest
+                    .split_whitespace()
+                    .filter_map(|s| s.parse::<f32>().ok())
+                    .collect();
+                if nums.len() >= 3 {
+                    cur_n = Vec3::new(nums[0], nums[1], nums[2])
+                        .normalize_or(Vec3::Z)
+                        .to_array();
+                }
+            } else if let Some(rest) = line.strip_prefix("vertex") {
+                let nums: Vec<f32> = rest
+                    .split_whitespace()
+                    .filter_map(|s| s.parse::<f32>().ok())
+                    .collect();
+                if nums.len() >= 3 {
+                    positions.push([nums[0], nums[1], nums[2]]);
+                    normals.push(cur_n);
+                }
+            }
+        }
+    }
+
+    if positions.len() < 3 {
+        return None;
+    }
+    let mut mesh = Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::default(),
+    );
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
+    Some(mesh)
+}
+
+/// Build a Bevy Mesh for `DynamicGeometryUpsert` (`Points`, `Lines`, `LineStrip`,
+/// `Triangles`, `TriangleStrip`, `TriangleFan`) with vertex colors in linear RGBA.
+fn build_dynamic_geom_mesh(g: &DynamicGeometryUpsert) -> Option<Mesh> {
+    let vcount = g.positions.len() / 3;
+    if vcount == 0 {
+        return None;
+    }
+    let has_colors = g.colors.len() >= vcount * 4;
+    let get_pos = |idx: usize| -> [f32; 3] {
+        if idx < vcount {
+            [
+                g.positions[idx * 3],
+                g.positions[idx * 3 + 1],
+                g.positions[idx * 3 + 2],
+            ]
+        } else {
+            [0.0, 0.0, 0.0]
+        }
+    };
+    let get_col = |idx: usize| -> [f32; 4] {
+        if has_colors && idx < vcount {
+            let c = Color::srgba(
+                g.colors[idx * 4],
+                g.colors[idx * 4 + 1],
+                g.colors[idx * 4 + 2],
+                g.colors[idx * 4 + 3],
+            );
+            c.to_linear().to_f32_array()
+        } else {
+            [1.0, 1.0, 1.0, 1.0]
+        }
+    };
+
+    let seq: Vec<usize> = if !g.indices.is_empty() {
+        g.indices.iter().map(|&i| i as usize).collect()
+    } else {
+        (0..vcount).collect()
+    };
+
+    match g.prim_type {
+        DynamicPrimType::Points => {
+            // Render each point as a tiny 3D octahedron (TriangleList) so Metal/Vulkan
+            // always display points crisply without needing MSL `[[point_size]]`.
+            let r = (g.line_width.max(1.0) * 0.015).clamp(0.01, 0.15);
+            let mut pos = Vec::with_capacity(seq.len() * 24);
+            let mut col = Vec::with_capacity(seq.len() * 24);
+            let mut norm = Vec::with_capacity(seq.len() * 24);
+            let faces: [[Vec3; 3]; 8] = [
+                [Vec3::X, Vec3::Y, Vec3::Z],
+                [Vec3::Y, Vec3::NEG_X, Vec3::Z],
+                [Vec3::NEG_X, Vec3::NEG_Y, Vec3::Z],
+                [Vec3::NEG_Y, Vec3::X, Vec3::Z],
+                [Vec3::Y, Vec3::X, Vec3::NEG_Z],
+                [Vec3::NEG_X, Vec3::Y, Vec3::NEG_Z],
+                [Vec3::NEG_Y, Vec3::NEG_X, Vec3::NEG_Z],
+                [Vec3::X, Vec3::NEG_Y, Vec3::NEG_Z],
+            ];
+            for idx in seq {
+                let c = Vec3::from_array(get_pos(idx));
+                let cc = get_col(idx);
+                for tri in faces {
+                    let n = (tri[1] - tri[0]).cross(tri[2] - tri[0]).normalize_or(Vec3::Z);
+                    for v in tri {
+                        pos.push((c + v * r).to_array());
+                        col.push(cc);
+                        norm.push(n.to_array());
+                    }
+                }
+            }
+            if pos.is_empty() {
+                return None;
+            }
+            let mut mesh = Mesh::new(
+                PrimitiveTopology::TriangleList,
+                RenderAssetUsages::default(),
+            );
+            mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, pos);
+            mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, norm);
+            mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, col);
+            Some(mesh)
+        }
+        DynamicPrimType::Lines | DynamicPrimType::LineStrip => {
+            let mut pos = Vec::new();
+            let mut col = Vec::new();
+            let mut norm = Vec::new();
+            if g.prim_type == DynamicPrimType::Lines {
+                for pair in seq.chunks_exact(2) {
+                    pos.push(get_pos(pair[0]));
+                    col.push(get_col(pair[0]));
+                    norm.push([0.0, 0.0, 1.0]);
+                    pos.push(get_pos(pair[1]));
+                    col.push(get_col(pair[1]));
+                    norm.push([0.0, 0.0, 1.0]);
+                }
+            } else {
+                for pair in seq.windows(2) {
+                    pos.push(get_pos(pair[0]));
+                    col.push(get_col(pair[0]));
+                    norm.push([0.0, 0.0, 1.0]);
+                    pos.push(get_pos(pair[1]));
+                    col.push(get_col(pair[1]));
+                    norm.push([0.0, 0.0, 1.0]);
+                }
+            }
+            if pos.is_empty() {
+                return None;
+            }
+            let mut mesh = Mesh::new(PrimitiveTopology::LineList, RenderAssetUsages::default());
+            mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, pos);
+            mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, norm);
+            mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, col);
+            Some(mesh)
+        }
+        DynamicPrimType::Triangles
+        | DynamicPrimType::TriangleStrip
+        | DynamicPrimType::TriangleFan => {
+            let mut pos = Vec::new();
+            let mut col = Vec::new();
+            let mut norm = Vec::new();
+            let mut push_tri = |i0: usize, i1: usize, i2: usize| {
+                let p0 = Vec3::from_array(get_pos(i0));
+                let p1 = Vec3::from_array(get_pos(i1));
+                let p2 = Vec3::from_array(get_pos(i2));
+                let n = (p1 - p0).cross(p2 - p0).normalize_or(Vec3::Z).to_array();
+                pos.push(p0.to_array());
+                pos.push(p1.to_array());
+                pos.push(p2.to_array());
+                col.push(get_col(i0));
+                col.push(get_col(i1));
+                col.push(get_col(i2));
+                norm.push(n);
+                norm.push(n);
+                norm.push(n);
+            };
+            match g.prim_type {
+                DynamicPrimType::Triangles => {
+                    for tri in seq.chunks_exact(3) {
+                        push_tri(tri[0], tri[1], tri[2]);
+                    }
+                }
+                DynamicPrimType::TriangleStrip => {
+                    for w in seq.windows(3).enumerate() {
+                        if w.0 % 2 == 0 {
+                            push_tri(w.1[0], w.1[1], w.1[2]);
+                        } else {
+                            push_tri(w.1[1], w.1[0], w.1[2]);
+                        }
+                    }
+                }
+                DynamicPrimType::TriangleFan => {
+                    if seq.len() >= 3 {
+                        for k in 1..(seq.len() - 1) {
+                            push_tri(seq[0], seq[k], seq[k + 1]);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if pos.is_empty() {
+                return None;
+            }
+            let mut mesh = Mesh::new(
+                PrimitiveTopology::TriangleList,
+                RenderAssetUsages::default(),
+            );
+            mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, pos);
+            mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, norm);
+            mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, col);
+            Some(mesh)
+        }
+    }
+}
+
+fn primitive_geom_scale(kind: GeometryKind, params: [f32; 4]) -> Vec3 {
+    match kind {
+        GeometryKind::Box if params[0] > 0.0 && params[1] > 0.0 && params[2] > 0.0 => {
+            Vec3::new(params[0], params[1], params[2])
+        }
+        GeometryKind::Sphere if params[0] > 0.0 => Vec3::splat(params[0]),
+        GeometryKind::Cylinder | GeometryKind::Cone if params[0] > 0.0 && params[1] > 0.0 => {
+            Vec3::new(params[0], params[0], params[1])
+        }
+        GeometryKind::Plane if params[0] > 0.0 && params[1] > 0.0 => {
+            Vec3::new(params[0], params[1], 1.0)
+        }
+        _ => Vec3::ONE,
+    }
+}
+
+fn primitive_local_bounds_gz(kind: GeometryKind, params: [f32; 4]) -> Option<(Vec3, Vec3)> {
+    match kind {
+        GeometryKind::Box | GeometryKind::Sphere | GeometryKind::Cylinder | GeometryKind::Cone => {
+            Some((Vec3::splat(-0.5), Vec3::splat(0.5)))
+        }
+        GeometryKind::Plane => Some((Vec3::new(-0.5, -0.5, -0.001), Vec3::new(0.5, 0.5, 0.001))),
+        GeometryKind::Capsule => {
+            let r = if params[0] > 0.0 { params[0] } else { 0.5 };
+            let l = if params[1] > 0.0 { params[1] } else { 1.0 };
+            let hz = 0.5 * l + r;
+            Some((Vec3::new(-r, -r, -hz), Vec3::new(r, r, hz)))
+        }
+        _ => None,
+    }
+}
+
+fn deterministic_seg_color(semantic_id: u32) -> [u8; 3] {
+    if semantic_id == 0 {
+        return [0, 0, 0];
+    }
+    // Golden-ratio color hash for clean visually distinct semantic palette
+    let h = semantic_id.wrapping_mul(2654435761u32);
+    let r = (((h >> 16) & 0xFF) as u8).max(40);
+    let g = (((h >> 8) & 0xFF) as u8).max(40);
+    let b = ((h & 0xFF) as u8).max(40);
+    [r, g, b]
+}
+
+// ============================================================================
+// Compact Two-Level SAH BVH (Shared for GPU Raytracing + CPU RayPick)
+// ============================================================================
+
+#[derive(Clone, Copy)]
+struct PrimBounds {
+    bmin: Vec3,
+    bmax: Vec3,
+    centroid: Vec3,
+    orig_idx: usize,
+}
+
+#[inline]
+fn aabb_half_area(bmin: Vec3, bmax: Vec3) -> f32 {
+    let e = (bmax - bmin).max(Vec3::ZERO);
+    e.x * e.y + e.y * e.z + e.z * e.x
+}
+
+fn partition_sah(prims: &mut [PrimBounds], cmin: Vec3, cmax: Vec3) -> usize {
+    const BINS: usize = 8;
+    let extent = cmax - cmin;
+    let mut best_cost = f32::INFINITY;
+    let mut best_axis = usize::MAX;
+    let mut best_plane = 0usize;
+
+    for axis in 0..3 {
+        let ext = extent[axis];
+        if ext < 1e-6 {
+            continue;
+        }
+        let inv_ext = (BINS as f32) / ext;
+        let min_a = cmin[axis];
+
+        let mut bin_min = [Vec3::splat(f32::INFINITY); BINS];
+        let mut bin_max = [Vec3::splat(f32::NEG_INFINITY); BINS];
+        let mut bin_cnt = [0u32; BINS];
+
+        for p in prims.iter() {
+            let b = (((p.centroid[axis] - min_a) * inv_ext) as usize).min(BINS - 1);
+            bin_cnt[b] += 1;
+            bin_min[b] = bin_min[b].min(p.bmin);
+            bin_max[b] = bin_max[b].max(p.bmax);
+        }
+
+        let mut left_area = [0.0f32; BINS - 1];
+        let mut left_cnt = [0u32; BINS - 1];
+        let mut cur_min = Vec3::splat(f32::INFINITY);
+        let mut cur_max = Vec3::splat(f32::NEG_INFINITY);
+        let mut cur_cnt = 0u32;
+        for i in 0..(BINS - 1) {
+            cur_cnt += bin_cnt[i];
+            if bin_cnt[i] > 0 {
+                cur_min = cur_min.min(bin_min[i]);
+                cur_max = cur_max.max(bin_max[i]);
+            }
+            left_cnt[i] = cur_cnt;
+            left_area[i] = if cur_cnt > 0 {
+                aabb_half_area(cur_min, cur_max)
+            } else {
+                0.0
+            };
+        }
+
+        cur_min = Vec3::splat(f32::INFINITY);
+        cur_max = Vec3::splat(f32::NEG_INFINITY);
+        cur_cnt = 0;
+        for i in (0..(BINS - 1)).rev() {
+            let ri = i + 1;
+            cur_cnt += bin_cnt[ri];
+            if bin_cnt[ri] > 0 {
+                cur_min = cur_min.min(bin_min[ri]);
+                cur_max = cur_max.max(bin_max[ri]);
+            }
+            if left_cnt[i] > 0 && cur_cnt > 0 {
+                let cost = left_area[i] * (left_cnt[i] as f32)
+                    + aabb_half_area(cur_min, cur_max) * (cur_cnt as f32);
+                if cost < best_cost {
+                    best_cost = cost;
+                    best_axis = axis;
+                    best_plane = i;
+                }
+            }
+        }
+    }
+
+    if best_axis < 3 {
+        let min_a = cmin[best_axis];
+        let inv_ext = (BINS as f32) / extent[best_axis];
+        let mut i = 0usize;
+        let mut j = prims.len();
+        while i < j {
+            let b = (((prims[i].centroid[best_axis] - min_a) * inv_ext) as usize).min(BINS - 1);
+            if b <= best_plane {
+                i += 1;
+            } else {
+                j -= 1;
+                prims.swap(i, j);
+            }
+        }
+        if i > 0 && i < prims.len() {
+            return i;
+        }
+    }
+
+    let axis = if extent.x >= extent.y && extent.x >= extent.z {
+        0
+    } else if extent.y >= extent.z {
+        1
+    } else {
+        2
+    };
+    let mid = prims.len() / 2;
+    prims.select_nth_unstable_by(mid, |a, b| {
+        a.centroid[axis]
+            .partial_cmp(&b.centroid[axis])
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    mid
+}
+
+fn build_flat_bvh(prims: &mut [PrimBounds], leaf_max: usize) -> (Vec<V2BvhNode>, Vec<usize>) {
+    if prims.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let mut nodes: Vec<V2BvhNode> = Vec::with_capacity(prims.len() * 2);
+    let mut ordered: Vec<usize> = Vec::with_capacity(prims.len());
+
+    fn fill_slot(
+        slot: u32,
+        prims: &mut [PrimBounds],
+        nodes: &mut Vec<V2BvhNode>,
+        ordered: &mut Vec<usize>,
+        leaf_max: usize,
+        depth: u32,
+    ) {
+        let mut bmin = Vec3::splat(f32::INFINITY);
+        let mut bmax = Vec3::splat(f32::NEG_INFINITY);
+        let mut cmin = Vec3::splat(f32::INFINITY);
+        let mut cmax = Vec3::splat(f32::NEG_INFINITY);
+        for p in prims.iter() {
+            bmin = bmin.min(p.bmin);
+            bmax = bmax.max(p.bmax);
+            cmin = cmin.min(p.centroid);
+            cmax = cmax.max(p.centroid);
+        }
+        nodes[slot as usize].bmin = bmin.to_array();
+        nodes[slot as usize].bmax = bmax.to_array();
+
+        let max_ext = (cmax - cmin).max_element();
+        if prims.len() <= leaf_max || depth >= 28 || max_ext < 1e-6 {
+            let first = ordered.len() as u32;
+            for p in prims.iter() {
+                ordered.push(p.orig_idx);
+            }
+            nodes[slot as usize].left_or_first = first;
+            nodes[slot as usize].count = prims.len() as u32;
+            return;
+        }
+
+        let mid = partition_sah(prims, cmin, cmax);
+        let (l, r) = prims.split_at_mut(mid);
+        let child_left = nodes.len() as u32;
+        nodes.push(V2BvhNode::zeroed());
+        nodes.push(V2BvhNode::zeroed());
+        nodes[slot as usize].left_or_first = child_left;
+        nodes[slot as usize].count = 0;
+
+        fill_slot(child_left, l, nodes, ordered, leaf_max, depth + 1);
+        fill_slot(child_left + 1, r, nodes, ordered, leaf_max, depth + 1);
+    }
+
+    nodes.push(V2BvhNode::zeroed());
+    fill_slot(0, prims, &mut nodes, &mut ordered, leaf_max, 0);
+    (nodes, ordered)
+}
+
+fn extract_mesh_tris(mesh: &Mesh) -> Vec<V2Tri> {
+    if mesh.primitive_topology() != PrimitiveTopology::TriangleList {
+        return Vec::new();
+    }
+    let Some(VertexAttributeValues::Float32x3(positions)) =
+        mesh.attribute(Mesh::ATTRIBUTE_POSITION)
+    else {
+        return Vec::new();
+    };
+    let mut tris = Vec::new();
+    let push_tri = |tris: &mut Vec<V2Tri>, i0: usize, i1: usize, i2: usize| {
+        if i0 >= positions.len() || i1 >= positions.len() || i2 >= positions.len() {
+            return;
+        }
+        let v0 = Vec3::from_array(positions[i0]);
+        let v1 = Vec3::from_array(positions[i1]);
+        let v2 = Vec3::from_array(positions[i2]);
+        let e1 = v1 - v0;
+        let e2 = v2 - v0;
+        if e1.cross(e2).length_squared() < 1e-14 {
+            return;
+        }
+        tris.push(V2Tri {
+            v0: v0.to_array(),
+            _p0: 0.0,
+            e1: e1.to_array(),
+            _p1: 0.0,
+            e2: e2.to_array(),
+            _p2: 0.0,
+        });
+    };
+
+    match mesh.indices() {
+        Some(Indices::U32(idx)) => {
+            for c in idx.chunks_exact(3) {
+                push_tri(&mut tris, c[0] as usize, c[1] as usize, c[2] as usize);
+            }
+        }
+        Some(Indices::U16(idx)) => {
+            for c in idx.chunks_exact(3) {
+                push_tri(&mut tris, c[0] as usize, c[1] as usize, c[2] as usize);
+            }
+        }
+        None => {
+            for i in (0..positions.len()).step_by(3) {
+                if i + 2 < positions.len() {
+                    push_tri(&mut tris, i, i + 1, i + 2);
+                }
+            }
+        }
+    }
+    tris
+}
+
+#[derive(Clone, Copy)]
+struct BlasEntry {
+    node_offset: u32,
+    tri_offset: u32,
+    local_min: Vec3,
+    local_max: Vec3,
+}
+
+#[derive(Clone)]
+#[allow(dead_code)]
+struct CpuPickInstance {
+    world_mat: Mat4,
+    inv_world: Mat4,
+    blas_node_offset: u32,
+    blas_tri_offset: u32,
+    visibility_mask: u32,
+    entity_id: u64,
+    visual_id: u64,
+    visual_name: String,
+    semantic_label: u32,
+    instance_id: u32,
+    has_temperature: bool,
+    temperature: f32,
+    reflectivity: f32,
+    lin_vel_bevy: Vec3,
+    ang_vel_bevy: Vec3,
+    pivot_bevy: Vec3,
+}
+
+#[inline]
+fn cpu_safe_inv_dir(d: Vec3) -> Vec3 {
+    let f = |c: f32| {
+        if c.abs() < 1e-12 {
+            if c < 0.0 { -1e12 } else { 1e12 }
+        } else {
+            1.0 / c
+        }
+    };
+    Vec3::new(f(d.x), f(d.y), f(d.z))
+}
+
+#[inline]
+pub fn cpu_hit_aabb(orig: Vec3, inv_dir: Vec3, bmin: Vec3, bmax: Vec3, t_max: f32) -> f32 {
+    let t0 = (bmin - orig) * inv_dir;
+    let t1 = (bmax - orig) * inv_dir;
+    let tmin = t0.min(t1).max_element().max(1e-4);
+    let tmax = t0.max(t1).min_element().min(t_max);
+    if tmax >= tmin { tmin } else { f32::INFINITY }
+}
+
+/// CPU BLAS triangle raycast returning `(t, local_normal)` for closest hit `< best_t`.
+fn cpu_trace_blas(
+    nodes: &[V2BvhNode],
+    tris: &[V2Tri],
+    node_off: u32,
+    tri_off: u32,
+    orig: Vec3,
+    dir: Vec3,
+    best_t_in: f32,
+) -> Option<(f32, Vec3)> {
+    let inv_dir = cpu_safe_inv_dir(dir);
+    let mut best_t = best_t_in;
+    let mut best_n = Vec3::Y;
+    let mut hit = false;
+    let mut stack = [0u32; 64];
+    let mut sp = 1usize;
+    stack[0] = 0;
+
+    while sp > 0 {
+        sp -= 1;
+        let idx = stack[sp];
+        let node = nodes[(node_off + idx) as usize];
+        if cpu_hit_aabb(orig, inv_dir, Vec3::from_array(node.bmin), Vec3::from_array(node.bmax), best_t) >= best_t {
+            continue;
+        }
+        if node.count > 0 {
+            let first = (tri_off + node.left_or_first) as usize;
+            for k in 0..(node.count as usize) {
+                let tri = tris[first + k];
+                let v0 = Vec3::from_array(tri.v0);
+                let e1 = Vec3::from_array(tri.e1);
+                let e2 = Vec3::from_array(tri.e2);
+                let pvec = dir.cross(e2);
+                let det = e1.dot(pvec);
+                if det.abs() < 1e-8 {
+                    continue;
+                }
+                let inv_det = 1.0 / det;
+                let tvec = orig - v0;
+                let u = tvec.dot(pvec) * inv_det;
+                if !(0.0..=1.0).contains(&u) {
+                    continue;
+                }
+                let qvec = tvec.cross(e1);
+                let v = dir.dot(qvec) * inv_det;
+                if v < 0.0 || u + v > 1.0 {
+                    continue;
+                }
+                let t = e2.dot(qvec) * inv_det;
+                if t > 1e-4 && t < best_t {
+                    best_t = t;
+                    best_n = e1.cross(e2).normalize_or(Vec3::Y);
+                    hit = true;
+                }
+            }
+        } else {
+            let left = node.left_or_first;
+            let right = left + 1;
+            let ln = nodes[(node_off + left) as usize];
+            let rn = nodes[(node_off + right) as usize];
+            let dl = cpu_hit_aabb(orig, inv_dir, Vec3::from_array(ln.bmin), Vec3::from_array(ln.bmax), best_t);
+            let dr = cpu_hit_aabb(orig, inv_dir, Vec3::from_array(rn.bmin), Vec3::from_array(rn.bmax), best_t);
+            if dl < dr {
+                if dr < best_t && sp < 64 { stack[sp] = right; sp += 1; }
+                if dl < best_t && sp < 64 { stack[sp] = left; sp += 1; }
+            } else {
+                if dl < best_t && sp < 64 { stack[sp] = left; sp += 1; }
+                if dr < best_t && sp < 64 { stack[sp] = right; sp += 1; }
+            }
+        }
+    }
+    hit.then_some((best_t, best_n))
+}
+
+/// Apply rigid-body rolling-shutter inverse motion compensation to a ray `(orig, dir)` in Bevy space.
+#[inline]
+pub fn apply_rolling_shutter_compensation(
+    orig: Vec3,
+    dir: Vec3,
+    lin_vel: Vec3,
+    ang_vel: Vec3,
+    pivot: Vec3,
+    dt_s: f32,
+) -> (Vec3, Vec3) {
+    if dt_s.abs() <= 1e-9 {
+        return (orig, dir);
+    }
+    let mut eff_orig = orig - lin_vel * dt_s;
+    let mut eff_dir = dir;
+    let w_vec = ang_vel * (-dt_s);
+    let angle = w_vec.length();
+    if angle > 1e-7 {
+        let axis = w_vec / angle;
+        let (s, c) = angle.sin_cos();
+        let rel = eff_orig - pivot;
+        eff_orig = pivot + rel * c + axis.cross(rel) * s + axis * axis.dot(rel) * (1.0 - c);
+        eff_dir = eff_dir * c + axis.cross(eff_dir) * s + axis * axis.dot(eff_dir) * (1.0 - c);
+    }
+    (eff_orig, eff_dir)
+}
+
+#[derive(Default)]
+struct V2BvhCache {
+    blas_cache: HashMap<AssetId<Mesh>, BlasEntry>,
+    blas_empty: HashSet<AssetId<Mesh>>,
+    blas_nodes: Vec<V2BvhNode>,
+    blas_tris: Vec<V2Tri>,
+    blas_version: u64,
+    tlas_nodes: Vec<V2BvhNode>,
+    tlas_gpu_instances: Vec<V2GpuInstance>,
+    tlas_cpu_instances: Vec<CpuPickInstance>,
+    tlas_version: u64,
+    tlas_cache_key: Option<(u64, usize, u64)>,
+}
+
+impl V2BvhCache {
+    fn ensure_blas(&mut self, mesh_id: AssetId<Mesh>, meshes: &Assets<Mesh>) -> Option<BlasEntry> {
+        if let Some(&entry) = self.blas_cache.get(&mesh_id) {
+            return Some(entry);
+        }
+        if self.blas_empty.contains(&mesh_id) {
+            return None;
+        }
+        let mesh = meshes.get(mesh_id)?;
+        let raw_tris = extract_mesh_tris(mesh);
+        if raw_tris.is_empty() {
+            self.blas_empty.insert(mesh_id);
+            return None;
+        }
+        let mut local_min = Vec3::splat(f32::INFINITY);
+        let mut local_max = Vec3::splat(f32::NEG_INFINITY);
+        let mut prims = Vec::with_capacity(raw_tris.len());
+        for (idx, t) in raw_tris.iter().enumerate() {
+            let v0 = Vec3::from_array(t.v0);
+            let v1 = v0 + Vec3::from_array(t.e1);
+            let v2 = v0 + Vec3::from_array(t.e2);
+            let bmin = v0.min(v1).min(v2);
+            let bmax = v0.max(v1).max(v2);
+            local_min = local_min.min(bmin);
+            local_max = local_max.max(bmax);
+            prims.push(PrimBounds {
+                bmin,
+                bmax,
+                centroid: (v0 + v1 + v2) * (1.0 / 3.0),
+                orig_idx: idx,
+            });
+        }
+        let (nodes, ordered) = build_flat_bvh(&mut prims, 4);
+        let node_offset = self.blas_nodes.len() as u32;
+        let tri_offset = self.blas_tris.len() as u32;
+        self.blas_nodes.extend(nodes);
+        for orig_idx in ordered {
+            self.blas_tris.push(raw_tris[orig_idx]);
+        }
+        let entry = BlasEntry {
+            node_offset,
+            tri_offset,
+            local_min,
+            local_max,
+        };
+        self.blas_cache.insert(mesh_id, entry);
+        self.blas_version = self.blas_version.wrapping_add(1);
+        Some(entry)
+    }
+
+    fn rebuild_tlas_if_needed(
+        &mut self,
+        geometry_version: u64,
+        meshes: &Assets<Mesh>,
+        mesh_instances: &[MeshInstanceSnap],
+    ) {
+        let count = mesh_instances.len();
+        if let Some((gv, mc, bv)) = self.tlas_cache_key {
+            if gv == geometry_version && mc == count && bv == self.blas_version {
+                return;
+            }
+        }
+        let mut gpu_insts = Vec::with_capacity(count);
+        let mut cpu_insts = Vec::with_capacity(count);
+        let mut prims = Vec::with_capacity(count);
+
+        for snap in mesh_instances {
+            let Some(blas) = self.ensure_blas(snap.mesh_id, meshes) else {
+                continue;
+            };
+            if snap.world_mat.determinant().abs() < 1e-12 {
+                continue;
+            }
+            let inv_world = snap.world_mat.inverse();
+            let mut wmin = Vec3::splat(f32::INFINITY);
+            let mut wmax = Vec3::splat(f32::NEG_INFINITY);
+            for cx in [blas.local_min.x, blas.local_max.x] {
+                for cy in [blas.local_min.y, blas.local_max.y] {
+                    for cz in [blas.local_min.z, blas.local_max.z] {
+                        let wp = snap.world_mat.transform_point3(Vec3::new(cx, cy, cz));
+                        wmin = wmin.min(wp);
+                        wmax = wmax.max(wp);
+                    }
+                }
+            }
+            // Slightly pad moving instances so rolling-shutter rays hit cleanly
+            let vel_pad = snap.lin_vel_bevy.abs() * 0.15;
+            wmin -= vel_pad;
+            wmax += vel_pad;
+
+            let idx = gpu_insts.len();
+            let pivot_bevy = snap.world_mat.w_axis.truncate();
+            gpu_insts.push(V2GpuInstance {
+                inv_world: inv_world.to_cols_array_2d(),
+                blas_node_offset: blas.node_offset,
+                blas_tri_offset: blas.tri_offset,
+                visibility_mask: snap.visibility_mask,
+                semantic_label: snap.label,
+                temperature: snap.temperature,
+                reflectivity: snap.reflectivity,
+                instance_id: snap.instance_id,
+                has_temperature: if snap.has_temperature { 1 } else { 0 },
+                lin_vel_bevy: snap.lin_vel_bevy.to_array(),
+                _p0: 0.0,
+                ang_vel_bevy: snap.ang_vel_bevy.to_array(),
+                _p1: 0.0,
+                pivot_bevy: pivot_bevy.to_array(),
+                _p2: 0.0,
+            });
+            cpu_insts.push(CpuPickInstance {
+                world_mat: snap.world_mat,
+                inv_world,
+                blas_node_offset: blas.node_offset,
+                blas_tri_offset: blas.tri_offset,
+                visibility_mask: snap.visibility_mask,
+                entity_id: snap.entity_id,
+                visual_id: snap.visual_id,
+                visual_name: snap.visual_name.clone(),
+                semantic_label: snap.label,
+                instance_id: snap.instance_id,
+                has_temperature: snap.has_temperature,
+                temperature: snap.temperature,
+                reflectivity: snap.reflectivity,
+                lin_vel_bevy: snap.lin_vel_bevy,
+                ang_vel_bevy: snap.ang_vel_bevy,
+                pivot_bevy,
+            });
+            prims.push(PrimBounds {
+                bmin: wmin,
+                bmax: wmax,
+                centroid: (wmin + wmax) * 0.5,
+                orig_idx: idx,
+            });
+        }
+
+        let (nodes, ordered) = build_flat_bvh(&mut prims, 2);
+        let ordered_gpu: Vec<V2GpuInstance> = ordered.iter().map(|&i| gpu_insts[i]).collect();
+        let ordered_cpu: Vec<CpuPickInstance> =
+            ordered.iter().map(|&i| cpu_insts[i].clone()).collect();
+
+        self.tlas_nodes = nodes;
+        self.tlas_gpu_instances = ordered_gpu;
+        self.tlas_cpu_instances = ordered_cpu;
+        self.tlas_version = self.tlas_version.wrapping_add(1);
+        self.tlas_cache_key = Some((geometry_version, count, self.blas_version));
+    }
+
+    /// CPU raycast against the two-level BVH in Bevy Y-up space, returning closest hit in Gazebo Z-up.
+    fn raycast_pick_gz(
+        &self,
+        origin_gz: Vec3,
+        dir_gz: Vec3,
+        visibility_mask: u32,
+    ) -> Option<RayPickReply> {
+        if self.tlas_nodes.is_empty() {
+            return None;
+        }
+        let orig_b = gz_to_bevy_dir(origin_gz);
+        let dir_b = gz_to_bevy_dir(dir_gz).normalize_or(Vec3::X);
+        let inv_dir = cpu_safe_inv_dir(dir_b);
+
+        let mut best_t = f32::INFINITY;
+        let mut best_normal_b = -dir_b;
+        let mut best_inst: Option<&CpuPickInstance> = None;
+
+        let mut stack = [0u32; 64];
+        let mut sp = 1usize;
+        stack[0] = 0;
+
+        while sp > 0 {
+            sp -= 1;
+            let idx = stack[sp];
+            let node = self.tlas_nodes[idx as usize];
+            if cpu_hit_aabb(orig_b, inv_dir, Vec3::from_array(node.bmin), Vec3::from_array(node.bmax), best_t) >= best_t {
+                continue;
+            }
+            if node.count > 0 {
+                let first = node.left_or_first as usize;
+                for k in 0..(node.count as usize) {
+                    let inst = &self.tlas_cpu_instances[first + k];
+                    if (inst.visibility_mask & visibility_mask) == 0 {
+                        continue;
+                    }
+                    let o_l = inst.inv_world.transform_point3(orig_b);
+                    let d_l = inst.inv_world.transform_vector3(dir_b);
+                    if let Some((t, n_local)) = cpu_trace_blas(
+                        &self.blas_nodes,
+                        &self.blas_tris,
+                        inst.blas_node_offset,
+                        inst.blas_tri_offset,
+                        o_l,
+                        d_l,
+                        best_t,
+                    ) {
+                        if t < best_t {
+                            best_t = t;
+                            // Normal transform = transpose(inv_world)
+                            let mut n_world = inst
+                                .inv_world
+                                .transpose()
+                                .transform_vector3(n_local)
+                                .normalize_or(-dir_b);
+                            if n_world.dot(dir_b) > 0.0 {
+                                n_world = -n_world;
+                            }
+                            best_normal_b = n_world;
+                            best_inst = Some(inst);
+                        }
+                    }
+                }
+            } else {
+                let left = node.left_or_first;
+                let right = left + 1;
+                let ln = self.tlas_nodes[left as usize];
+                let rn = self.tlas_nodes[right as usize];
+                let dl = cpu_hit_aabb(orig_b, inv_dir, Vec3::from_array(ln.bmin), Vec3::from_array(ln.bmax), best_t);
+                let dr = cpu_hit_aabb(orig_b, inv_dir, Vec3::from_array(rn.bmin), Vec3::from_array(rn.bmax), best_t);
+                if dl < dr {
+                    if dr < best_t && sp < 64 { stack[sp] = right; sp += 1; }
+                    if dl < best_t && sp < 64 { stack[sp] = left; sp += 1; }
+                } else {
+                    if dl < best_t && sp < 64 { stack[sp] = left; sp += 1; }
+                    if dr < best_t && sp < 64 { stack[sp] = right; sp += 1; }
+                }
+            }
+        }
+
+        let inst = best_inst?;
+        let hit_pos_gz = bevy_to_gz_dir(orig_b + dir_b * best_t);
+        let hit_norm_gz = bevy_to_gz_dir(best_normal_b).normalize_or(Vec3::Z);
+        Some(RayPickReply {
+            hit: 1,
+            entity_id: inst.entity_id,
+            visual_id: inst.visual_id,
+            hit_pos: [hit_pos_gz.x as f64, hit_pos_gz.y as f64, hit_pos_gz.z as f64],
+            hit_normal: [hit_norm_gz.x as f64, hit_norm_gz.y as f64, hit_norm_gz.z as f64],
+            distance: best_t as f64,
+            visual_name: inst.visual_name.clone(),
+        })
+    }
+
+    /// CPU fallback for GPU compute raytracing (used only if GPU handles are not yet captured on frame 0).
+    fn trace_rays_cpu(
+        &self,
+        params: &V2TraceParams,
+        ray_table: &[V2RayTableEntry],
+    ) -> Vec<V2RayHitOut> {
+        let count = params.ray_count as usize;
+        let mut out = Vec::with_capacity(count);
+        let origin = Vec3::from_array(params.origin);
+        let bx = Vec3::from_array(params.basis_x);
+        let by = Vec3::from_array(params.basis_y);
+        let bz = Vec3::from_array(params.basis_z);
+        let miss_aux = if params.mode == 2 { params.ambient_temp } else { 0.0 };
+
+        for ray_idx in 0..count {
+            if self.tlas_nodes.is_empty() {
+                out.push(V2RayHitOut {
+                    distance: f32::INFINITY,
+                    aux: miss_aux,
+                    semantic_id: 0,
+                    return_index: 0,
+                });
+                continue;
+            }
+            let (ray_orig, dir_world, dt_s) = if params.mode == 0 {
+                let j = (ray_idx as u32) / params.width.max(1);
+                let i = (ray_idx as u32) - j * params.width.max(1);
+                let az = params.h_min + (i as f32) * params.h_step;
+                let inc = params.v_min + (j as f32) * params.v_step;
+                let (sin_inc, cos_inc) = inc.sin_cos();
+                let (sin_az, cos_az) = az.sin_cos();
+                let dl = Vec3::new(cos_inc * cos_az, cos_inc * sin_az, sin_inc);
+                (origin, (bx * dl.x + by * dl.y + bz * dl.z).normalize_or(Vec3::X), 0.0f32)
+            } else if params.mode == 1 {
+                let rt = ray_table[ray_idx];
+                let ro = origin
+                    + bx * rt.origin_local[0]
+                    + by * rt.origin_local[1]
+                    + bz * rt.origin_local[2];
+                let rd = (bx * rt.dir_local[0] + by * rt.dir_local[1] + bz * rt.dir_local[2])
+                    .normalize_or(Vec3::X);
+                (ro, rd, rt.time_offset_s)
+            } else {
+                let py = (ray_idx as u32) / params.width.max(1);
+                let px = (ray_idx as u32) - py * params.width.max(1);
+                let ndc_x = ((px as f32 + 0.5) / params.width.max(1) as f32) * 2.0 - 1.0;
+                let ndc_y = 1.0 - ((py as f32 + 0.5) / params.height.max(1) as f32) * 2.0;
+                let dl = Vec3::new(1.0, -ndc_x * params.tan_half_h, ndc_y * params.tan_half_v)
+                    .normalize();
+                (origin, (bx * dl.x + by * dl.y + bz * dl.z).normalize_or(Vec3::X), 0.0f32)
+            };
+
+            let inv_dir = cpu_safe_inv_dir(dir_world);
+            let mut best_t = params.range_max * 1.001 + 0.01;
+            let mut hit_any = false;
+            let mut best_aux = miss_aux;
+            let mut best_sem = 0u32;
+
+            let mut stack = [0u32; 64];
+            let mut sp = 1usize;
+            stack[0] = 0;
+
+            while sp > 0 {
+                sp -= 1;
+                let idx = stack[sp];
+                let node = self.tlas_nodes[idx as usize];
+                if cpu_hit_aabb(ray_orig, inv_dir, Vec3::from_array(node.bmin), Vec3::from_array(node.bmax), best_t) >= best_t {
+                    continue;
+                }
+                if node.count > 0 {
+                    let first = node.left_or_first as usize;
+                    for k in 0..(node.count as usize) {
+                        let inst = &self.tlas_cpu_instances[first + k];
+                        if (inst.visibility_mask & params.visibility_mask) == 0 {
+                            continue;
+                        }
+                        let (eff_o, eff_d) = apply_rolling_shutter_compensation(
+                            ray_orig,
+                            dir_world,
+                            inst.lin_vel_bevy,
+                            inst.ang_vel_bevy,
+                            inst.pivot_bevy,
+                            dt_s,
+                        );
+                        let o_l = inst.inv_world.transform_point3(eff_o);
+                        let d_l = inst.inv_world.transform_vector3(eff_d);
+                        if let Some((t, n_local)) = cpu_trace_blas(
+                            &self.blas_nodes,
+                            &self.blas_tris,
+                            inst.blas_node_offset,
+                            inst.blas_tri_offset,
+                            o_l,
+                            d_l,
+                            best_t,
+                        ) {
+                            if t < best_t {
+                                best_t = t;
+                                hit_any = true;
+                                best_aux = if params.mode == 2 {
+                                    if inst.has_temperature {
+                                        inst.temperature
+                                    } else {
+                                        params.ambient_temp
+                                    }
+                                } else {
+                                    let ndotl = n_local.normalize_or(Vec3::Y).dot(d_l.normalize_or(Vec3::X)).abs();
+                                    inst.reflectivity * ndotl.max(0.15)
+                                };
+                                best_sem = if params.seg_type == 1 {
+                                    ((inst.semantic_label & 0xFF) << 16) | (inst.instance_id & 0xFFFF)
+                                } else {
+                                    inst.semantic_label
+                                };
+                            }
+                        }
+                    }
+                } else {
+                    let left = node.left_or_first;
+                    let right = left + 1;
+                    let ln = self.tlas_nodes[left as usize];
+                    let rn = self.tlas_nodes[right as usize];
+                    let dl = cpu_hit_aabb(ray_orig, inv_dir, Vec3::from_array(ln.bmin), Vec3::from_array(ln.bmax), best_t);
+                    let dr = cpu_hit_aabb(ray_orig, inv_dir, Vec3::from_array(rn.bmin), Vec3::from_array(rn.bmax), best_t);
+                    if dl < dr {
+                        if dr < best_t && sp < 64 { stack[sp] = right; sp += 1; }
+                        if dl < best_t && sp < 64 { stack[sp] = left; sp += 1; }
+                    } else {
+                        if dl < best_t && sp < 64 { stack[sp] = left; sp += 1; }
+                        if dr < best_t && sp < 64 { stack[sp] = right; sp += 1; }
+                    }
+                }
+            }
+
+            if !hit_any || best_t > params.range_max {
+                out.push(V2RayHitOut {
+                    distance: f32::INFINITY,
+                    aux: miss_aux,
+                    semantic_id: 0,
+                    return_index: 0,
+                });
+            } else if best_t < params.range_min {
+                out.push(V2RayHitOut {
+                    distance: f32::NEG_INFINITY,
+                    aux: if params.mode == 2 { best_aux } else { 0.0 },
+                    semantic_id: best_sem,
+                    return_index: 0,
+                });
+            } else {
+                out.push(V2RayHitOut {
+                    distance: best_t,
+                    aux: best_aux,
+                    semantic_id: best_sem,
+                    return_index: 0,
+                });
+            }
+        }
+        out
+    }
+}
+
+struct MeshInstanceSnap {
+    mesh_id: AssetId<Mesh>,
+    world_mat: Mat4,
+    visibility_mask: u32,
+    entity_id: u64,
+    visual_id: u64,
+    visual_name: String,
+    label: u32,
+    instance_id: u32,
+    has_temperature: bool,
+    temperature: f32,
+    reflectivity: f32,
+    lin_vel_bevy: Vec3,
+    ang_vel_bevy: Vec3,
+}
+
+// ============================================================================
+// GPU Compute Pipeline for Direct Lidar / RayTable / Thermal / Segmentation
+// ============================================================================
+
+#[derive(Resource, Clone, Default)]
+pub struct V2SharedGpuHandles(pub Arc<OnceLock<(RenderDevice, RenderQueue)>>);
+
+#[derive(Default)]
+struct V2RaytraceGpuState {
+    layout: Option<wgpu::BindGroupLayout>,
+    pipeline: Option<wgpu::ComputePipeline>,
+    blas_version: u64,
+    blas_nodes_buf: Option<wgpu::Buffer>,
+    blas_tris_buf: Option<wgpu::Buffer>,
+    tlas_version: u64,
+    tlas_nodes_cap: u64,
+    tlas_nodes_buf: Option<wgpu::Buffer>,
+    tlas_inst_cap: u64,
+    tlas_inst_buf: Option<wgpu::Buffer>,
+    ray_table_cap: u64,
+    ray_table_buf: Option<wgpu::Buffer>,
+    params_buf: Option<wgpu::Buffer>,
+    out_cap: u64,
+    out_gpu: Option<wgpu::Buffer>,
+    out_staging: Option<wgpu::Buffer>,
+}
+
+impl V2RaytraceGpuState {
+    fn ensure_pipeline(&mut self, dev: &wgpu::Device) {
+        if self.pipeline.is_some() {
+            return;
+        }
+        let ro_storage = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+        let layout = dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("gz_v2_rt_bgl"),
+            entries: &[
+                ro_storage(0),
+                ro_storage(1),
+                ro_storage(2),
+                ro_storage(3),
+                ro_storage(4),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let pl_layout = dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("gz_v2_rt_pl"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let shader = dev.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("gz_v2_rt_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(V2_RAYTRACE_WGSL)),
+        });
+        let pipeline = dev.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("gz_v2_rt_pipeline"),
+            layout: Some(&pl_layout),
+            module: &shader,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        self.params_buf = Some(dev.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("gz_v2_rt_params"),
+            size: std::mem::size_of::<V2TraceParams>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        }));
+        self.layout = Some(layout);
+        self.pipeline = Some(pipeline);
+    }
+
+    fn execute_raytrace(
+        &mut self,
+        render_dev: &RenderDevice,
+        render_queue: &RenderQueue,
+        bvh: &V2BvhCache,
+        params: &V2TraceParams,
+        ray_table: &[V2RayTableEntry],
+    ) -> Vec<V2RayHitOut> {
+        let ray_count = params.ray_count as usize;
+        if ray_count == 0 {
+            return Vec::new();
+        }
+        let dev = render_dev.wgpu_device();
+        let queue: &wgpu::Queue = render_queue;
+        self.ensure_pipeline(dev);
+
+        // Upload BLAS when version changes
+        if self.blas_nodes_buf.is_none() || self.blas_version != bvh.blas_version {
+            let dummy_node = [V2BvhNode::zeroed()];
+            let nbytes = if bvh.blas_nodes.is_empty() {
+                bytemuck::cast_slice(&dummy_node)
+            } else {
+                bytemuck::cast_slice(&bvh.blas_nodes)
+            };
+            let dummy_tri = [V2Tri::zeroed()];
+            let tbytes = if bvh.blas_tris.is_empty() {
+                bytemuck::cast_slice(&dummy_tri)
+            } else {
+                bytemuck::cast_slice(&bvh.blas_tris)
+            };
+            let nb = dev.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("gz_v2_blas_nodes"),
+                size: nbytes.len().max(32) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            queue.write_buffer(&nb, 0, nbytes);
+            let tb = dev.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("gz_v2_blas_tris"),
+                size: tbytes.len().max(48) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            queue.write_buffer(&tb, 0, tbytes);
+            self.blas_nodes_buf = Some(nb);
+            self.blas_tris_buf = Some(tb);
+            self.blas_version = bvh.blas_version;
+        }
+
+        // Upload TLAS when version changes
+        if self.tlas_nodes_buf.is_none() || self.tlas_version != bvh.tlas_version {
+            let dummy_node = [V2BvhNode::zeroed()];
+            let nbytes = if bvh.tlas_nodes.is_empty() {
+                bytemuck::cast_slice(&dummy_node)
+            } else {
+                bytemuck::cast_slice(&bvh.tlas_nodes)
+            };
+            let dummy_inst = [V2GpuInstance::zeroed()];
+            let ibytes = if bvh.tlas_gpu_instances.is_empty() {
+                bytemuck::cast_slice(&dummy_inst)
+            } else {
+                bytemuck::cast_slice(&bvh.tlas_gpu_instances)
+            };
+            let need_n = (nbytes.len().max(32)) as u64;
+            if self.tlas_nodes_buf.is_none() || self.tlas_nodes_cap < need_n {
+                let cap = need_n.next_power_of_two().max(1024);
+                self.tlas_nodes_buf = Some(dev.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("gz_v2_tlas_nodes"),
+                    size: cap,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }));
+                self.tlas_nodes_cap = cap;
+            }
+            queue.write_buffer(self.tlas_nodes_buf.as_ref().unwrap(), 0, nbytes);
+
+            let need_i = (ibytes.len().max(144)) as u64;
+            if self.tlas_inst_buf.is_none() || self.tlas_inst_cap < need_i {
+                let cap = need_i.next_power_of_two().max(1024);
+                self.tlas_inst_buf = Some(dev.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("gz_v2_tlas_insts"),
+                    size: cap,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }));
+                self.tlas_inst_cap = cap;
+            }
+            queue.write_buffer(self.tlas_inst_buf.as_ref().unwrap(), 0, ibytes);
+            self.tlas_version = bvh.tlas_version;
+        }
+
+        // Ray table buffer
+        let dummy_rt = [V2RayTableEntry::zeroed()];
+        let rt_bytes = if ray_table.is_empty() {
+            bytemuck::cast_slice(&dummy_rt)
+        } else {
+            bytemuck::cast_slice(ray_table)
+        };
+        let need_rt = (rt_bytes.len().max(32)) as u64;
+        if self.ray_table_buf.is_none() || self.ray_table_cap < need_rt {
+            let cap = need_rt.next_power_of_two().max(1024);
+            self.ray_table_buf = Some(dev.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("gz_v2_ray_table"),
+                size: cap,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+            self.ray_table_cap = cap;
+        }
+        queue.write_buffer(self.ray_table_buf.as_ref().unwrap(), 0, rt_bytes);
+
+        // Output & staging buffers
+        let out_bytes = (ray_count * std::mem::size_of::<V2RayHitOut>()) as u64;
+        if self.out_gpu.is_none() || self.out_cap < out_bytes {
+            let cap = out_bytes.next_power_of_two().max(4096);
+            self.out_gpu = Some(dev.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("gz_v2_rt_out"),
+                size: cap,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            }));
+            self.out_staging = Some(dev.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("gz_v2_rt_staging"),
+                size: cap,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            }));
+            self.out_cap = cap;
+        }
+
+        queue.write_buffer(
+            self.params_buf.as_ref().unwrap(),
+            0,
+            bytemuck::bytes_of(params),
+        );
+
+        let bg = dev.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("gz_v2_rt_bg"),
+            layout: self.layout.as_ref().unwrap(),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.blas_nodes_buf.as_ref().unwrap().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.blas_tris_buf.as_ref().unwrap().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.tlas_nodes_buf.as_ref().unwrap().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: self.tlas_inst_buf.as_ref().unwrap().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: self.ray_table_buf.as_ref().unwrap().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: self.params_buf.as_ref().unwrap().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: self.out_gpu.as_ref().unwrap().as_entire_binding(),
+                },
+            ],
+        });
+
+        let mut encoder = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("gz_v2_rt_encoder"),
+        });
+        {
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("gz_v2_rt_pass"),
+                timestamp_writes: None,
+            });
+            cpass.set_pipeline(self.pipeline.as_ref().unwrap());
+            cpass.set_bind_group(0, &bg, &[]);
+            cpass.dispatch_workgroups((params.ray_count).div_ceil(64), 1, 1);
+        }
+        let staging = self.out_staging.as_ref().unwrap();
+        encoder.copy_buffer_to_buffer(self.out_gpu.as_ref().unwrap(), 0, staging, 0, out_bytes);
+        queue.submit(std::iter::once(encoder.finish()));
+
+        let slice = staging.slice(..out_bytes);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        let _ = render_dev.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(Duration::from_millis(2000)),
+        });
+
+        let mut hits = vec![V2RayHitOut::zeroed(); ray_count];
+        if let Ok(mapped) = slice.get_mapped_range() {
+            bytemuck::cast_slice_mut::<V2RayHitOut, u8>(&mut hits).copy_from_slice(&mapped);
+        }
+        staging.unmap();
+        hits
+    }
+}
+
+// ============================================================================
+// Scene Graph Entities, Components & Dual-Namespace State
+// ============================================================================
+
+/// Metadata attached to every v2 visual node and propagated onto its mesh children (including glTF).
+#[derive(Component, Clone, Debug)]
+#[allow(dead_code)]
+pub struct V2VisualMeta {
+    pub namespace: String,
+    pub node_id: u64,
+    pub entity_id: u64,
+    pub name: String,
+    pub visibility_mask: u32,
+    pub label: u32,
+    pub instance_id: u32,
+    pub has_temperature: bool,
+    pub temperature: f32,
+    pub reflectivity: f32,
+    pub wireframe: bool,
+    pub depth_check_enabled: bool,
+    pub transparency: f32,
+    pub cast_shadows: bool,
+    pub lin_vel_bevy: Vec3,
+    pub ang_vel_bevy: Vec3,
+    pub flags_version: u64,
+}
+
+/// Marker on spawned mesh entities tracking original material state so `VisualFlagsUpdate`
+/// transparency/depth overrides preserve original PBR base colors and glTF textures!
+#[derive(Component, Clone)]
+pub struct V2MeshOverrideState {
+    pub base_alpha: f32,
+    pub orig_alpha_mode: AlphaMode,
+    pub applied_flags_version: u64,
+    pub cloned_for_override: bool,
+}
+
+/// Tag identifying a v2 viewport `Camera3d` entity.
+#[derive(Component)]
+#[allow(dead_code)]
+pub struct V2ViewportCamera {
+    pub client_id: u64,
+    pub camera_id: u64,
+}
+
+/// Tag identifying a v2 raster sensor `Camera3d` entity.
+#[derive(Component)]
+#[allow(dead_code)]
+pub struct V2SensorCamera {
+    pub sensor_id: u64,
+}
+
+#[allow(dead_code)]
+struct ClientSession {
+    client_id: u64,
+    role: ClientRole,
+    namespace_prefix: String,
+    client_name: String,
+    asset_root_uris: Vec<String>,
+    last_activity: Instant,
+    last_seq: u64,
+    last_epoch: u64,
+}
+
+struct MaterialRecord {
+    spec: MaterialUpsert,
+    handle: Handle<StandardMaterial>,
+}
+
+#[allow(dead_code)]
+struct NodeRecord {
+    spec: NodeUpsert,
+    entity: Entity,
+    mesh_child: Option<Entity>,
+    is_gltf: bool,
+    geom_scale: Vec3,
+    base_mat_handle: Option<Handle<StandardMaterial>>,
+    lin_vel_gz: Vec3,
+    ang_vel_gz: Vec3,
+    instance_id: u32,
+    flags_version: u64,
+}
+
+struct LightRecord {
+    spec: LightUpsert,
+    entity: Entity,
+}
+
+struct SensorRecord {
+    spec: SensorUpsert,
+    cam_entity: Option<Entity>,
+    color_image: Option<Handle<Image>>,
+    color_target_active: bool,
+    near_plane: f32,
+    synced_quality_ver: u64,
+}
+
+#[allow(dead_code)]
+struct DynamicGeomRecord {
+    spec: DynamicGeometryUpsert,
+    entity: Entity,
+    mesh_handle: Handle<Mesh>,
+    mat_handle: Handle<StandardMaterial>,
+}
+
+#[derive(Default)]
+#[allow(dead_code)]
+struct NamespaceState {
+    prefix: String,
+    materials: HashMap<u64, MaterialRecord>,
+    nodes: HashMap<u64, NodeRecord>,
+    lights: HashMap<u64, LightRecord>,
+    sensors: HashMap<u64, SensorRecord>,
+    dynamic_geoms: HashMap<u64, DynamicGeomRecord>,
+    entity_to_nodes: HashMap<u64, Vec<u64>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct ViewportKey {
+    client_id: u64,
+    camera_id: u64,
+}
+
+#[allow(dead_code)]
+struct ViewportState {
+    client_id: u64,
+    camera_id: u64,
+    namespace_prefix: String,
+    cam_entity: Entity,
+    color_image: Handle<Image>,
+    shm_writer: Arc<Mutex<ShmViewportWriter>>,
+    notify_pub: Option<Arc<ZenohPublisher>>,
+    generation: u32,
+    frame_id: Arc<AtomicU64>,
+    width: u32,
+    height: u32,
+    pixel_format: ShmPixelFormat,
+    config: ViewportConfig,
+    active: bool,
+    exposure_override: Option<f32>,
+    tonemapper_override: Option<String>,
+    synced_quality_ver: u64,
+    fps_state: Arc<Mutex<ViewportFpsState>>,
+    pending_config_reply: Option<(Sender<Vec<Vec<u8>>>, ViewportConfigReply)>,
+}
+
+pub(crate) struct ViewportFpsState {
+    last_frame: Instant,
+    ema_ms: f32,
+}
+
+impl Default for ViewportFpsState {
+    fn default() -> Self {
+        Self {
+            last_frame: Instant::now(),
+            ema_ms: 16.6,
+        }
+    }
+}
+
+// ============================================================================
+// Main World -> Render World Bridge Resources
+// ============================================================================
+
+#[derive(Clone)]
+pub struct V2ViewportRenderJob {
+    pub key: (u64, u64),
+    pub camera_id: u64,
+    pub generation: u32,
+    pub width: u32,
+    pub height: u32,
+    pub pixel_format: ShmPixelFormat,
+    pub color_image_id: AssetId<Image>,
+    pub shm_writer: Arc<Mutex<ShmViewportWriter>>,
+    pub notify_pub: Option<Arc<ZenohPublisher>>,
+    pub frame_id_counter: Arc<AtomicU64>,
+    pub fps_state: Arc<Mutex<ViewportFpsState>>,
+    pub sync_reply: Option<(Sender<Vec<Vec<u8>>>, ViewportConfigReply)>,
+    pub screenshot_out: Option<PathBuf>,
+    pub started_at: Instant,
+}
+
+#[derive(Clone)]
+pub struct V2RasterSensorJob {
+    pub item_index: usize,
+    pub sensor_id: u64,
+    pub kind: SensorKind,
+    pub cam_entity: Entity,
+    pub color_image_id: Option<AssetId<Image>>,
+    pub width: u32,
+    pub height: u32,
+    pub hfov: f32,
+    pub near_plane: f32,
+    pub depth_near: f32,
+    pub depth_far: f32,
+    pub output_mask: u32,
+    pub pixel_format: u32,
+    pub want_rgb: bool,
+    pub want_depth: bool,
+    pub started_at: Instant,
+}
+
+#[derive(Clone)]
+#[allow(dead_code)]
+pub struct V2PendingRasterBatch {
+    pub world_epoch: u64,
+    pub batch_seq: u64,
+    pub sim_time: f64,
+    pub total_items: usize,
+    pub precomputed: Vec<(usize, SensorResultItem)>,
+    pub raster_jobs: Vec<V2RasterSensorJob>,
+    pub reply_tx: Sender<Vec<Vec<u8>>>,
+}
+
+#[derive(Resource, Clone, Default, ExtractResource)]
+#[extract_app(RenderApp)]
+pub struct V2ExtractedFrame {
+    pub viewport_jobs: Vec<V2ViewportRenderJob>,
+    pub sensor_batch: Option<V2PendingRasterBatch>,
+    pub total_viewport_frames: Arc<AtomicU64>,
+    pub screenshot_saved: Arc<AtomicBool>,
+}
+
+/// Deferred sensor batch waiting 1 frame for newly spawned sensor cameras to materialize.
+struct DeferredSensorBatch {
+    trig: SensorBatchTrigger,
+    reply_tx: Sender<Vec<Vec<u8>>>,
+}
+
+// ============================================================================
+// Main World Protocol v2 Server Resource
+// ============================================================================
+
+#[derive(Resource)]
+pub struct V2ServerState {
+    cfg: V2ServerConfig,
+    transport: Option<V2Transport>,
+    next_client_id: u64,
+    next_instance_id: u32,
+    next_cam_order: isize,
+    authoritative_present: bool,
+    authoritative_client_id: u64,
+    world_epoch: u64,
+    world_latest_seq: u64,
+    has_world_scene_config: bool,
+    last_world_scene_config: SceneConfigDelta,
+    clients: HashMap<u64, ClientSession>,
+    namespaces: HashMap<String, NamespaceState>,
+    viewports: HashMap<ViewportKey, ViewportState>,
+    tex_cache: HashMap<(String, bool), Handle<Image>>,
+    mesh_uri_cache: HashMap<String, Handle<Mesh>>,
+    inline_mesh_cache: HashMap<u64, Handle<Mesh>>,
+    bvh: V2BvhCache,
+    rt_gpu: V2RaytraceGpuState,
+    deferred_sensor_batches: VecDeque<DeferredSensorBatch>,
+    consecutive_flush_ticks: u32,
+    quality_sync_ver: u64,
+    next_viewport_tick: Instant,
+    last_gc_check: Instant,
+    total_viewport_frames: Arc<AtomicU64>,
+    screenshot_saved: Arc<AtomicBool>,
+    screenshot_requested: bool,
+    screenshot_start_frame: Option<u64>,
+    default_viewport_created: bool,
+    /// Shared unit primitive mesh handles (reused across nodes to maximize BLAS sharing!)
+    unit_box: Option<Handle<Mesh>>,
+    unit_sphere: Option<Handle<Mesh>>,
+    unit_cylinder: Option<Handle<Mesh>>,
+    unit_cone: Option<Handle<Mesh>>,
+    unit_plane: Option<Handle<Mesh>>,
+}
+
+impl V2ServerState {
+    pub fn new(cfg: V2ServerConfig) -> Self {
+        let transport = V2Transport::open(&cfg.session, &cfg.endpoint);
+        Self {
+            cfg,
+            transport,
+            next_client_id: 1,
+            next_instance_id: 1,
+            next_cam_order: -10,
+            authoritative_present: false,
+            authoritative_client_id: 0,
+            world_epoch: 1,
+            world_latest_seq: 0,
+            has_world_scene_config: false,
+            last_world_scene_config: SceneConfigDelta::default(),
+            clients: HashMap::new(),
+            namespaces: HashMap::new(),
+            viewports: HashMap::new(),
+            tex_cache: HashMap::new(),
+            mesh_uri_cache: HashMap::new(),
+            inline_mesh_cache: HashMap::new(),
+            bvh: V2BvhCache::default(),
+            rt_gpu: V2RaytraceGpuState::default(),
+            deferred_sensor_batches: VecDeque::new(),
+            consecutive_flush_ticks: 0,
+            quality_sync_ver: 1,
+            next_viewport_tick: Instant::now(),
+            last_gc_check: Instant::now(),
+            total_viewport_frames: Arc::new(AtomicU64::new(0)),
+            screenshot_saved: Arc::new(AtomicBool::new(false)),
+            screenshot_requested: false,
+            screenshot_start_frame: None,
+            default_viewport_created: false,
+            unit_box: None,
+            unit_sphere: None,
+            unit_cylinder: None,
+            unit_cone: None,
+            unit_plane: None,
+        }
+    }
+
+    fn ensure_unit_meshes(&mut self, meshes: &mut Assets<Mesh>) {
+        if self.unit_box.is_none() {
+            self.unit_box = Some(meshes.add(Cuboid::new(1.0, 1.0, 1.0)));
+            // Unit diameter 1.0 sphere (radius 0.5) matching gz-rendering CreateSphere()
+            self.unit_sphere = Some(meshes.add(Sphere::new(0.5).mesh().uv(36, 20)));
+            // Unit diameter 1.0, height 1.0 cylinder matching gz-rendering CreateCylinder()
+            self.unit_cylinder = Some(meshes.add(Cylinder::new(0.5, 1.0)));
+            // Unit diameter 1.0, height 1.0 cone matching gz-rendering CreateCone()
+            self.unit_cone = Some(meshes.add(Cone::new(0.5, 1.0)));
+            // Unit 1x1 plane matching gz-rendering CreatePlane()
+            self.unit_plane = Some(meshes.add(Plane3d::default().mesh().size(1.0, 1.0)));
+        }
+    }
+
+    fn capabilities_mask(&self) -> u64 {
+        CAP_RAY_TRACING
+            | CAP_RAY_TABLE
+            | CAP_MULTI_RETURN
+            | CAP_AREA_LIGHTS
+            | CAP_HDRI_SKY
+            | CAP_SEGMENTATION
+            | CAP_THERMAL
+    }
+
+    fn touch_client(&mut self, client_id: u64) {
+        if client_id == 0 {
+            return;
+        }
+        if let Some(cs) = self.clients.get_mut(&client_id) {
+            cs.last_activity = Instant::now();
+        }
+    }
+
+    fn asset_roots_for_client(&self, client_id: u64) -> Vec<String> {
+        self.clients
+            .get(&client_id)
+            .map(|c| c.asset_root_uris.clone())
+            .unwrap_or_default()
+    }
+
+    fn resolve_parent_entity(&self, ns_prefix: &str, parent_id: u64, world_root: Entity) -> Entity {
+        if parent_id == 0 {
+            return world_root;
+        }
+        if let Some(ns) = self.namespaces.get(ns_prefix) {
+            if let Some(rec) = ns.nodes.get(&parent_id) {
+                return rec.entity;
+            }
+        }
+        if ns_prefix != "world" {
+            if let Some(world) = self.namespaces.get("world") {
+                if let Some(rec) = world.nodes.get(&parent_id) {
+                    return rec.entity;
+                }
+            }
+        }
+        world_root
+    }
+
+    fn resolve_material_handle(&self, ns_prefix: &str, mat_id: u64) -> Option<Handle<StandardMaterial>> {
+        if mat_id == 0 {
+            return None;
+        }
+        if let Some(ns) = self.namespaces.get(ns_prefix) {
+            if let Some(m) = ns.materials.get(&mat_id) {
+                return Some(m.handle.clone());
+            }
+        }
+        if ns_prefix != "world" {
+            if let Some(world) = self.namespaces.get("world") {
+                if let Some(m) = world.materials.get(&mat_id) {
+                    return Some(m.handle.clone());
+                }
+            }
+        }
+        None
+    }
+
+    fn clear_namespace(&mut self, ns_prefix: &str, commands: &mut Commands) {
+        let Some(mut ns) = self.namespaces.remove(ns_prefix) else {
+            return;
+        };
+        for (_, dg) in ns.dynamic_geoms.drain() {
+            if let Ok(mut e) = commands.get_entity(dg.entity) {
+                e.despawn();
+            }
+        }
+        for (_, s) in ns.sensors.drain() {
+            if let Some(ent) = s.cam_entity {
+                if let Ok(mut e) = commands.get_entity(ent) {
+                    e.despawn();
+                }
+            }
+        }
+        for (_, l) in ns.lights.drain() {
+            if let Ok(mut e) = commands.get_entity(l.entity) {
+                e.despawn();
+            }
+        }
+        for (_, n) in ns.nodes.drain() {
+            if let Ok(mut e) = commands.get_entity(n.entity) {
+                e.despawn();
+            }
+        }
+    }
+
+    fn remove_client(&mut self, client_id: u64, ns_prefix_hint: &str, commands: &mut Commands) {
+        let mut ns_to_clear = ns_prefix_hint.to_string();
+        let mut was_auth = false;
+
+        if let Some(cs) = self.clients.remove(&client_id) {
+            if ns_to_clear.is_empty() {
+                ns_to_clear = cs.namespace_prefix;
+            }
+            was_auth = cs.role == ClientRole::Authoritative
+                || (client_id != 0 && client_id == self.authoritative_client_id);
+        } else if client_id != 0 && client_id == self.authoritative_client_id {
+            was_auth = true;
+            if ns_to_clear.is_empty() {
+                ns_to_clear = "world".to_string();
+            }
+        }
+
+        // Destroy any viewports owned by this client & unlink their SHM segments
+        let dead_keys: Vec<ViewportKey> = self
+            .viewports
+            .keys()
+            .copied()
+            .filter(|k| k.client_id == client_id)
+            .collect();
+        for key in dead_keys {
+            if let Some(vp) = self.viewports.remove(&key) {
+                if let Ok(mut w) = vp.shm_writer.lock() {
+                    w.close(true);
+                }
+                if let Ok(mut e) = commands.get_entity(vp.cam_entity) {
+                    e.despawn();
+                }
+            }
+        }
+
+        if was_auth {
+            self.authoritative_present = false;
+            self.authoritative_client_id = 0;
+            self.clear_namespace("world", commands);
+            self.world_epoch += 1;
+            self.world_latest_seq = 0;
+            if self.cfg.verbose {
+                info!(
+                    "[bevy-v2] Authoritative client {client_id} disconnected; world cleared, epoch={}",
+                    self.world_epoch
+                );
+            }
+            return;
+        }
+
+        if !ns_to_clear.is_empty() && ns_to_clear != "world" {
+            self.clear_namespace(&ns_to_clear, commands);
+            if self.cfg.verbose {
+                info!(
+                    "[bevy-v2] Garbage-collected overlay client {client_id} namespace '{ns_to_clear}'"
+                );
+            }
+        }
+    }
+
+    fn gc_timed_out_clients(&mut self, commands: &mut Commands) {
+        if self.cfg.client_timeout_sec <= 0.0 {
+            return;
+        }
+        let now = Instant::now();
+        let timeout = Duration::from_secs_f64(self.cfg.client_timeout_sec);
+        let expired: Vec<(u64, String)> = self
+            .clients
+            .iter()
+            .filter(|(_, cs)| {
+                cs.role != ClientRole::Authoritative
+                    && now.duration_since(cs.last_activity) > timeout
+            })
+            .map(|(&cid, cs)| (cid, cs.namespace_prefix.clone()))
+            .collect();
+        for (cid, ns) in expired {
+            info!("[bevy-v2] GC timed-out client_id={cid} namespace='{ns}'");
+            self.remove_client(cid, &ns, commands);
+        }
+    }
+
+    /// Compute Gazebo Z-up world pose for a node in a namespace by composing its parent chain.
+    fn compute_world_pose_gz(&self, ns_prefix: &str, node_id: u64) -> (Vec3, Quat, Vec3) {
+        let mut chain = Vec::new();
+        let mut cur = node_id;
+        let mut guard = 0;
+        while cur != 0 && guard < 64 {
+            guard += 1;
+            let rec = self
+                .namespaces
+                .get(ns_prefix)
+                .and_then(|ns| ns.nodes.get(&cur))
+                .or_else(|| {
+                    if ns_prefix != "world" {
+                        self.namespaces.get("world").and_then(|w| w.nodes.get(&cur))
+                    } else {
+                        None
+                    }
+                });
+            let Some(rec) = rec else { break };
+            chain.push(rec);
+            cur = rec.spec.parent_id;
+        }
+        let mut pos = Vec3::ZERO;
+        let mut rot = Quat::IDENTITY;
+        let mut scale = Vec3::ONE;
+        for rec in chain.into_iter().rev() {
+            let (lp, lr) = pose3d_to_gz_pos_rot(&rec.spec.local_pose);
+            let ls = Vec3::new(
+                rec.spec.local_scale.x as f32,
+                rec.spec.local_scale.y as f32,
+                rec.spec.local_scale.z as f32,
+            );
+            pos += rot * (scale * lp);
+            rot = (rot * lr).normalize();
+            scale *= ls;
+        }
+        (pos, rot, scale)
+    }
+
+    fn compute_node_world_aabb_gz(&self, ns_prefix: &str, node_id: u64) -> Option<(Vec3, Vec3)> {
+        let ns = self.namespaces.get(ns_prefix)?;
+        let rec = ns.nodes.get(&node_id)?;
+        let (pos, rot, scale) = self.compute_world_pose_gz(ns_prefix, node_id);
+        let eff_scale = scale * rec.geom_scale;
+
+        let local_bounds = primitive_local_bounds_gz(rec.spec.geom_kind, rec.spec.geom_params)
+            .or_else(|| {
+                if rec.spec.has_inline_mesh && !rec.spec.inline_mesh.positions.is_empty() {
+                    let mut mn = Vec3::splat(f32::INFINITY);
+                    let mut mx = Vec3::splat(f32::NEG_INFINITY);
+                    for c in rec.spec.inline_mesh.positions.chunks_exact(3) {
+                        let p = Vec3::new(c[0], c[1], c[2]);
+                        mn = mn.min(p);
+                        mx = mx.max(p);
+                    }
+                    Some((mn, mx))
+                } else if rec.spec.geom_kind == GeometryKind::MeshUri {
+                    Some((Vec3::splat(-0.5), Vec3::splat(0.5)))
+                } else {
+                    None
+                }
+            })?;
+
+        let mn = local_bounds.0 * eff_scale;
+        let mx = local_bounds.1 * eff_scale;
+        let mut wmin = Vec3::splat(f32::INFINITY);
+        let mut wmax = Vec3::splat(f32::NEG_INFINITY);
+        for x in [mn.x, mx.x] {
+            for y in [mn.y, mx.y] {
+                for z in [mn.z, mx.z] {
+                    let wp = pos + rot * Vec3::new(x, y, z);
+                    wmin = wmin.min(wp);
+                    wmax = wmax.max(wp);
+                }
+            }
+        }
+        Some((wmin, wmax))
+    }
+
+    fn find_camera_for_pick(&self, client_id: u64, camera_id: u64) -> Option<(Pose3d, f64, u32, u32, bool)> {
+        if let Some(vp) = self.viewports.get(&ViewportKey { client_id, camera_id }) {
+            return Some((
+                vp.config.camera_pose,
+                vp.config.hfov,
+                vp.width,
+                vp.height,
+                vp.config.is_orthographic,
+            ));
+        }
+        // Check sensors in client's namespace, then "world", then any namespace
+        if let Some(cs) = self.clients.get(&client_id) {
+            if let Some(ns) = self.namespaces.get(&cs.namespace_prefix) {
+                if let Some(s) = ns.sensors.get(&camera_id) {
+                    let (pos, rot) = self.sensor_world_pose_gz(&cs.namespace_prefix, &s.spec);
+                    return Some((
+                        Pose3d {
+                            px: pos.x as f64,
+                            py: pos.y as f64,
+                            pz: pos.z as f64,
+                            qx: rot.x as f64,
+                            qy: rot.y as f64,
+                            qz: rot.z as f64,
+                            qw: rot.w as f64,
+                        },
+                        s.spec.hfov,
+                        s.spec.width,
+                        s.spec.height,
+                        s.spec.is_orthographic,
+                    ));
+                }
+            }
+        }
+        if let Some(world) = self.namespaces.get("world") {
+            if let Some(s) = world.sensors.get(&camera_id) {
+                let (pos, rot) = self.sensor_world_pose_gz("world", &s.spec);
+                return Some((
+                    Pose3d {
+                        px: pos.x as f64,
+                        py: pos.y as f64,
+                        pz: pos.z as f64,
+                        qx: rot.x as f64,
+                        qy: rot.y as f64,
+                        qz: rot.z as f64,
+                        qw: rot.w as f64,
+                    },
+                    s.spec.hfov,
+                    s.spec.width,
+                    s.spec.height,
+                    s.spec.is_orthographic,
+                ));
+            }
+        }
+        for (k, vp) in &self.viewports {
+            if camera_id == 0 || k.camera_id == camera_id {
+                return Some((
+                    vp.config.camera_pose,
+                    vp.config.hfov,
+                    vp.width,
+                    vp.height,
+                    vp.config.is_orthographic,
+                ));
+            }
+        }
+        self.viewports.values().next().map(|vp| {
+            (
+                vp.config.camera_pose,
+                vp.config.hfov,
+                vp.width,
+                vp.height,
+                vp.config.is_orthographic,
+            )
+        })
+    }
+
+    fn sensor_world_pose_gz(&self, ns_prefix: &str, spec: &SensorUpsert) -> (Vec3, Quat) {
+        let (lp, lr) = pose3d_to_gz_pos_rot(&spec.local_pose);
+        if spec.parent_id == 0 {
+            return (lp, lr);
+        }
+        let (pp, pr, ps) = self.compute_world_pose_gz(ns_prefix, spec.parent_id);
+        (pp + pr * (ps * lp), (pr * lr).normalize())
+    }
+
+    fn find_sensor_ns_and_id(&self, client_id: u64, sensor_id: u64) -> Option<String> {
+        if let Some(cs) = self.clients.get(&client_id) {
+            if self
+                .namespaces
+                .get(&cs.namespace_prefix)
+                .is_some_and(|ns| ns.sensors.contains_key(&sensor_id))
+            {
+                return Some(cs.namespace_prefix.clone());
+            }
+        }
+        if self
+            .namespaces
+            .get("world")
+            .is_some_and(|ns| ns.sensors.contains_key(&sensor_id))
+        {
+            return Some("world".to_string());
+        }
+        for (name, ns) in &self.namespaces {
+            if ns.sensors.contains_key(&sensor_id) {
+                return Some(name.clone());
+            }
+        }
+        None
+    }
+
+    fn apply_scene_config(
+        &mut self,
+        cfg: &SceneConfigDelta,
+        asset_roots: &[String],
+        clear_color: &mut ClearColor,
+        quality: &mut QualityState,
+        images: &mut Assets<Image>,
+    ) {
+        if cfg.has_background {
+            clear_color.0 = Color::linear_rgba(
+                cfg.background[0],
+                cfg.background[1],
+                cfg.background[2],
+                1.0,
+            );
+        }
+        if cfg.has_ambient {
+            quality.ambient_color = Color::linear_rgb(
+                cfg.ambient[0].max(0.0),
+                cfg.ambient[1].max(0.0),
+                cfg.ambient[2].max(0.0),
+            );
+            quality.ambient_brightness = 280.0;
+        }
+        if cfg.has_sky {
+            quality.world_has_sky = cfg.sky_enabled != 0;
+        }
+
+        // Photorealism PropertyKV extensions for environment / camera
+        let prop_hdri = find_prop(&cfg.properties, props::HDRI_URI)
+            .and_then(|kv| kv.as_str())
+            .filter(|s| !s.is_empty())
+            .and_then(|u| resolve_asset_uri(u, asset_roots).or_else(|| Some(u.to_string())));
+        if let Some(inten) = find_prop(&cfg.properties, props::HDRI_INTENSITY).and_then(|kv| kv.as_f32()) {
+            if inten > 0.01 {
+                quality.sky_intensity = inten;
+            }
+        }
+        if let Some(ev) = find_prop(&cfg.properties, props::EXPOSURE_EV).and_then(|kv| kv.as_f32()) {
+            quality.exposure_ev = ev;
+        }
+
+        let amb_arr = if cfg.has_ambient {
+            cfg.ambient
+        } else {
+            [0.4, 0.4, 0.4, 1.0]
+        };
+        let bg_arr = if cfg.has_background {
+            cfg.background
+        } else {
+            [0.2, 0.2, 0.2, 1.0]
+        };
+
+        let (target_key, target_is_default, target_intensity) = match quality.env_map_override.clone() {
+            EnvMapOverride::Disabled => (None, false, quality.sky_intensity),
+            EnvMapOverride::Path(p) => {
+                let inten = if prop_hdri.is_some() {
+                    quality.sky_intensity
+                } else {
+                    350.0
+                };
+                (Some(p), false, inten)
+            }
+            EnvMapOverride::Auto | EnvMapOverride::NoDefault => {
+                if let Some(p) = prop_hdri {
+                    let inten = if quality.sky_intensity > 1.01 {
+                        quality.sky_intensity
+                    } else {
+                        350.0
+                    };
+                    (Some(p), false, inten)
+                } else if quality.env_map_override == EnvMapOverride::Auto {
+                    let key = format!(
+                        "__default_studio__:{:.3},{:.3},{:.3}|{:.3},{:.3},{:.3}",
+                        amb_arr[0], amb_arr[1], amb_arr[2], bg_arr[0], bg_arr[1], bg_arr[2]
+                    );
+                    let inten = crate::env_map::default_studio_ibl_intensity(amb_arr);
+                    (Some(key), true, inten)
+                } else {
+                    (None, false, quality.sky_intensity)
+                }
+            }
+        };
+
+        if target_key != quality.env_map_path || target_is_default != quality.env_map_is_default {
+            quality.env_map_path = target_key.clone();
+            quality.env_map_is_default = target_is_default;
+            quality.env_map_cubemap = None;
+            quality.env_sky_cubemap = None;
+            quality.env_sun = None;
+            quality.env_sky = None;
+            if target_is_default {
+                let studio = crate::env_map::synthesize_studio_environment(amb_arr, bg_arr, 64);
+                quality.env_map_cubemap = Some(images.add(studio));
+            } else if let Some(env) = target_key
+                .as_deref()
+                .and_then(|p| crate::env_map::load_environment(p, 256))
+            {
+                let ibl = images.add(env.ibl_cubemap);
+                quality.env_sky_cubemap =
+                    Some(env.sky_cubemap.map_or_else(|| ibl.clone(), |s| images.add(s)));
+                quality.env_map_cubemap = Some(ibl);
+                quality.env_sun = env.sun;
+                quality.env_sky = Some(env.sky);
+            }
+            quality.env_map_dirty = true;
+        }
+        quality.env_map_intensity = target_intensity;
+        quality.dirty = true;
+        self.quality_sync_ver = self.quality_sync_ver.wrapping_add(1);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_delta_batch(
+        &mut self,
+        batch: &SceneDeltaBatch,
+        world_root: Entity,
+        commands: &mut Commands,
+        meshes: &mut Assets<Mesh>,
+        materials: &mut Assets<StandardMaterial>,
+        images: &mut Assets<Image>,
+        asset_server: &AssetServer,
+        clear_color: &mut ClearColor,
+        quality: &mut QualityState,
+        sync: &mut SceneSyncState,
+        transform_q: &mut Query<&mut Transform, Without<MainViewportCamera>>,
+        vis_q: &mut Query<&mut Visibility>,
+        meta_q: &mut Query<&mut V2VisualMeta>,
+        cam_q: &mut Query<(&mut Camera, &mut Projection, &mut RenderLayers), Without<MainViewportCamera>>,
+    ) {
+        self.ensure_unit_meshes(meshes);
+        self.touch_client(batch.client_id);
+
+        if let Some(cs) = self.clients.get_mut(&batch.client_id) {
+            if batch.seq > 0 {
+                if cs.last_seq > 0 && batch.seq != cs.last_seq + 1 {
+                    warn!(
+                        "[bevy-v2] Sequence gap for client_id={} ns='{}': expected={} got={}",
+                        batch.client_id,
+                        batch.namespace_prefix,
+                        cs.last_seq + 1,
+                        batch.seq
+                    );
+                }
+                if batch.seq > cs.last_seq {
+                    cs.last_seq = batch.seq;
+                }
+            }
+            cs.last_epoch = batch.world_epoch;
+        }
+
+        let ns_prefix = if !batch.namespace_prefix.is_empty() {
+            batch.namespace_prefix.clone()
+        } else {
+            self.clients
+                .get(&batch.client_id)
+                .map(|c| c.namespace_prefix.clone())
+                .unwrap_or_else(|| "world".to_string())
+        };
+        let is_world = ns_prefix == "world";
+        if is_world {
+            sync.received_snapshot = true;
+            if batch.seq > self.world_latest_seq {
+                self.world_latest_seq = batch.seq;
+            }
+        }
+
+        if batch.clear_namespace {
+            self.clear_namespace(&ns_prefix, commands);
+            if is_world {
+                self.world_epoch += 1;
+                self.world_latest_seq = batch.seq;
+            }
+            sync.geometry_version = sync.geometry_version.wrapping_add(1);
+        }
+
+        self.namespaces
+            .entry(ns_prefix.clone())
+            .or_insert_with(|| NamespaceState {
+                prefix: ns_prefix.clone(),
+                ..Default::default()
+            });
+
+        let asset_roots = self.asset_roots_for_client(batch.client_id);
+
+        // Guard: overlay_client GUI must NEVER overwrite authoritative world sky/lighting!
+        if batch.has_scene_config && (is_world || !self.authoritative_present) {
+            self.apply_scene_config(&batch.scene_config, &asset_roots, clear_color, quality, images);
+            if is_world {
+                self.last_world_scene_config = batch.scene_config.clone();
+                self.has_world_scene_config = true;
+            }
+        }
+
+        // 1. Destroys first
+        for &gid in &batch.destroy_dynamic_geoms {
+            if let Some(ns) = self.namespaces.get_mut(&ns_prefix) {
+                if let Some(dg) = ns.dynamic_geoms.remove(&gid) {
+                    if let Ok(mut e) = commands.get_entity(dg.entity) {
+                        e.despawn();
+                    }
+                    sync.geometry_version = sync.geometry_version.wrapping_add(1);
+                }
+            }
+        }
+        for &sid in &batch.destroy_sensors {
+            if let Some(ns) = self.namespaces.get_mut(&ns_prefix) {
+                if let Some(s) = ns.sensors.remove(&sid) {
+                    if let Some(ent) = s.cam_entity {
+                        if let Ok(mut e) = commands.get_entity(ent) {
+                            e.despawn();
+                        }
+                    }
+                }
+            }
+        }
+        for &lid in &batch.destroy_lights {
+            if let Some(ns) = self.namespaces.get_mut(&ns_prefix) {
+                if let Some(l) = ns.lights.remove(&lid) {
+                    if let Ok(mut e) = commands.get_entity(l.entity) {
+                        e.despawn();
+                    }
+                    quality.dirty = true;
+                }
+            }
+        }
+        for &nid in &batch.destroy_nodes {
+            self.destroy_node(&ns_prefix, nid, commands);
+            sync.geometry_version = sync.geometry_version.wrapping_add(1);
+        }
+        for &mid in &batch.destroy_materials {
+            if let Some(ns) = self.namespaces.get_mut(&ns_prefix) {
+                ns.materials.remove(&mid);
+            }
+        }
+
+        // 2. Materials
+        for mat in &batch.materials {
+            if mat.material_id == 0 {
+                continue;
+            }
+            let std_mat = build_v2_standard_material(mat, &asset_roots, &mut self.tex_cache, images);
+            let handle = materials.add(std_mat);
+            if let Some(ns) = self.namespaces.get_mut(&ns_prefix) {
+                ns.materials.insert(
+                    mat.material_id,
+                    MaterialRecord {
+                        spec: mat.clone(),
+                        handle,
+                    },
+                );
+            }
+        }
+
+        // 3. Nodes (two passes for parent-order independence)
+        if !batch.nodes.is_empty() {
+            sync.geometry_version = sync.geometry_version.wrapping_add(1);
+        }
+        for node in &batch.nodes {
+            self.upsert_node(
+                &ns_prefix,
+                node,
+                &asset_roots,
+                world_root,
+                commands,
+                meshes,
+                materials,
+                asset_server,
+            );
+        }
+        // Pass 2: finalize parent links
+        for node in &batch.nodes {
+            let parent_ent = self.resolve_parent_entity(&ns_prefix, node.parent_id, world_root);
+            if let Some(rec) = self
+                .namespaces
+                .get(&ns_prefix)
+                .and_then(|ns| ns.nodes.get(&node.node_id))
+            {
+                commands.entity(rec.entity).insert(ChildOf(parent_ent));
+            }
+        }
+
+        // 4. Transforms
+        if !batch.transforms.is_empty() {
+            sync.geometry_version = sync.geometry_version.wrapping_add(1);
+        }
+        for tf in &batch.transforms {
+            self.apply_transform(
+                &ns_prefix,
+                tf,
+                world_root,
+                commands,
+                transform_q,
+                meta_q,
+            );
+        }
+
+        // 5. Lights
+        for light in &batch.lights {
+            self.upsert_light(&ns_prefix, light, world_root, commands, quality);
+        }
+
+        // 6. Sensors (also syncs viewport camera poses sent via RemoteCamera::SyncViewportCamera!)
+        for sensor in &batch.sensors {
+            self.upsert_sensor(
+                &ns_prefix,
+                batch.client_id,
+                sensor,
+                commands,
+                images,
+                quality,
+                transform_q,
+                cam_q,
+            );
+        }
+
+        // 7. Dynamic geometries
+        if !batch.dynamic_geoms.is_empty() {
+            sync.geometry_version = sync.geometry_version.wrapping_add(1);
+        }
+        for dg in &batch.dynamic_geoms {
+            self.upsert_dynamic_geom(
+                &ns_prefix,
+                dg,
+                world_root,
+                commands,
+                meshes,
+                materials,
+            );
+        }
+
+        // 8. Visual flag overrides (works across gui/* and world/*)
+        for vf in &batch.visual_flags {
+            self.apply_visual_flags(
+                &ns_prefix,
+                vf,
+                commands,
+                materials,
+                vis_q,
+                meta_q,
+            );
+            sync.geometry_version = sync.geometry_version.wrapping_add(1);
+        }
+    }
+
+    fn destroy_node(&mut self, ns_prefix: &str, node_id: u64, commands: &mut Commands) {
+        let Some(ns) = self.namespaces.get_mut(ns_prefix) else {
+            return;
+        };
+        let Some(rec) = ns.nodes.remove(&node_id) else {
+            return;
+        };
+        if rec.spec.entity_id != 0 {
+            if let Some(vec) = ns.entity_to_nodes.get_mut(&rec.spec.entity_id) {
+                vec.retain(|&id| id != node_id);
+                if vec.is_empty() {
+                    ns.entity_to_nodes.remove(&rec.spec.entity_id);
+                }
+            }
+        }
+        if let Ok(mut e) = commands.get_entity(rec.entity) {
+            e.despawn();
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn upsert_node(
+        &mut self,
+        ns_prefix: &str,
+        n: &NodeUpsert,
+        asset_roots: &[String],
+        world_root: Entity,
+        commands: &mut Commands,
+        meshes: &mut Assets<Mesh>,
+        materials: &mut Assets<StandardMaterial>,
+        asset_server: &AssetServer,
+    ) {
+        if n.node_id == 0 {
+            return;
+        }
+        self.destroy_node(ns_prefix, n.node_id, commands);
+
+        let (lp, lr) = pose3d_to_gz_pos_rot(&n.local_pose);
+        let geom_scale = primitive_geom_scale(n.geom_kind, n.geom_params);
+        let eff_scale = Vec3::new(
+            n.local_scale.x as f32 * geom_scale.x,
+            n.local_scale.y as f32 * geom_scale.y,
+            n.local_scale.z as f32 * geom_scale.z,
+        );
+
+        let parent_ent = self.resolve_parent_entity(ns_prefix, n.parent_id, world_root);
+        let vis_comp = if n.visible {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        };
+        let render_layers = visibility_mask_to_render_layers(n.visibility_flags);
+        let instance_id = self.next_instance_id;
+        self.next_instance_id = self.next_instance_id.wrapping_add(1).max(1);
+
+        let base_mat_handle = self.resolve_material_handle(ns_prefix, n.material_id);
+        let reflectivity = base_mat_handle
+            .as_ref()
+            .and_then(|h| materials.get(h))
+            .map(|m| {
+                let c = m.base_color.to_linear();
+                (0.2126 * c.red + 0.7152 * c.green + 0.0722 * c.blue).clamp(0.05, 1.0)
+            })
+            .unwrap_or(0.65);
+
+        let meta = V2VisualMeta {
+            namespace: ns_prefix.to_string(),
+            node_id: n.node_id,
+            entity_id: n.entity_id,
+            name: n.name.clone(),
+            visibility_mask: n.visibility_flags,
+            label: n.label,
+            instance_id,
+            has_temperature: n.has_temperature,
+            temperature: n.temperature,
+            reflectivity,
+            wireframe: n.wireframe,
+            depth_check_enabled: n.depth_check_enabled,
+            transparency: n.transparency,
+            cast_shadows: n.cast_shadows,
+            lin_vel_bevy: Vec3::ZERO,
+            ang_vel_bevy: Vec3::ZERO,
+            flags_version: 1,
+        };
+
+        let node_entity = commands
+            .spawn((
+                Transform {
+                    translation: lp,
+                    rotation: lr,
+                    scale: eff_scale,
+                },
+                vis_comp,
+                meta.clone(),
+                ChildOf(parent_ent),
+            ))
+            .id();
+
+        let mut is_gltf = false;
+        let mut mesh_child: Option<Entity> = None;
+
+        // Helper to spawn a single primitive/inline/OBJ/STL mesh child under node_entity
+        let spawn_mesh_child = |mesh_h: Handle<Mesh>,
+                                    child_rot: Quat,
+                                    default_double_sided: bool,
+                                    commands: &mut Commands,
+                                    materials: &mut Assets<StandardMaterial>|
+         -> Entity {
+            let mat_h = if let Some(ref existing) = base_mat_handle {
+                let mut cloned = materials.get(existing).cloned().unwrap_or_default();
+                if default_double_sided {
+                    cloned.double_sided = true;
+                    cloned.cull_mode = None;
+                }
+                let orig_alpha = cloned.base_color.alpha();
+                let orig_mode = cloned.alpha_mode;
+                if n.transparency > 0.001 {
+                    cloned
+                        .base_color
+                        .set_alpha((orig_alpha * (1.0 - n.transparency.clamp(0.0, 1.0))).clamp(0.0, 1.0));
+                    cloned.alpha_mode = AlphaMode::Blend;
+                }
+                if !n.depth_check_enabled {
+                    cloned.depth_bias = 500_000.0;
+                }
+                (materials.add(cloned), orig_alpha, orig_mode)
+            } else {
+                let mut def = StandardMaterial {
+                    base_color: Color::srgb(0.72, 0.72, 0.72),
+                    perceptual_roughness: 0.5,
+                    metallic: 0.0,
+                    double_sided: default_double_sided,
+                    cull_mode: if default_double_sided {
+                        None
+                    } else {
+                        Some(wgpu::Face::Back)
+                    },
+                    ..default()
+                };
+                let orig_alpha = 1.0;
+                let orig_mode = def.alpha_mode;
+                if n.transparency > 0.001 {
+                    def.base_color
+                        .set_alpha((1.0 - n.transparency.clamp(0.0, 1.0)).clamp(0.0, 1.0));
+                    def.alpha_mode = AlphaMode::Blend;
+                }
+                if !n.depth_check_enabled {
+                    def.depth_bias = 500_000.0;
+                }
+                (materials.add(def), orig_alpha, orig_mode)
+            };
+
+            let mut ec = commands.spawn((
+                Mesh3d(mesh_h),
+                MeshMaterial3d(mat_h.0),
+                Transform::from_rotation(child_rot),
+                render_layers.clone(),
+                meta.clone(),
+                V2MeshOverrideState {
+                    base_alpha: mat_h.1,
+                    orig_alpha_mode: mat_h.2,
+                    applied_flags_version: 1,
+                    cloned_for_override: true,
+                },
+                ChildOf(node_entity),
+            ));
+            if n.wireframe {
+                ec.insert((Wireframe, WireframeColor { color: Color::WHITE }));
+            }
+            if !n.cast_shadows {
+                ec.insert(NotShadowCaster);
+            }
+            ec.id()
+        };
+
+        match n.geom_kind {
+            GeometryKind::None | GeometryKind::Heightmap | GeometryKind::Text => {}
+            GeometryKind::Box => {
+                if let Some(mh) = self.unit_box.clone() {
+                    mesh_child = Some(spawn_mesh_child(mh, Quat::IDENTITY, false, commands, materials));
+                }
+            }
+            GeometryKind::Sphere => {
+                if let Some(mh) = self.unit_sphere.clone() {
+                    mesh_child = Some(spawn_mesh_child(mh, Quat::IDENTITY, false, commands, materials));
+                }
+            }
+            GeometryKind::Cylinder => {
+                if let Some(mh) = self.unit_cylinder.clone() {
+                    mesh_child = Some(spawn_mesh_child(
+                        mh,
+                        Quat::from_rotation_x(FRAC_PI_2),
+                        false,
+                        commands,
+                        materials,
+                    ));
+                }
+            }
+            GeometryKind::Cone => {
+                if let Some(mh) = self.unit_cone.clone() {
+                    mesh_child = Some(spawn_mesh_child(
+                        mh,
+                        Quat::from_rotation_x(FRAC_PI_2),
+                        false,
+                        commands,
+                        materials,
+                    ));
+                }
+            }
+            GeometryKind::Capsule => {
+                let r = if n.geom_params[0] > 0.0 { n.geom_params[0] } else { 0.5 };
+                let l = if n.geom_params[1] > 0.0 { n.geom_params[1] } else { 1.0 };
+                let mh = meshes.add(Capsule3d::new(r, l));
+                mesh_child = Some(spawn_mesh_child(
+                    mh,
+                    Quat::from_rotation_x(FRAC_PI_2),
+                    false,
+                    commands,
+                    materials,
+                ));
+            }
+            GeometryKind::Plane => {
+                if let Some(mh) = self.unit_plane.clone() {
+                    mesh_child = Some(spawn_mesh_child(
+                        mh,
+                        Quat::from_rotation_x(FRAC_PI_2),
+                        true,
+                        commands,
+                        materials,
+                    ));
+                }
+            }
+            GeometryKind::MeshInline => {
+                if n.has_inline_mesh && !n.inline_mesh.positions.is_empty() {
+                    let mid = n.inline_mesh.mesh_id;
+                    let mh = if mid != 0 {
+                        if let Some(cached) = self.inline_mesh_cache.get(&mid) {
+                            Some(cached.clone())
+                        } else {
+                            build_inline_mesh(&n.inline_mesh).map(|m| {
+                                let h = meshes.add(m);
+                                self.inline_mesh_cache.insert(mid, h.clone());
+                                h
+                            })
+                        }
+                    } else {
+                        build_inline_mesh(&n.inline_mesh).map(|m| meshes.add(m))
+                    };
+                    if let Some(mh) = mh {
+                        mesh_child = Some(spawn_mesh_child(mh, Quat::IDENTITY, false, commands, materials));
+                    }
+                }
+            }
+            GeometryKind::MeshUri => {
+                if let Some(resolved) = resolve_asset_uri(&n.mesh_asset.uri, asset_roots) {
+                    let kind = if n.mesh_asset.kind != AssetKind::Unknown {
+                        n.mesh_asset.kind
+                    } else {
+                        guess_asset_kind(&resolved)
+                    };
+                    match kind {
+                        AssetKind::MeshGltf => {
+                            let scene_handle: Handle<WorldAsset> = asset_server
+                                .load(GltfAssetLabel::Scene(0).from_asset(resolved.clone()));
+                            let ge = commands
+                                .spawn((
+                                    WorldAssetRoot(scene_handle),
+                                    Transform::IDENTITY,
+                                    meta.clone(),
+                                    ChildOf(node_entity),
+                                ))
+                                .id();
+                            mesh_child = Some(ge);
+                            is_gltf = true;
+                            if self.cfg.verbose {
+                                info!(
+                                    "[bevy-v2] Spawned native glTF '{}' (node={}, entity={})",
+                                    resolved, n.node_id, n.entity_id
+                                );
+                            }
+                        }
+                        AssetKind::MeshObj => {
+                            let mh = if let Some(c) = self.mesh_uri_cache.get(&resolved) {
+                                Some(c.clone())
+                            } else {
+                                load_obj_mesh(&resolved).map(|m| {
+                                    let h = meshes.add(m);
+                                    self.mesh_uri_cache.insert(resolved.clone(), h.clone());
+                                    h
+                                })
+                            };
+                            if let Some(mh) = mh {
+                                mesh_child = Some(spawn_mesh_child(
+                                    mh,
+                                    Quat::IDENTITY,
+                                    false,
+                                    commands,
+                                    materials,
+                                ));
+                            }
+                        }
+                        AssetKind::MeshStl => {
+                            let mh = if let Some(c) = self.mesh_uri_cache.get(&resolved) {
+                                Some(c.clone())
+                            } else {
+                                load_stl_mesh(&resolved).map(|m| {
+                                    let h = meshes.add(m);
+                                    self.mesh_uri_cache.insert(resolved.clone(), h.clone());
+                                    h
+                                })
+                            };
+                            if let Some(mh) = mh {
+                                mesh_child = Some(spawn_mesh_child(
+                                    mh,
+                                    Quat::IDENTITY,
+                                    false,
+                                    commands,
+                                    materials,
+                                ));
+                            }
+                        }
+                        _ => {
+                            if n.has_inline_mesh {
+                                if let Some(m) = build_inline_mesh(&n.inline_mesh) {
+                                    let mh = meshes.add(m);
+                                    mesh_child = Some(spawn_mesh_child(
+                                        mh,
+                                        Quat::IDENTITY,
+                                        false,
+                                        commands,
+                                        materials,
+                                    ));
+                                }
+                            } else if self.cfg.verbose {
+                                warn!(
+                                    "[bevy-v2] Unsupported mesh URI format '{}' (kind={:?})",
+                                    resolved, kind
+                                );
+                            }
+                        }
+                    }
+                } else if n.has_inline_mesh {
+                    if let Some(m) = build_inline_mesh(&n.inline_mesh) {
+                        let mh = meshes.add(m);
+                        mesh_child = Some(spawn_mesh_child(
+                            mh,
+                            Quat::IDENTITY,
+                            false,
+                            commands,
+                            materials,
+                        ));
+                    }
+                } else if self.cfg.verbose {
+                    warn!("[bevy-v2] Could not resolve mesh URI '{}'", n.mesh_asset.uri);
+                }
+            }
+        }
+
+        if let Some(ns) = self.namespaces.get_mut(ns_prefix) {
+            if n.entity_id != 0 {
+                let vec = ns.entity_to_nodes.entry(n.entity_id).or_default();
+                if !vec.contains(&n.node_id) {
+                    vec.push(n.node_id);
+                }
+            }
+            ns.nodes.insert(
+                n.node_id,
+                NodeRecord {
+                    spec: n.clone(),
+                    entity: node_entity,
+                    mesh_child,
+                    is_gltf,
+                    geom_scale,
+                    base_mat_handle,
+                    lin_vel_gz: Vec3::ZERO,
+                    ang_vel_gz: Vec3::ZERO,
+                    instance_id,
+                    flags_version: 1,
+                },
+            );
+        }
+    }
+
+    fn apply_transform(
+        &mut self,
+        ns_prefix: &str,
+        t: &TransformUpdate,
+        world_root: Entity,
+        commands: &mut Commands,
+        transform_q: &mut Query<&mut Transform, Without<MainViewportCamera>>,
+        meta_q: &mut Query<&mut V2VisualMeta>,
+    ) {
+        let (lp, lr) = pose3d_to_gz_pos_rot(&t.local_pose);
+        let lin_v = Vec3::new(t.linear_velocity.x, t.linear_velocity.y, t.linear_velocity.z);
+        let ang_v = Vec3::new(t.angular_velocity.x, t.angular_velocity.y, t.angular_velocity.z);
+
+        let node_target = self
+            .namespaces
+            .get_mut(ns_prefix)
+            .and_then(|ns| ns.nodes.get_mut(&t.node_id))
+            .map(|rec| {
+                rec.spec.local_pose = t.local_pose;
+                rec.spec.local_scale = t.local_scale;
+                rec.lin_vel_gz = lin_v;
+                rec.ang_vel_gz = ang_v;
+                if t.reparent {
+                    rec.spec.parent_id = t.parent_id;
+                }
+                (rec.entity, rec.mesh_child, rec.geom_scale)
+            });
+
+        if let Some((ent, mesh_child, geom_scale)) = node_target {
+            if t.reparent {
+                let new_parent = self.resolve_parent_entity(ns_prefix, t.parent_id, world_root);
+                commands.entity(ent).insert(ChildOf(new_parent));
+            }
+            if let Ok(mut tf) = transform_q.get_mut(ent) {
+                tf.translation = lp;
+                tf.rotation = lr;
+                tf.scale = Vec3::new(
+                    t.local_scale.x as f32 * geom_scale.x,
+                    t.local_scale.y as f32 * geom_scale.y,
+                    t.local_scale.z as f32 * geom_scale.z,
+                );
+            }
+            let lin_b = gz_to_bevy_dir(lin_v);
+            let ang_b = gz_to_bevy_dir(ang_v);
+            if let Ok(mut m) = meta_q.get_mut(ent) {
+                m.lin_vel_bevy = lin_b;
+                m.ang_vel_bevy = ang_b;
+            }
+            if let Some(mc) = mesh_child {
+                if let Ok(mut m) = meta_q.get_mut(mc) {
+                    m.lin_vel_bevy = lin_b;
+                    m.ang_vel_bevy = ang_b;
+                }
+            }
+            return;
+        }
+
+        // Check lights
+        let light_target = self
+            .namespaces
+            .get_mut(ns_prefix)
+            .and_then(|ns| ns.lights.get_mut(&t.node_id))
+            .map(|rec| {
+                rec.spec.local_pose = t.local_pose;
+                if t.reparent {
+                    rec.spec.parent_id = t.parent_id;
+                }
+                (rec.entity, rec.spec.direction, rec.spec.kind)
+            });
+        if let Some((ent, dir, kind)) = light_target {
+            if t.reparent {
+                let new_parent = self.resolve_parent_entity(ns_prefix, t.parent_id, world_root);
+                commands.entity(ent).insert(ChildOf(new_parent));
+            }
+            if let Ok(mut tf) = transform_q.get_mut(ent) {
+                *tf = Self::compute_light_local_transform(&t.local_pose, dir, kind);
+            }
+            return;
+        }
+
+        // Check sensors
+        let sensor_target = self
+            .namespaces
+            .get_mut(ns_prefix)
+            .and_then(|ns| ns.sensors.get_mut(&t.node_id))
+            .map(|rec| {
+                rec.spec.local_pose = t.local_pose;
+                (rec.cam_entity, rec.spec.clone())
+            });
+        if let Some((cam_ent, spec)) = sensor_target {
+            if let Some(ce) = cam_ent {
+                let (wp, wr) = self.sensor_world_pose_gz(ns_prefix, &spec);
+                let pose = Pose3d {
+                    px: wp.x as f64,
+                    py: wp.y as f64,
+                    pz: wp.z as f64,
+                    qx: wr.x as f64,
+                    qy: wr.y as f64,
+                    qz: wr.z as f64,
+                    qw: wr.w as f64,
+                };
+                if let Ok(mut tf) = transform_q.get_mut(ce) {
+                    *tf = gz_pose_to_bevy_camera_transform(&pose);
+                }
+            }
+        }
+
+        // Check viewports matching camera_id
+        for vp in self.viewports.values_mut() {
+            if vp.namespace_prefix == ns_prefix && vp.camera_id == t.node_id {
+                vp.config.camera_pose = t.local_pose;
+                if let Ok(mut tf) = transform_q.get_mut(vp.cam_entity) {
+                    *tf = gz_pose_to_bevy_camera_transform(&t.local_pose);
+                }
+            }
+        }
+    }
+
+    fn compute_light_local_transform(pose: &Pose3d, direction: Vec3f, kind: LightKind) -> Transform {
+        let (lp, lq) = pose3d_to_gz_pos_rot(pose);
+        if kind == LightKind::RectArea {
+            return Transform {
+                translation: lp,
+                rotation: lq,
+                scale: Vec3::ONE,
+            };
+        }
+        let dir_local = Vec3::new(direction.x, direction.y, direction.z);
+        let dir_gz = (lq * dir_local).normalize_or(Vec3::NEG_Z);
+        let up_gz = if dir_gz.z.abs() > 0.98 {
+            Vec3::Y
+        } else {
+            Vec3::Z
+        };
+        Transform::from_translation(lp).looking_to(dir_gz, up_gz)
+    }
+
+    fn upsert_light(
+        &mut self,
+        ns_prefix: &str,
+        l: &LightUpsert,
+        world_root: Entity,
+        commands: &mut Commands,
+        quality: &mut QualityState,
+    ) {
+        if l.light_id == 0 {
+            return;
+        }
+        if let Some(ns) = self.namespaces.get_mut(ns_prefix) {
+            if let Some(old) = ns.lights.remove(&l.light_id) {
+                if let Ok(mut e) = commands.get_entity(old.entity) {
+                    e.despawn();
+                }
+            }
+        }
+
+        let parent_ent = self.resolve_parent_entity(ns_prefix, l.parent_id, world_root);
+        let light_tf = Self::compute_light_local_transform(&l.local_pose, l.direction, l.kind);
+
+        let mut rgb = [l.diffuse[0], l.diffuse[1], l.diffuse[2]];
+        if let Some(kelvin) = find_prop(&l.properties, props::COLOR_TEMP_K).and_then(|kv| kv.as_f32())
+        {
+            if kelvin > 500.0 {
+                let kt = color_temp_k_to_rgb(kelvin);
+                rgb[0] *= kt[0];
+                rgb[1] *= kt[1];
+                rgb[2] *= kt[2];
+            }
+        }
+        let color = Color::srgb(rgb[0], rgb[1], rgb[2]);
+        let use_shadows = (quality.flags & QUALITY_SHADOWS) != 0 && l.cast_shadows;
+        let use_pcss = use_shadows && (quality.flags & QUALITY_SSAO) != 0;
+        let meta = SdfLightMeta {
+            cast_shadows: l.cast_shadows,
+        };
+        let all_layers = all_render_layers();
+        let flux_prop = find_prop(&l.properties, props::LUMINOUS_FLUX).and_then(|kv| kv.as_f32());
+
+        let ent = match l.kind {
+            LightKind::Directional => {
+                let illuminance = flux_prop
+                    .unwrap_or_else(|| (l.intensity.max(0.05) * 3000.0).min(100_000.0));
+                commands
+                    .spawn((
+                        DirectionalLight {
+                            color,
+                            illuminance,
+                            shadow_maps_enabled: use_shadows,
+                            contact_shadows_enabled: false,
+                            ..default()
+                        },
+                        light_tf,
+                        meta,
+                        all_layers,
+                        SunDisc {
+                            angular_diameter: None,
+                            illuminance,
+                        },
+                        ChildOf(parent_ent),
+                    ))
+                    .id()
+            }
+            LightKind::Point | LightKind::SphereArea => {
+                let range = l.range.clamp(1.0, 200.0);
+                let intensity = flux_prop.unwrap_or_else(|| {
+                    sdf_local_light_lumens(
+                        true,
+                        l.intensity,
+                        range,
+                        l.atten_constant,
+                        l.atten_linear,
+                        l.atten_quadratic,
+                    )
+                });
+                let radius = find_prop(&l.properties, props::AREA_RADIUS)
+                    .and_then(|kv| kv.as_f32())
+                    .filter(|&r| r > 0.001)
+                    .unwrap_or_else(|| (range * 0.08).clamp(0.05, 0.35));
+                commands
+                    .spawn((
+                        PointLight {
+                            color,
+                            intensity,
+                            range,
+                            radius,
+                            shadow_maps_enabled: use_shadows,
+                            contact_shadows_enabled: false,
+                            soft_shadows_enabled: use_pcss,
+                            ..default()
+                        },
+                        light_tf,
+                        meta,
+                        all_layers,
+                        ChildOf(parent_ent),
+                    ))
+                    .id()
+            }
+            LightKind::Spot => {
+                let range = l.range.clamp(1.0, 200.0);
+                let intensity = flux_prop.unwrap_or_else(|| {
+                    sdf_local_light_lumens(
+                        false,
+                        l.intensity,
+                        range,
+                        l.atten_constant,
+                        l.atten_linear,
+                        l.atten_quadratic,
+                    )
+                });
+                let outer = (l.spot_outer_angle * 0.5).clamp(0.05, FRAC_PI_2 - 0.02);
+                let inner = spot_inner_angle_for_linear_falloff(
+                    (l.spot_inner_angle * 0.5).clamp(0.01, outer),
+                    outer,
+                );
+                commands
+                    .spawn((
+                        SpotLight {
+                            color,
+                            intensity,
+                            range,
+                            radius: 0.70,
+                            inner_angle: inner,
+                            outer_angle: outer,
+                            shadow_maps_enabled: use_shadows,
+                            contact_shadows_enabled: false,
+                            soft_shadows_enabled: use_pcss,
+                            shadow_depth_bias: 0.03,
+                            shadow_normal_bias: 0.6,
+                            ..default()
+                        },
+                        light_tf,
+                        meta,
+                        all_layers,
+                        ChildOf(parent_ent),
+                    ))
+                    .id()
+            }
+            LightKind::RectArea | LightKind::DiskArea => {
+                let radius = find_prop(&l.properties, props::AREA_RADIUS)
+                    .and_then(|kv| kv.as_f32())
+                    .unwrap_or(0.5);
+                let width = find_prop(&l.properties, props::AREA_WIDTH)
+                    .and_then(|kv| kv.as_f32())
+                    .unwrap_or_else(|| if l.kind == LightKind::DiskArea { radius * 2.0 } else { 1.0 })
+                    .max(0.05);
+                let height = find_prop(&l.properties, props::AREA_HEIGHT)
+                    .and_then(|kv| kv.as_f32())
+                    .unwrap_or_else(|| if l.kind == LightKind::DiskArea { radius * 2.0 } else { 1.0 })
+                    .max(0.05);
+                let intensity = flux_prop.unwrap_or_else(|| (l.intensity.max(0.1) * 1500.0).max(1.0));
+                commands
+                    .spawn((
+                        RectLight {
+                            color,
+                            intensity,
+                            range: l.range.clamp(1.0, 200.0),
+                            width,
+                            height,
+                        },
+                        light_tf,
+                        meta,
+                        all_layers,
+                        ChildOf(parent_ent),
+                    ))
+                    .id()
+            }
+        };
+
+        if let Some(ns) = self.namespaces.get_mut(ns_prefix) {
+            ns.lights.insert(
+                l.light_id,
+                LightRecord {
+                    spec: l.clone(),
+                    entity: ent,
+                },
+            );
+        }
+        quality.dirty = true;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn upsert_sensor(
+        &mut self,
+        ns_prefix: &str,
+        client_id: u64,
+        s: &SensorUpsert,
+        commands: &mut Commands,
+        images: &mut Assets<Image>,
+        quality: &QualityState,
+        transform_q: &mut Query<&mut Transform, Without<MainViewportCamera>>,
+        cam_q: &mut Query<(&mut Camera, &mut Projection, &mut RenderLayers), Without<MainViewportCamera>>,
+    ) {
+        if s.sensor_id == 0 {
+            return;
+        }
+
+        // If this matches an active viewport camera (e.g. RemoteCamera::SyncViewportCamera!),
+        // update the viewport camera pose/projection/visibility mask immediately.
+        let vp_key = ViewportKey {
+            client_id,
+            camera_id: s.sensor_id,
+        };
+        if self.viewports.contains_key(&vp_key) {
+            let (wp, wr) = if s.parent_id != 0 {
+                self.sensor_world_pose_gz(ns_prefix, s)
+            } else {
+                pose3d_to_gz_pos_rot(&s.local_pose)
+            };
+            let world_pose = Pose3d {
+                px: wp.x as f64,
+                py: wp.y as f64,
+                pz: wp.z as f64,
+                qx: wr.x as f64,
+                qy: wr.y as f64,
+                qz: wr.z as f64,
+                qw: wr.w as f64,
+            };
+            if let Some(vp) = self.viewports.get_mut(&vp_key) {
+                vp.config.camera_pose = world_pose;
+                if s.hfov > 0.01 && s.hfov < 3.13 {
+                    vp.config.hfov = s.hfov;
+                }
+                if s.near_clip > 0.0 {
+                    vp.config.near_clip = s.near_clip;
+                }
+                if s.far_clip > s.near_clip {
+                    vp.config.far_clip = s.far_clip;
+                }
+                vp.config.visibility_mask = s.visibility_mask;
+                vp.config.is_orthographic = s.is_orthographic;
+
+                if let Ok(mut tf) = transform_q.get_mut(vp.cam_entity) {
+                    *tf = gz_pose_to_bevy_camera_transform(&world_pose);
+                }
+                if let Ok((_, mut proj, mut layers)) = cam_q.get_mut(vp.cam_entity) {
+                    *proj = make_camera_projection(
+                        vp.width,
+                        vp.height,
+                        vp.config.hfov,
+                        vp.config.near_clip,
+                        vp.config.far_clip,
+                        vp.config.is_orthographic,
+                    );
+                    *layers = visibility_mask_to_render_layers(vp.config.visibility_mask);
+                }
+            }
+        }
+
+        // Check if existing sensor has same kind & dims -> update in place
+        let same_in_place = self
+            .namespaces
+            .get(ns_prefix)
+            .and_then(|ns| ns.sensors.get(&s.sensor_id))
+            .is_some_and(|ex| {
+                ex.spec.kind == s.kind
+                    && ex.spec.width == s.width
+                    && ex.spec.height == s.height
+                    && ex.spec.h_count == s.h_count
+                    && ex.spec.v_count == s.v_count
+            });
+
+        if same_in_place {
+            let cam_ent_opt = self
+                .namespaces
+                .get_mut(ns_prefix)
+                .and_then(|ns| ns.sensors.get_mut(&s.sensor_id))
+                .map(|ex| {
+                    ex.spec = s.clone();
+                    ex.cam_entity
+                })
+                .flatten();
+            if let Some(cam_ent) = cam_ent_opt {
+                let (wp, wr) = self.sensor_world_pose_gz(ns_prefix, s);
+                let pose = Pose3d {
+                    px: wp.x as f64,
+                    py: wp.y as f64,
+                    pz: wp.z as f64,
+                    qx: wr.x as f64,
+                    qy: wr.y as f64,
+                    qz: wr.z as f64,
+                    qw: wr.w as f64,
+                };
+                if let Ok(mut tf) = transform_q.get_mut(cam_ent) {
+                    *tf = gz_pose_to_bevy_camera_transform(&pose);
+                }
+                if let Ok((_, mut proj, mut layers)) = cam_q.get_mut(cam_ent) {
+                    let near = if s.near_clip > 0.0 { s.near_clip } else { 0.05 };
+                    let far = if s.far_clip > near { s.far_clip } else { 100.0 };
+                    *proj = make_camera_projection(
+                        s.width.max(1),
+                        s.height.max(1),
+                        s.hfov,
+                        near,
+                        far,
+                        s.is_orthographic,
+                    );
+                    *layers = visibility_mask_to_render_layers(s.visibility_mask);
+                }
+            }
+            return;
+        }
+
+        // Remove old sensor if present
+        if let Some(ns) = self.namespaces.get_mut(ns_prefix) {
+            if let Some(old) = ns.sensors.remove(&s.sensor_id) {
+                if let Some(ce) = old.cam_entity {
+                    if let Ok(mut e) = commands.get_entity(ce) {
+                        e.despawn();
+                    }
+                }
+            }
+        }
+
+        let mut cam_entity = None;
+        let mut color_image = None;
+        let mut near_plane = 0.05f32;
+
+        // Raster camera sensors (Camera, DepthCamera, RgbdCamera, WideAngleCamera)
+        if !s.is_viewport
+            && matches!(
+                s.kind,
+                SensorKind::Camera
+                    | SensorKind::DepthCamera
+                    | SensorKind::RgbdCamera
+                    | SensorKind::WideAngleCamera
+            )
+        {
+            let w = s.width.max(1);
+            let h = s.height.max(1);
+            let depth_near = if s.depth_near > 0.0 {
+                s.depth_near as f32
+            } else {
+                (s.near_clip as f32).max(1e-3)
+            };
+            near_plane = if matches!(s.kind, SensorKind::DepthCamera | SensorKind::RgbdCamera) {
+                (depth_near * 0.1).clamp(0.002, 0.05)
+            } else {
+                (s.near_clip as f32).clamp(0.002, 10.0)
+            };
+            let far_plane = (s.far_clip as f32).max(near_plane + 1.0) * 1.1;
+            let color_h = create_rgba_render_image(images, w, h);
+            let (wp, wr) = self.sensor_world_pose_gz(ns_prefix, s);
+            let pose = Pose3d {
+                px: wp.x as f64,
+                py: wp.y as f64,
+                pz: wp.z as f64,
+                qx: wr.x as f64,
+                qy: wr.y as f64,
+                qz: wr.z as f64,
+                qw: wr.w as f64,
+            };
+            let order = self.next_cam_order;
+            self.next_cam_order -= 1;
+
+            let proj = make_camera_projection(
+                w,
+                h,
+                s.hfov,
+                near_plane as f64,
+                far_plane as f64,
+                s.is_orthographic,
+            );
+            let mut ec = commands.spawn((
+                V2SensorCamera {
+                    sensor_id: s.sensor_id,
+                },
+                Camera3d {
+                    depth_texture_usages: (TextureUsages::RENDER_ATTACHMENT
+                        | TextureUsages::TEXTURE_BINDING)
+                        .into(),
+                    ..default()
+                },
+                Camera {
+                    order,
+                    is_active: false,
+                    ..default()
+                },
+                RenderTarget::Image(ImageRenderTarget::from(color_h.clone())),
+                proj,
+                gz_pose_to_bevy_camera_transform(&pose),
+                visibility_mask_to_render_layers(s.visibility_mask),
+            ));
+            apply_v2_camera_quality(&mut ec, quality, false, None, None);
+            cam_entity = Some(ec.id());
+            color_image = Some(color_h);
+        }
+
+        if let Some(ns) = self.namespaces.get_mut(ns_prefix) {
+            ns.sensors.insert(
+                s.sensor_id,
+                SensorRecord {
+                    spec: s.clone(),
+                    cam_entity,
+                    color_image,
+                    color_target_active: true,
+                    near_plane,
+                    synced_quality_ver: self.quality_sync_ver,
+                },
+            );
+        }
+    }
+
+    fn upsert_dynamic_geom(
+        &mut self,
+        ns_prefix: &str,
+        g: &DynamicGeometryUpsert,
+        world_root: Entity,
+        commands: &mut Commands,
+        meshes: &mut Assets<Mesh>,
+        materials: &mut Assets<StandardMaterial>,
+    ) {
+        if g.geom_id == 0 {
+            return;
+        }
+        let parent_ent = self.resolve_parent_entity(ns_prefix, g.parent_visual_id, world_root);
+        let parent_vis_mask = if g.parent_visual_id != 0 {
+            self.namespaces
+                .get(ns_prefix)
+                .and_then(|ns| ns.nodes.get(&g.parent_visual_id))
+                .map(|r| r.spec.visibility_flags)
+                .unwrap_or(GZ_VISIBILITY_GUI)
+        } else if ns_prefix != "world" {
+            GZ_VISIBILITY_GUI
+        } else {
+            0xFFFF_FFFF
+        };
+
+        let Some(new_mesh) = build_dynamic_geom_mesh(g) else {
+            // Empty geometry -> remove if it existed
+            if let Some(ns) = self.namespaces.get_mut(ns_prefix) {
+                if let Some(old) = ns.dynamic_geoms.remove(&g.geom_id) {
+                    if let Ok(mut e) = commands.get_entity(old.entity) {
+                        e.despawn();
+                    }
+                }
+            }
+            return;
+        };
+
+        let has_vertex_colors = !g.colors.is_empty();
+        let mat = if g.material_id != 0 {
+            if let Some(h) = self.resolve_material_handle(ns_prefix, g.material_id) {
+                let mut m = materials.get(&h).cloned().unwrap_or_default();
+                m.unlit = true;
+                m.double_sided = true;
+                m.cull_mode = None;
+                if has_vertex_colors {
+                    m.base_color = Color::WHITE;
+                }
+                m
+            } else {
+                StandardMaterial {
+                    base_color: Color::WHITE,
+                    unlit: true,
+                    double_sided: true,
+                    cull_mode: None,
+                    alpha_mode: AlphaMode::Blend,
+                    ..default()
+                }
+            }
+        } else {
+            StandardMaterial {
+                base_color: Color::WHITE,
+                unlit: true,
+                double_sided: true,
+                cull_mode: None,
+                alpha_mode: AlphaMode::Blend,
+                ..default()
+            }
+        };
+
+        if let Some(ns) = self.namespaces.get_mut(ns_prefix) {
+            if let Some(old) = ns.dynamic_geoms.remove(&g.geom_id) {
+                if let Ok(mut e) = commands.get_entity(old.entity) {
+                    e.despawn();
+                }
+            }
+        }
+
+        let mesh_handle = meshes.add(new_mesh);
+        let mat_handle = materials.add(mat);
+        let ent = commands
+            .spawn((
+                Mesh3d(mesh_handle.clone()),
+                MeshMaterial3d(mat_handle.clone()),
+                Transform::IDENTITY,
+                visibility_mask_to_render_layers(parent_vis_mask),
+                NotShadowCaster,
+                NotShadowReceiver,
+                ChildOf(parent_ent),
+            ))
+            .id();
+
+        if let Some(ns) = self.namespaces.get_mut(ns_prefix) {
+            ns.dynamic_geoms.insert(
+                g.geom_id,
+                DynamicGeomRecord {
+                    spec: g.clone(),
+                    entity: ent,
+                    mesh_handle,
+                    mat_handle,
+                },
+            );
+        }
+    }
+
+    fn apply_visual_flags(
+        &mut self,
+        ns_prefix: &str,
+        f: &VisualFlagsUpdate,
+        commands: &mut Commands,
+        materials: &mut Assets<StandardMaterial>,
+        vis_q: &mut Query<&mut Visibility>,
+        meta_q: &mut Query<&mut V2VisualMeta>,
+    ) {
+        if f.mask_bits == 0 {
+            return;
+        }
+
+        // Resolve target (ns_prefix, node_id) pairs matching RemoteOgre2Server semantics:
+        // entity_id first (sender ns then "world"), then fallback to visual_id.
+        let mut targets: Vec<(String, u64)> = Vec::new();
+        if f.entity_id != 0 {
+            if let Some(ns) = self.namespaces.get(ns_prefix) {
+                if let Some(ids) = ns.entity_to_nodes.get(&f.entity_id) {
+                    for &nid in ids {
+                        targets.push((ns_prefix.to_string(), nid));
+                    }
+                }
+            }
+            if targets.is_empty() && ns_prefix != "world" {
+                if let Some(world) = self.namespaces.get("world") {
+                    if let Some(ids) = world.entity_to_nodes.get(&f.entity_id) {
+                        for &nid in ids {
+                            targets.push(("world".to_string(), nid));
+                        }
+                    }
+                }
+            }
+        }
+        if targets.is_empty() && f.visual_id != 0 {
+            if self
+                .namespaces
+                .get(ns_prefix)
+                .is_some_and(|ns| ns.nodes.contains_key(&f.visual_id))
+            {
+                targets.push((ns_prefix.to_string(), f.visual_id));
+            } else if ns_prefix != "world"
+                && self
+                    .namespaces
+                    .get("world")
+                    .is_some_and(|w| w.nodes.contains_key(&f.visual_id))
+            {
+                targets.push(("world".to_string(), f.visual_id));
+            }
+        }
+
+        let new_mat_handle = if (f.mask_bits & VISUAL_FLAG_MATERIAL) != 0 && f.material_id != 0 {
+            self.resolve_material_handle(ns_prefix, f.material_id)
+        } else {
+            None
+        };
+
+        for (tns, nid) in targets {
+            let Some(rec) = self
+                .namespaces
+                .get_mut(&tns)
+                .and_then(|ns| ns.nodes.get_mut(&nid))
+            else {
+                continue;
+            };
+            if (f.mask_bits & VISUAL_FLAG_VISIBILITY_MASK) != 0 {
+                rec.spec.visibility_flags = f.visibility_mask;
+            }
+            if (f.mask_bits & VISUAL_FLAG_VISIBLE) != 0 {
+                rec.spec.visible = f.visible;
+                if let Ok(mut v) = vis_q.get_mut(rec.entity) {
+                    *v = if f.visible {
+                        Visibility::Inherited
+                    } else {
+                        Visibility::Hidden
+                    };
+                }
+            }
+            if (f.mask_bits & VISUAL_FLAG_WIREFRAME) != 0 {
+                rec.spec.wireframe = f.wireframe;
+            }
+            if (f.mask_bits & VISUAL_FLAG_DEPTH_CHECK) != 0 {
+                rec.spec.depth_check_enabled = f.depth_check_enabled;
+            }
+            if (f.mask_bits & VISUAL_FLAG_TRANSPARENCY) != 0 {
+                rec.spec.transparency = f.transparency_override.clamp(0.0, 1.0);
+            }
+            if (f.mask_bits & VISUAL_FLAG_CAST_SHADOWS) != 0 {
+                rec.spec.cast_shadows = f.cast_shadows;
+            }
+            if let Some(ref mh) = new_mat_handle {
+                rec.spec.material_id = f.material_id;
+                rec.base_mat_handle = Some(mh.clone());
+                if let Some(mc) = rec.mesh_child {
+                    if !rec.is_gltf {
+                        let cloned = materials.get(mh).cloned().unwrap_or_default();
+                        let base_alpha = cloned.base_color.alpha();
+                        let orig_mode = cloned.alpha_mode;
+                        let h = materials.add(cloned);
+                        commands.entity(mc).insert((
+                            MeshMaterial3d(h),
+                            V2MeshOverrideState {
+                                base_alpha,
+                                orig_alpha_mode: orig_mode,
+                                applied_flags_version: 0,
+                                cloned_for_override: true,
+                            },
+                        ));
+                    }
+                }
+            }
+
+            rec.flags_version = rec.flags_version.wrapping_add(1);
+            let new_ver = rec.flags_version;
+            let update_meta = |m: &mut V2VisualMeta| {
+                m.visibility_mask = rec.spec.visibility_flags;
+                m.wireframe = rec.spec.wireframe;
+                m.depth_check_enabled = rec.spec.depth_check_enabled;
+                m.transparency = rec.spec.transparency;
+                m.cast_shadows = rec.spec.cast_shadows;
+                m.flags_version = new_ver;
+            };
+            if let Ok(mut m) = meta_q.get_mut(rec.entity) {
+                update_meta(&mut m);
+            }
+            if let Some(mc) = rec.mesh_child {
+                if let Ok(mut m) = meta_q.get_mut(mc) {
+                    update_meta(&mut m);
+                }
+            }
+        }
+    }
+
+    // ========================================================================
+    // RPC Handlers
+    // ========================================================================
+
+    fn handle_handshake(&mut self, data: &[u8], commands: &mut Commands) -> Vec<u8> {
+        let mut rep = HandshakeReply {
+            protocol_version: PROTOCOL_VERSION_V2,
+            accepted: 0,
+            capabilities_mask: self.capabilities_mask(),
+            supported_transports: TRANSPORT_SHM,
+            backend_name: "gz_bevy_renderer(v2)".to_string(),
+            ..Default::default()
+        };
+
+        let Some(req) = decode_handshake_request(data) else {
+            rep.error_message = "Malformed HandshakeRequest".into();
+            return encode_handshake_reply(&rep);
+        };
+        if req.protocol_version != PROTOCOL_VERSION_V2 {
+            rep.error_message = format!("Unsupported protocol version: {}", req.protocol_version);
+            return encode_handshake_reply(&rep);
+        }
+
+        let cid = self.next_client_id;
+        self.next_client_id += 1;
+
+        let ns_prefix = match req.role {
+            ClientRole::Authoritative => {
+                if self.authoritative_client_id != 0 {
+                    self.clear_namespace("world", commands);
+                    self.world_epoch += 1;
+                    self.world_latest_seq = 0;
+                }
+                self.authoritative_client_id = cid;
+                self.authoritative_present = true;
+                "world".to_string()
+            }
+            ClientRole::OverlayClient => format!("gui/{cid}"),
+            ClientRole::Standalone => {
+                if self.authoritative_present {
+                    format!("gui/{cid}")
+                } else {
+                    "world".to_string()
+                }
+            }
+        };
+
+        self.clients.insert(
+            cid,
+            ClientSession {
+                client_id: cid,
+                role: req.role,
+                namespace_prefix: ns_prefix.clone(),
+                client_name: req.client_name,
+                asset_root_uris: req.asset_root_uris,
+                last_activity: Instant::now(),
+                last_seq: 0,
+                last_epoch: self.world_epoch,
+            },
+        );
+        self.namespaces
+            .entry(ns_prefix.clone())
+            .or_insert_with(|| NamespaceState {
+                prefix: ns_prefix.clone(),
+                ..Default::default()
+            });
+
+        rep.accepted = 1;
+        rep.authoritative_present = if self.authoritative_present { 1 } else { 0 };
+        rep.client_id = cid;
+        rep.world_epoch = self.world_epoch;
+
+        if self.cfg.verbose {
+            info!(
+                "[bevy-v2] Handshake accepted: client_id={} role={:?} ns='{}' auth_present={} epoch={}",
+                cid, req.role, ns_prefix, rep.authoritative_present, rep.world_epoch
+            );
+        }
+        encode_handshake_reply(&rep)
+    }
+
+    fn handle_snapshot(&mut self, data: &[u8]) -> Vec<Vec<u8>> {
+        if let Some(req) = decode_snapshot_request(data) {
+            self.touch_client(req.client_id);
+        }
+        const MAX_ITEMS_PER_CHUNK: usize = 64;
+        let mut chunks: Vec<SnapshotChunk> = Vec::new();
+        let make_chunk = |is_first: bool, epoch: u64, seq: u64| SnapshotChunk {
+            world_epoch: epoch,
+            chunk_index: 0,
+            total_chunks: 1,
+            batch: SceneDeltaBatch {
+                namespace_prefix: "world".into(),
+                world_epoch: epoch,
+                seq,
+                clear_namespace: is_first,
+                ..Default::default()
+            },
+        };
+        let item_count = |b: &SceneDeltaBatch| {
+            b.materials.len()
+                + b.nodes.len()
+                + b.lights.len()
+                + b.sensors.len()
+                + b.dynamic_geoms.len()
+        };
+
+        chunks.push(make_chunk(true, self.world_epoch, self.world_latest_seq));
+        if self.has_world_scene_config {
+            chunks[0].batch.has_scene_config = true;
+            chunks[0].batch.scene_config = self.last_world_scene_config.clone();
+        }
+
+        if let Some(world) = self.namespaces.get("world") {
+            for rec in world.materials.values() {
+                if item_count(&chunks.last().unwrap().batch) >= MAX_ITEMS_PER_CHUNK {
+                    chunks.push(make_chunk(false, self.world_epoch, self.world_latest_seq));
+                }
+                chunks.last_mut().unwrap().batch.materials.push(rec.spec.clone());
+            }
+            for rec in world.nodes.values() {
+                if item_count(&chunks.last().unwrap().batch) >= MAX_ITEMS_PER_CHUNK {
+                    chunks.push(make_chunk(false, self.world_epoch, self.world_latest_seq));
+                }
+                chunks.last_mut().unwrap().batch.nodes.push(rec.spec.clone());
+            }
+            for rec in world.lights.values() {
+                if item_count(&chunks.last().unwrap().batch) >= MAX_ITEMS_PER_CHUNK {
+                    chunks.push(make_chunk(false, self.world_epoch, self.world_latest_seq));
+                }
+                chunks.last_mut().unwrap().batch.lights.push(rec.spec.clone());
+            }
+            for rec in world.sensors.values() {
+                if item_count(&chunks.last().unwrap().batch) >= MAX_ITEMS_PER_CHUNK {
+                    chunks.push(make_chunk(false, self.world_epoch, self.world_latest_seq));
+                }
+                chunks.last_mut().unwrap().batch.sensors.push(rec.spec.clone());
+            }
+            for rec in world.dynamic_geoms.values() {
+                if item_count(&chunks.last().unwrap().batch) >= MAX_ITEMS_PER_CHUNK {
+                    chunks.push(make_chunk(false, self.world_epoch, self.world_latest_seq));
+                }
+                chunks.last_mut().unwrap().batch.dynamic_geoms.push(rec.spec.clone());
+            }
+        }
+
+        let total = chunks.len() as u32;
+        chunks
+            .into_iter()
+            .enumerate()
+            .map(|(i, mut c)| {
+                c.chunk_index = i as u32;
+                c.total_chunks = total;
+                encode_snapshot_chunk(&c)
+            })
+            .collect()
+    }
+
+    fn handle_scene_meta(&mut self, data: &[u8]) -> Vec<u8> {
+        if let Some(req) = decode_scene_meta_request(data) {
+            self.touch_client(req.client_id);
+        }
+        let mut rep = SceneMetaReply {
+            world_epoch: self.world_epoch,
+            latest_seq: self.world_latest_seq,
+            authoritative_present: if self.authoritative_present { 1 } else { 0 },
+            entries: Vec::new(),
+        };
+
+        let node_ids: Vec<u64> = self
+            .namespaces
+            .get("world")
+            .map(|w| w.nodes.keys().copied().collect())
+            .unwrap_or_default();
+        for nid in node_ids {
+            let Some(rec) = self
+                .namespaces
+                .get("world")
+                .and_then(|w| w.nodes.get(&nid))
+            else {
+                continue;
+            };
+            let (wp, wr, _) = self.compute_world_pose_gz("world", nid);
+            let (aabb_min, aabb_max) = self
+                .compute_node_world_aabb_gz("world", nid)
+                .unwrap_or((Vec3::ZERO, Vec3::ZERO));
+            rep.entries.push(SceneMetaEntry {
+                entity_id: rec.spec.entity_id,
+                visual_id: rec.spec.node_id,
+                parent_id: rec.spec.parent_id,
+                name: rec.spec.name.clone(),
+                world_pose: Pose3d {
+                    px: wp.x as f64,
+                    py: wp.y as f64,
+                    pz: wp.z as f64,
+                    qx: wr.x as f64,
+                    qy: wr.y as f64,
+                    qz: wr.z as f64,
+                    qw: wr.w as f64,
+                },
+                aabb_min: Vec3d {
+                    x: aabb_min.x as f64,
+                    y: aabb_min.y as f64,
+                    z: aabb_min.z as f64,
+                },
+                aabb_max: Vec3d {
+                    x: aabb_max.x as f64,
+                    y: aabb_max.y as f64,
+                    z: aabb_max.z as f64,
+                },
+                is_visual: rec.spec.is_visual,
+                is_light: false,
+            });
+        }
+
+        if let Some(world) = self.namespaces.get("world") {
+            for rec in world.lights.values() {
+                let (lp, lr) = pose3d_to_gz_pos_rot(&rec.spec.local_pose);
+                let (wp, wr) = if rec.spec.parent_id != 0 {
+                    let (pp, pr, ps) = self.compute_world_pose_gz("world", rec.spec.parent_id);
+                    (pp + pr * (ps * lp), (pr * lr).normalize())
+                } else {
+                    (lp, lr)
+                };
+                rep.entries.push(SceneMetaEntry {
+                    entity_id: 0,
+                    visual_id: rec.spec.light_id,
+                    parent_id: rec.spec.parent_id,
+                    name: rec.spec.name.clone(),
+                    world_pose: Pose3d {
+                        px: wp.x as f64,
+                        py: wp.y as f64,
+                        pz: wp.z as f64,
+                        qx: wr.x as f64,
+                        qy: wr.y as f64,
+                        qz: wr.z as f64,
+                        qw: wr.w as f64,
+                    },
+                    aabb_min: Vec3d::default(),
+                    aabb_max: Vec3d::default(),
+                    is_visual: false,
+                    is_light: true,
+                });
+            }
+        }
+        encode_scene_meta_reply(&rep)
+    }
+
+    fn handle_asset_blob(&self, data: &[u8]) -> Vec<u8> {
+        let mut rep = AssetBlobReply::default();
+        let Some(req) = decode_asset_blob_request(data) else {
+            return encode_asset_blob_reply(&rep);
+        };
+        rep.asset_id = req.asset_id;
+        let mut all_roots = Vec::new();
+        for cs in self.clients.values() {
+            all_roots.extend(cs.asset_root_uris.iter().cloned());
+        }
+        if let Some(resolved) = resolve_asset_uri(&req.uri, &all_roots) {
+            if let Ok(meta) = fs::metadata(&resolved) {
+                if meta.is_file() && meta.len() > 0 && meta.len() <= 128 * 1024 * 1024 {
+                    if let Ok(bytes) = fs::read(&resolved) {
+                        rep.found = 1;
+                        rep.kind = guess_asset_kind(&resolved);
+                        rep.extension = Path::new(&resolved)
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .map(|e| format!(".{e}"))
+                            .unwrap_or_default();
+                        rep.data = bytes;
+                    }
+                }
+            }
+        }
+        encode_asset_blob_reply(&rep)
+    }
+
+    fn handle_ray_pick(
+        &mut self,
+        data: &[u8],
+        geometry_version: u64,
+        meshes: &Assets<Mesh>,
+        mesh_snaps: &[MeshInstanceSnap],
+    ) -> Vec<u8> {
+        let Some(req) = decode_ray_pick_request(data) else {
+            return encode_ray_pick_reply(&RayPickReply::default());
+        };
+        self.touch_client(req.client_id);
+
+        let (origin_gz, dir_gz) = if req.use_explicit_ray {
+            let o = Vec3::new(
+                req.ray_origin.x as f32,
+                req.ray_origin.y as f32,
+                req.ray_origin.z as f32,
+            );
+            let d = Vec3::new(
+                req.ray_dir.x as f32,
+                req.ray_dir.y as f32,
+                req.ray_dir.z as f32,
+            )
+            .normalize_or(Vec3::X);
+            (o, d)
+        } else {
+            let Some((cam_pose, hfov, w, h, ortho)) =
+                self.find_camera_for_pick(req.client_id, req.camera_id)
+            else {
+                return encode_ray_pick_reply(&RayPickReply::default());
+            };
+            camera_uv_to_gz_ray(&cam_pose, hfov, w, h, req.u, req.v, ortho)
+        };
+
+        self.bvh.rebuild_tlas_if_needed(geometry_version, meshes, mesh_snaps);
+        let mut best = self.bvh.raycast_pick_gz(origin_gz, dir_gz, req.visibility_mask);
+
+        // AABB fallback for nodes whose meshes have not loaded yet (or before PostUpdate)
+        let inv_dir_gz = cpu_safe_inv_dir(dir_gz);
+        let mut best_t = best.as_ref().map(|r| r.distance as f32).unwrap_or(f32::INFINITY);
+
+        let ns_names: Vec<String> = self.namespaces.keys().cloned().collect();
+        for ns_name in ns_names {
+            let node_ids: Vec<u64> = self
+                .namespaces
+                .get(&ns_name)
+                .map(|ns| ns.nodes.keys().copied().collect())
+                .unwrap_or_default();
+            for nid in node_ids {
+                let Some(rec) = self
+                    .namespaces
+                    .get(&ns_name)
+                    .and_then(|ns| ns.nodes.get(&nid))
+                else {
+                    continue;
+                };
+                if !rec.spec.visible
+                    || (rec.spec.visibility_flags & req.visibility_mask) == 0
+                    || rec.spec.geom_kind == GeometryKind::None
+                {
+                    continue;
+                }
+                // Skip if BVH already contains this node (mesh hit is more accurate than AABB)
+                if self
+                    .bvh
+                    .tlas_cpu_instances
+                    .iter()
+                    .any(|inst| inst.visual_id == nid)
+                {
+                    continue;
+                }
+                if let Some((bmin, bmax)) = self.compute_node_world_aabb_gz(&ns_name, nid) {
+                    let t = cpu_hit_aabb(origin_gz, inv_dir_gz, bmin, bmax, best_t);
+                    if t < best_t {
+                        best_t = t;
+                        let hp = origin_gz + dir_gz * t;
+                        let n = (-dir_gz).normalize_or(Vec3::Z);
+                        best = Some(RayPickReply {
+                            hit: 1,
+                            entity_id: rec.spec.entity_id,
+                            visual_id: rec.spec.node_id,
+                            hit_pos: [hp.x as f64, hp.y as f64, hp.z as f64],
+                            hit_normal: [n.x as f64, n.y as f64, n.z as f64],
+                            distance: t as f64,
+                            visual_name: rec.spec.name.clone(),
+                        });
+                    }
+                }
+            }
+        }
+
+        // Walk up parent chain if hit visual has entity_id == 0
+        if let Some(ref mut rep) = best {
+            if rep.entity_id == 0 && rep.visual_id != 0 {
+                'outer: for ns in self.namespaces.values() {
+                    let mut cur = rep.visual_id;
+                    for _ in 0..32 {
+                        let Some(rec) = ns.nodes.get(&cur) else { break };
+                        if rec.spec.entity_id != 0 {
+                            rep.entity_id = rec.spec.entity_id;
+                            break 'outer;
+                        }
+                        if rec.spec.parent_id == 0 {
+                            break;
+                        }
+                        cur = rec.spec.parent_id;
+                    }
+                }
+            }
+        }
+
+        encode_ray_pick_reply(&best.unwrap_or_default())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_viewport_config(
+        &mut self,
+        data: &[u8],
+        reply_tx: Sender<Vec<Vec<u8>>>,
+        commands: &mut Commands,
+        images: &mut Assets<Image>,
+        quality: &QualityState,
+        transform_q: &mut Query<&mut Transform, Without<MainViewportCamera>>,
+        cam_q: &mut Query<(&mut Camera, &mut Projection, &mut RenderLayers), Without<MainViewportCamera>>,
+    ) {
+        let mut rep = ViewportConfigReply {
+            ok: 0,
+            ..Default::default()
+        };
+        let Some(cfg) = decode_viewport_config(data) else {
+            rep.error_message = "Malformed ViewportConfig".into();
+            let _ = reply_tx.send(vec![encode_viewport_config_reply(&rep)]);
+            return;
+        };
+        self.touch_client(cfg.client_id);
+        let w = cfg.width.clamp(16, 4096);
+        let h = cfg.height.clamp(16, 4096);
+        let pix_fmt = match ShmPixelFormat::from_u32(cfg.pixel_format) {
+            ShmPixelFormat::Bgra8Srgb => ShmPixelFormat::Bgra8Srgb,
+            _ => ShmPixelFormat::Rgba8Srgb,
+        };
+        let key = ViewportKey {
+            client_id: cfg.client_id,
+            camera_id: cfg.camera_id,
+        };
+        let ns_prefix = self
+            .clients
+            .get(&cfg.client_id)
+            .map(|c| c.namespace_prefix.clone())
+            .unwrap_or_else(|| format!("gui/{}", cfg.client_id));
+
+        let exp_override = find_prop(&cfg.properties, props::EXPOSURE_EV).and_then(|kv| kv.as_f32());
+        let tm_override = find_prop(&cfg.properties, props::TONEMAPPER)
+            .and_then(|kv| kv.as_str())
+            .map(|s| s.to_string());
+
+        let need_new_ring = match self.viewports.get(&key) {
+            None => true,
+            Some(vp) => vp.width != w || vp.height != h || vp.pixel_format != pix_fmt,
+        };
+
+        let next_gen = self
+            .viewports
+            .get(&key)
+            .map(|vp| if need_new_ring { vp.generation + 1 } else { vp.generation })
+            .unwrap_or(1);
+
+        if let Some(vp) = self.viewports.get_mut(&key) {
+            if need_new_ring {
+                let shm_name = make_client_shm_viewport_name(
+                    &self.cfg.session,
+                    cfg.client_id,
+                    cfg.camera_id,
+                    next_gen,
+                );
+                let mut new_writer = ShmViewportWriter::new();
+                if !new_writer.create(&shm_name, w, h, pix_fmt, next_gen) {
+                    rep.error_message = format!("Failed to create SHM ring: {shm_name}");
+                    let _ = reply_tx.send(vec![encode_viewport_config_reply(&rep)]);
+                    return;
+                }
+                let new_color = create_rgba_render_image(images, w, h);
+                commands
+                    .entity(vp.cam_entity)
+                    .insert(RenderTarget::Image(ImageRenderTarget::from(new_color.clone())));
+                vp.color_image = new_color;
+                // Swap writer cleanly inside the Arc<Mutex<_>>
+                if let Ok(mut guard) = vp.shm_writer.lock() {
+                    *guard = new_writer;
+                }
+                vp.generation = next_gen;
+                vp.width = w;
+                vp.height = h;
+                vp.pixel_format = pix_fmt;
+            }
+            vp.config = cfg.clone();
+            vp.config.width = w;
+            vp.config.height = h;
+            vp.active = cfg.active;
+            vp.exposure_override = exp_override;
+            vp.tonemapper_override = tm_override.clone();
+
+            if let Ok(mut tf) = transform_q.get_mut(vp.cam_entity) {
+                *tf = gz_pose_to_bevy_camera_transform(&cfg.camera_pose);
+            }
+            if let Ok((_, mut proj, mut layers)) = cam_q.get_mut(vp.cam_entity) {
+                *proj = make_camera_projection(
+                    w,
+                    h,
+                    cfg.hfov,
+                    cfg.near_clip,
+                    cfg.far_clip,
+                    cfg.is_orthographic,
+                );
+                *layers = visibility_mask_to_render_layers(cfg.visibility_mask);
+            }
+            if exp_override.is_some() || tm_override.is_some() {
+                let mut ec = commands.entity(vp.cam_entity);
+                apply_v2_camera_quality(&mut ec, quality, true, exp_override, tm_override.as_deref());
+            }
+        } else {
+            let shm_name = make_client_shm_viewport_name(
+                &self.cfg.session,
+                cfg.client_id,
+                cfg.camera_id,
+                next_gen,
+            );
+            let mut writer = ShmViewportWriter::new();
+            if !writer.create(&shm_name, w, h, pix_fmt, next_gen) {
+                rep.error_message = format!("Failed to create SHM ring: {shm_name}");
+                let _ = reply_tx.send(vec![encode_viewport_config_reply(&rep)]);
+                return;
+            }
+            let color_image = create_rgba_render_image(images, w, h);
+            let proj = make_camera_projection(
+                w,
+                h,
+                cfg.hfov,
+                cfg.near_clip,
+                cfg.far_clip,
+                cfg.is_orthographic,
+            );
+            let order = self.next_cam_order;
+            self.next_cam_order -= 1;
+
+            let mut ec = commands.spawn((
+                V2ViewportCamera {
+                    client_id: cfg.client_id,
+                    camera_id: cfg.camera_id,
+                },
+                Camera3d::default(),
+                ScreenSpaceTransmission {
+                    steps: 1,
+                    quality: ScreenSpaceTransmissionQuality::High,
+                },
+                Camera {
+                    order,
+                    is_active: cfg.active,
+                    ..default()
+                },
+                RenderTarget::Image(ImageRenderTarget::from(color_image.clone())),
+                proj,
+                gz_pose_to_bevy_camera_transform(&cfg.camera_pose),
+                visibility_mask_to_render_layers(cfg.visibility_mask),
+            ));
+            apply_v2_camera_quality(&mut ec, quality, true, exp_override, tm_override.as_deref());
+            let cam_entity = ec.id();
+
+            let notify_pub = self.transport.as_ref().and_then(|tr| {
+                tr.session
+                    .declare_publisher_ex(
+                        &topics::viewport_notify_pub(&self.cfg.session, cfg.camera_id),
+                        false,
+                    )
+                    .map(Arc::new)
+            });
+
+            if self.cfg.verbose {
+                info!(
+                    "[bevy-v2] Created SHM viewport ring '{}' {}x{} gen={} (client={}, cam={})",
+                    writer.shm_name(),
+                    w,
+                    h,
+                    next_gen,
+                    cfg.client_id,
+                    cfg.camera_id
+                );
+            }
+
+            let mut cfg_norm = cfg.clone();
+            cfg_norm.width = w;
+            cfg_norm.height = h;
+            self.viewports.insert(
+                key,
+                ViewportState {
+                    client_id: cfg.client_id,
+                    camera_id: cfg.camera_id,
+                    namespace_prefix: ns_prefix,
+                    cam_entity,
+                    color_image,
+                    shm_writer: Arc::new(Mutex::new(writer)),
+                    notify_pub,
+                    generation: next_gen,
+                    frame_id: Arc::new(AtomicU64::new(0)),
+                    width: w,
+                    height: h,
+                    pixel_format: pix_fmt,
+                    config: cfg_norm,
+                    active: cfg.active,
+                    exposure_override: exp_override,
+                    tonemapper_override: tm_override,
+                    synced_quality_ver: self.quality_sync_ver,
+                    fps_state: Arc::new(Mutex::new(ViewportFpsState::default())),
+                    pending_config_reply: None,
+                },
+            );
+        }
+
+        let vp = self.viewports.get_mut(&key).unwrap();
+        let actual_shm_name = vp
+            .shm_writer
+            .lock()
+            .map(|w| w.shm_name().to_string())
+            .unwrap_or_default();
+
+        let ok_reply = ViewportConfigReply {
+            ok: 1,
+            camera_id: vp.camera_id,
+            generation: vp.generation,
+            width: vp.width,
+            height: vp.height,
+            pixel_format: vp.pixel_format as u32,
+            active_transport: TRANSPORT_SHM,
+            shm_name: actual_shm_name,
+            error_message: String::new(),
+        };
+
+        if vp.active {
+            // Hold reply until RenderApp renders & writes the first frame into the new SHM ring!
+            if let Some((old_tx, old_rep)) = vp.pending_config_reply.replace((reply_tx, ok_reply)) {
+                let _ = old_tx.send(vec![encode_viewport_config_reply(&old_rep)]);
+            }
+        } else {
+            let _ = reply_tx.send(vec![encode_viewport_config_reply(&ok_reply)]);
+        }
+    }
+
+    fn execute_compute_sensor(
+        &mut self,
+        spec: &SensorUpsert,
+        trig: &SensorTriggerItem,
+        gpu_handles: &V2SharedGpuHandles,
+    ) -> SensorResultItem {
+        let t0 = Instant::now();
+        let out_mask = if trig.output_mask != 0 {
+            trig.output_mask
+        } else {
+            spec.output_mask
+        };
+        let (origin, bx, by, bz) = gz_pose_to_bevy_basis(&trig.world_pose);
+
+        let mut res = SensorResultItem {
+            sensor_id: spec.sensor_id,
+            kind: spec.kind,
+            ..Default::default()
+        };
+
+        match spec.kind {
+            SensorKind::GpuRays => {
+                let range_min = if spec.range_min > 0.0 {
+                    spec.range_min as f32
+                } else {
+                    (spec.near_clip as f32).max(1e-3)
+                };
+                let range_max = if spec.range_max > range_min as f64 {
+                    spec.range_max as f32
+                } else {
+                    (spec.far_clip as f32).max(range_min + 0.1)
+                };
+
+                let (params, rt_entries, out_w, out_h) =
+                    if spec.has_ray_table && spec.ray_table.ray_count > 0 {
+                        let rc = spec.ray_table.ray_count;
+                        let mut entries = Vec::with_capacity(rc as usize);
+                        let has_origins = spec.ray_table.ray_origins.len() >= (rc as usize) * 3;
+                        let has_times =
+                            spec.ray_table.ray_time_offsets_ns.len() >= rc as usize;
+                        for idx in 0..(rc as usize) {
+                            let dir_local = if idx * 3 + 2 < spec.ray_table.ray_dirs.len() {
+                                [
+                                    spec.ray_table.ray_dirs[idx * 3],
+                                    spec.ray_table.ray_dirs[idx * 3 + 1],
+                                    spec.ray_table.ray_dirs[idx * 3 + 2],
+                                ]
+                            } else {
+                                [1.0, 0.0, 0.0]
+                            };
+                            let origin_local = if has_origins {
+                                [
+                                    spec.ray_table.ray_origins[idx * 3],
+                                    spec.ray_table.ray_origins[idx * 3 + 1],
+                                    spec.ray_table.ray_origins[idx * 3 + 2],
+                                ]
+                            } else {
+                                [0.0, 0.0, 0.0]
+                            };
+                            let time_offset_s = if has_times {
+                                (spec.ray_table.ray_time_offsets_ns[idx] as f64 * 1e-9) as f32
+                            } else {
+                                0.0
+                            };
+                            entries.push(V2RayTableEntry {
+                                origin_local,
+                                time_offset_s,
+                                dir_local,
+                                _pad: 0.0,
+                            });
+                        }
+                        let (ow, oh) = if spec.h_count > 0
+                            && spec.v_count > 0
+                            && spec.h_count.saturating_mul(spec.v_count) == rc
+                        {
+                            (spec.h_count, spec.v_count)
+                        } else {
+                            (rc, 1)
+                        };
+                        let p = V2TraceParams {
+                            origin: origin.to_array(),
+                            range_min,
+                            basis_x: bx.to_array(),
+                            range_max,
+                            basis_y: by.to_array(),
+                            h_min: 0.0,
+                            basis_z: bz.to_array(),
+                            h_step: 0.0,
+                            width: ow,
+                            height: oh,
+                            v_min: 0.0,
+                            v_step: 0.0,
+                            tlas_node_count: self.bvh.tlas_nodes.len() as u32,
+                            ray_count: rc,
+                            mode: 1,
+                            visibility_mask: spec.visibility_mask,
+                            tan_half_h: 0.0,
+                            tan_half_v: 0.0,
+                            ambient_temp: 0.0,
+                            seg_type: 0,
+                        };
+                        (p, entries, ow, oh)
+                    } else {
+                        let hc = if spec.h_count > 0 {
+                            spec.h_count
+                        } else {
+                            spec.width.max(1)
+                        };
+                        let vc = if spec.v_count > 0 {
+                            spec.v_count
+                        } else {
+                            spec.height.max(1)
+                        };
+                        let h_step = if hc > 1 {
+                            ((spec.h_angle_max - spec.h_angle_min) / (hc - 1) as f64) as f32
+                        } else {
+                            0.0
+                        };
+                        let v_step = if vc > 1 {
+                            ((spec.v_angle_max - spec.v_angle_min) / (vc - 1) as f64) as f32
+                        } else {
+                            0.0
+                        };
+                        let p = V2TraceParams {
+                            origin: origin.to_array(),
+                            range_min,
+                            basis_x: bx.to_array(),
+                            range_max,
+                            basis_y: by.to_array(),
+                            h_min: spec.h_angle_min as f32,
+                            basis_z: bz.to_array(),
+                            h_step,
+                            width: hc,
+                            height: vc,
+                            v_min: spec.v_angle_min as f32,
+                            v_step,
+                            tlas_node_count: self.bvh.tlas_nodes.len() as u32,
+                            ray_count: hc * vc,
+                            mode: 0,
+                            visibility_mask: spec.visibility_mask,
+                            tan_half_h: 0.0,
+                            tan_half_v: 0.0,
+                            ambient_temp: 0.0,
+                            seg_type: 0,
+                        };
+                        (p, Vec::new(), hc, vc)
+                    };
+
+                let hits = if let Some((dev, queue)) = gpu_handles.0.get() {
+                    self.rt_gpu
+                        .execute_raytrace(dev, queue, &self.bvh, &params, &rt_entries)
+                } else {
+                    self.bvh.trace_rays_cpu(&params, &rt_entries)
+                };
+
+                res.width = out_w;
+                res.height = out_h;
+                res.pixel_format = PF_FLOAT32_RGB;
+                res.depth_data = hits.iter().map(|h| h.distance).collect();
+                res.output_mask |= SENSOR_OUT_DEPTH;
+
+                if out_mask == 0 || (out_mask & SENSOR_OUT_INTENSITY) != 0 {
+                    res.intensity_data = hits.iter().map(|h| h.aux).collect();
+                    res.output_mask |= SENSOR_OUT_INTENSITY;
+                }
+                if (out_mask & SENSOR_OUT_RETURN_INDEX) != 0
+                    || (spec.has_ray_table && spec.ray_table.max_returns > 1)
+                {
+                    res.return_index_data = hits.iter().map(|h| h.return_index as u8).collect();
+                    res.output_mask |= SENSOR_OUT_RETURN_INDEX;
+                }
+                if (out_mask & SENSOR_OUT_SEMANTIC_ID) != 0 {
+                    res.semantic_id_data = hits.iter().map(|h| h.semantic_id).collect();
+                    res.output_mask |= SENSOR_OUT_SEMANTIC_ID;
+                }
+            }
+            SensorKind::ThermalCamera => {
+                let w = if trig.width > 0 { trig.width } else { spec.width }.max(1);
+                let h = if trig.height > 0 { trig.height } else { spec.height }.max(1);
+                let hfov = (spec.hfov as f32).clamp(0.05, 3.10);
+                let aspect = (w as f32) / (h as f32);
+                let tan_half_h = (hfov * 0.5).tan();
+                let tan_half_v = tan_half_h / aspect;
+                let near_c = if spec.near_clip > 0.0 {
+                    spec.near_clip as f32
+                } else {
+                    0.05
+                };
+                let far_c = if spec.far_clip > near_c as f64 {
+                    spec.far_clip as f32
+                } else {
+                    200.0
+                };
+                let amb_t = if spec.ambient_temp > 0.0 {
+                    spec.ambient_temp
+                } else {
+                    295.0
+                };
+                let resolution = if spec.thermal_resolution > 1e-6 {
+                    spec.thermal_resolution
+                } else {
+                    0.01
+                };
+
+                let params = V2TraceParams {
+                    origin: origin.to_array(),
+                    range_min: near_c,
+                    basis_x: bx.to_array(),
+                    range_max: far_c,
+                    basis_y: by.to_array(),
+                    h_min: 0.0,
+                    basis_z: bz.to_array(),
+                    h_step: 0.0,
+                    width: w,
+                    height: h,
+                    v_min: 0.0,
+                    v_step: 0.0,
+                    tlas_node_count: self.bvh.tlas_nodes.len() as u32,
+                    ray_count: w * h,
+                    mode: 2,
+                    visibility_mask: spec.visibility_mask,
+                    tan_half_h,
+                    tan_half_v,
+                    ambient_temp: amb_t,
+                    seg_type: 0,
+                };
+                let hits = if let Some((dev, queue)) = gpu_handles.0.get() {
+                    self.rt_gpu
+                        .execute_raytrace(dev, queue, &self.bvh, &params, &[])
+                } else {
+                    self.bvh.trace_rays_cpu(&params, &[])
+                };
+
+                let has_clamp =
+                    spec.thermal_max_temp > spec.thermal_min_temp && spec.thermal_max_temp > 0.0;
+                res.width = w;
+                res.height = h;
+                res.pixel_format = PF_L16;
+                res.thermal_data = hits
+                    .iter()
+                    .map(|hit| {
+                        let mut temp = hit.aux;
+                        if has_clamp {
+                            temp = temp.clamp(spec.thermal_min_temp, spec.thermal_max_temp);
+                        }
+                        (temp / resolution).round().clamp(0.0, 65535.0) as u16
+                    })
+                    .collect();
+                res.output_mask = SENSOR_OUT_THERMAL;
+            }
+            SensorKind::SegmentationCamera => {
+                let w = if trig.width > 0 { trig.width } else { spec.width }.max(1);
+                let h = if trig.height > 0 { trig.height } else { spec.height }.max(1);
+                let hfov = (spec.hfov as f32).clamp(0.05, 3.10);
+                let aspect = (w as f32) / (h as f32);
+                let tan_half_h = (hfov * 0.5).tan();
+                let tan_half_v = tan_half_h / aspect;
+                let near_c = if spec.near_clip > 0.0 {
+                    spec.near_clip as f32
+                } else {
+                    0.05
+                };
+                let far_c = if spec.far_clip > near_c as f64 {
+                    spec.far_clip as f32
+                } else {
+                    200.0
+                };
+
+                let params = V2TraceParams {
+                    origin: origin.to_array(),
+                    range_min: near_c,
+                    basis_x: bx.to_array(),
+                    range_max: far_c,
+                    basis_y: by.to_array(),
+                    h_min: 0.0,
+                    basis_z: bz.to_array(),
+                    h_step: 0.0,
+                    width: w,
+                    height: h,
+                    v_min: 0.0,
+                    v_step: 0.0,
+                    tlas_node_count: self.bvh.tlas_nodes.len() as u32,
+                    ray_count: w * h,
+                    mode: 2,
+                    visibility_mask: spec.visibility_mask,
+                    tan_half_h,
+                    tan_half_v,
+                    ambient_temp: 0.0,
+                    seg_type: spec.segmentation_type as u32,
+                };
+                let hits = if let Some((dev, queue)) = gpu_handles.0.get() {
+                    self.rt_gpu
+                        .execute_raytrace(dev, queue, &self.bvh, &params, &[])
+                } else {
+                    self.bvh.trace_rays_cpu(&params, &[])
+                };
+
+                res.width = w;
+                res.height = h;
+                res.pixel_format = PF_R8G8B8;
+                let want_sem = out_mask == 0 || (out_mask & SENSOR_OUT_SEMANTIC_ID) != 0;
+                let want_rgb = (out_mask & SENSOR_OUT_RGB) != 0;
+                if want_sem {
+                    res.semantic_id_data = hits.iter().map(|h| h.semantic_id).collect();
+                    res.output_mask |= SENSOR_OUT_SEMANTIC_ID;
+                }
+                if want_rgb {
+                    let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
+                    for hit in &hits {
+                        let c = deterministic_seg_color(hit.semantic_id);
+                        rgb.extend_from_slice(&c);
+                    }
+                    res.rgb_data = rgb;
+                    res.output_mask |= SENSOR_OUT_RGB;
+                }
+            }
+            _ => {}
+        }
+
+        res.render_ms = t0.elapsed().as_secs_f32() * 1000.0;
+        res
+    }
+}
+
+// ============================================================================
+// Camera Helpers
+// ============================================================================
+
+fn create_rgba_render_image(images: &mut Assets<Image>, width: u32, height: u32) -> Handle<Image> {
+    let size = Extent3d {
+        width: width.max(1),
+        height: height.max(1),
+        depth_or_array_layers: 1,
+    };
+    let mut img = Image::new_uninit(
+        size,
+        TextureDimension::D2,
+        TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::RENDER_WORLD,
+    );
+    img.texture_descriptor.usage = TextureUsages::TEXTURE_BINDING
+        | TextureUsages::COPY_DST
+        | TextureUsages::COPY_SRC
+        | TextureUsages::RENDER_ATTACHMENT;
+    images.add(img)
+}
+
+fn make_camera_projection(
+    width: u32,
+    height: u32,
+    hfov_rad: f64,
+    near_clip: f64,
+    far_clip: f64,
+    is_orthographic: bool,
+) -> Projection {
+    let near = (near_clip as f32).clamp(0.002, 50.0);
+    let far = (far_clip as f32).max(near + 1.0);
+    if is_orthographic {
+        Projection::Orthographic(OrthographicProjection {
+            near,
+            far,
+            scaling_mode: ScalingMode::FixedVertical {
+                viewport_height: 10.0,
+            },
+            ..OrthographicProjection::default_3d()
+        })
+    } else {
+        let aspect = (width.max(1) as f32) / (height.max(1) as f32);
+        let hfov = (hfov_rad as f32).clamp(0.05, 3.10);
+        let vfov = 2.0 * ((hfov * 0.5).tan() / aspect).atan();
+        Projection::Perspective(PerspectiveProjection {
+            fov: vfov.clamp(0.05, 3.0),
+            aspect_ratio: aspect,
+            near,
+            far,
+            ..default()
+        })
+    }
+}
+
+fn apply_v2_camera_quality(
+    ecmd: &mut EntityCommands,
+    quality: &QualityState,
+    is_viewport: bool,
+    exposure_override: Option<f32>,
+    tonemapper_override: Option<&str>,
+) {
+    let use_ibl = (quality.flags & QUALITY_IBL) != 0;
+    let use_agx = (quality.flags & QUALITY_AGX) != 0;
+    let use_bloom = is_viewport && (quality.flags & QUALITY_BLOOM) != 0;
+    let use_ssao = is_viewport && (quality.flags & QUALITY_SSAO) != 0;
+    let use_msaa = is_viewport && (quality.flags & QUALITY_MSAA) != 0 && !use_ssao;
+
+    let ibl_forced_off = quality.env_map_override == EnvMapOverride::Disabled
+        || quality.ibl_intensity_override.is_some_and(|v| v <= 1e-4);
+    let effective_ibl_intensity = quality
+        .ibl_intensity_override
+        .unwrap_or(quality.env_map_intensity)
+        .max(0.0);
+
+    let tonemapping = match tonemapper_override.map(|s| s.to_ascii_lowercase()).as_deref() {
+        Some("none") => Tonemapping::None,
+        Some("reinhard") => Tonemapping::Reinhard,
+        Some("aces") | Some("aces_fitted") => Tonemapping::AcesFitted,
+        Some("tony_mc_mapface") => Tonemapping::TonyMcMapface,
+        Some("agx") => Tonemapping::AgX,
+        _ => {
+            if use_agx {
+                Tonemapping::AgX
+            } else {
+                Tonemapping::ReinhardLuminance
+            }
+        }
+    };
+
+    ecmd.insert((
+        Hdr,
+        Exposure {
+            ev100: exposure_override.unwrap_or(quality.exposure_ev),
+        },
+        tonemapping,
+        if use_ssao {
+            ShadowFilteringMethod::Temporal
+        } else {
+            quality.tier.sensor_shadow_filtering()
+        },
+    ));
+
+    if use_bloom {
+        ecmd.insert(Bloom::NATURAL);
+    } else {
+        ecmd.remove::<Bloom>();
+    }
+
+    if is_viewport {
+        if use_ssao {
+            ecmd.insert((
+                Msaa::Off,
+                ScreenSpaceAmbientOcclusion {
+                    quality_level: quality.tier.viewport_ssao_quality(),
+                    constant_object_thickness: 0.25,
+                    radius: SSAO_RADIUS,
+                },
+                TemporalAntiAliasing::default(),
+            ));
+        } else {
+            ecmd.remove::<ScreenSpaceAmbientOcclusion>()
+                .remove::<TemporalAntiAliasing>()
+                .remove::<TemporalJitter>()
+                .remove::<MipBias>()
+                .remove::<DepthPrepass>()
+                .remove::<NormalPrepass>()
+                .remove::<MotionVectorPrepass>()
+                .insert(if use_msaa { Msaa::Sample4 } else { Msaa::Off });
+        }
+    } else {
+        ecmd.insert(Msaa::Off);
+    }
+
+    if use_ibl && !ibl_forced_off && effective_ibl_intensity > 1e-4 {
+        if let Some(ref cubemap) = quality.env_map_cubemap {
+            ecmd.remove::<AtmosphereSettings>()
+                .remove::<AtmosphereEnvironmentMapLight>()
+                .remove::<EnvironmentMapLight>()
+                .insert(GeneratedEnvironmentMapLight {
+                    environment_map: cubemap.clone(),
+                    intensity: effective_ibl_intensity,
+                    rotation: Quat::IDENTITY,
+                    affects_lightmapped_mesh_diffuse: true,
+                });
+            if quality.world_has_sky && !quality.env_map_is_default {
+                let sky_img = quality
+                    .env_sky_cubemap
+                    .clone()
+                    .unwrap_or_else(|| cubemap.clone());
+                ecmd.insert(Skybox {
+                    image: Some(sky_img),
+                    brightness: quality.env_map_intensity.max(1.0),
+                    rotation: Quat::IDENTITY,
+                });
+            } else {
+                ecmd.remove::<Skybox>();
+            }
+        } else {
+            // Avoid Bevy 0.20 AtmosphereEnvironmentMapLight unwrap panic on idle/inactive frames
+            // when no HDRI or studio cubemap is configured.
+            ecmd.remove::<AtmosphereSettings>()
+                .remove::<AtmosphereEnvironmentMapLight>()
+                .remove::<GeneratedEnvironmentMapLight>()
+                .remove::<EnvironmentMapLight>()
+                .remove::<Skybox>();
+        }
+    } else {
+        ecmd.remove::<AtmosphereSettings>()
+            .remove::<AtmosphereEnvironmentMapLight>()
+            .remove::<GeneratedEnvironmentMapLight>()
+            .remove::<EnvironmentMapLight>()
+            .remove::<Skybox>();
+    }
+}
+
+// ============================================================================
+// Main World Systems
+// ============================================================================
+
+fn spawn_v2_anchor_camera_system(mut commands: Commands) {
+    // Inactive anchor camera satisfying `quality.rs` & `sun_shadows.rs` single-camera queries
+    commands.spawn((
+        MainViewportCamera,
+        ShadowLodOrigin,
+        Camera3d::default(),
+        Camera {
+            order: -200,
+            is_active: false,
+            ..default()
+        },
+        RenderTarget::None {
+            size: UVec2::new(64, 64),
+        },
+        Projection::Perspective(PerspectiveProjection {
+            fov: 0.785,
+            near: 0.05,
+            far: 1000.0,
+            ..default()
+        }),
+        Transform::from_xyz(4.0, 3.0, 4.0).looking_at(Vec3::ZERO, Vec3::Y),
+    ));
+}
+
+/// Propagates `V2VisualMeta` + `RenderLayers` + `VisualFlags` (transparency, depth_check,
+/// wireframe, cast_shadows) onto newly spawned glTF descendant `Mesh3d` entities AND updates
+/// existing meshes whenever `flags_version` increments, preserving original PBR base colors & textures!
+#[allow(clippy::type_complexity)]
+pub(crate) fn sync_v2_visual_overrides_system(
+    mut commands: Commands,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    parent_q: Query<&ChildOf>,
+    meta_q: Query<&V2VisualMeta>,
+    mut mesh_q: Query<(
+        Entity,
+        &MeshMaterial3d<StandardMaterial>,
+        Option<&V2VisualMeta>,
+        Option<&mut V2MeshOverrideState>,
+    ), With<Mesh3d>>,
+    env_lights_q: Query<Entity, (Or<(With<EnvironmentSunLight>, With<SunSample>)>, Without<RenderLayers>)>,
+    inactive_atmo_q: Query<Entity, (With<MainViewportCamera>, With<AtmosphereEnvironmentMapLight>)>,
+) {
+    // Strip AtmosphereEnvironmentMapLight from the inactive v2 anchor camera so Bevy 0.20's
+    // atmosphere probe pass cannot unwrap on an empty AtmosphereTransforms buffer during idle ticks.
+    for ent in &inactive_atmo_q {
+        commands
+            .entity(ent)
+            .remove::<AtmosphereSettings>()
+            .remove::<AtmosphereEnvironmentMapLight>();
+    }
+    // Ensure HDR-extracted sun & sun shadow samples illuminate all 32 visibility layers
+    for ent in &env_lights_q {
+        commands.entity(ent).insert(all_render_layers());
+    }
+
+    for (ent, mat_comp, own_meta, mut ov_state) in &mut mesh_q {
+        // Walk up to find an ancestor V2VisualMeta (for glTF descendant meshes) so
+        // dynamic VisualFlagsUpdate on a glTF parent always propagates down to children.
+        let mut ancestor_meta: Option<V2VisualMeta> = None;
+        {
+            let mut cur = ent;
+            for _ in 0..16 {
+                let Ok(p) = parent_q.get(cur) else { break };
+                cur = p.parent();
+                if let Ok(m) = meta_q.get(cur) {
+                    ancestor_meta = Some(m.clone());
+                    break;
+                }
+            }
+        }
+        let (resolved_meta, need_sync_meta) = match (own_meta, ancestor_meta) {
+            (Some(own), Some(anc)) if anc.flags_version > own.flags_version => (Some(anc), true),
+            (Some(own), _) => (Some(own.clone()), false),
+            (None, Some(anc)) => (Some(anc), true),
+            (None, None) => (None, false),
+        };
+
+        let Some(meta) = resolved_meta else {
+            continue;
+        };
+
+        let need_apply = ov_state
+            .as_ref()
+            .map(|s| s.applied_flags_version != meta.flags_version)
+            .unwrap_or(true);
+
+        if !need_sync_meta && !need_apply {
+            continue;
+        }
+
+        if need_sync_meta {
+            commands.entity(ent).insert(meta.clone());
+        }
+        commands
+            .entity(ent)
+            .insert(visibility_mask_to_render_layers(meta.visibility_mask));
+
+        if meta.wireframe {
+            commands
+                .entity(ent)
+                .insert((Wireframe, WireframeColor { color: Color::WHITE }));
+        } else {
+            commands.entity(ent).remove::<Wireframe>();
+        }
+
+        if !meta.cast_shadows {
+            commands.entity(ent).insert(NotShadowCaster);
+        } else {
+            commands.entity(ent).remove::<NotShadowCaster>();
+        }
+
+        // Preserve original PBR colors & glTF textures when applying transparency / depth_check!
+        if let Some(ref mut state) = ov_state {
+            let need_mat_mod = meta.transparency > 0.001
+                || !meta.depth_check_enabled
+                || state.cloned_for_override;
+            if need_mat_mod {
+                let mat_handle = if state.cloned_for_override {
+                    mat_comp.0.clone()
+                } else {
+                    let cloned = materials.get(&mat_comp.0).cloned().unwrap_or_default();
+                    let h = materials.add(cloned);
+                    commands.entity(ent).insert(MeshMaterial3d(h.clone()));
+                    state.cloned_for_override = true;
+                    h
+                };
+                if let Some(mut m) = materials.get_mut(&mat_handle) {
+                    if meta.transparency > 0.001 {
+                        m.base_color.set_alpha(
+                            (state.base_alpha * (1.0 - meta.transparency.clamp(0.0, 1.0)))
+                                .clamp(0.0, 1.0),
+                        );
+                        m.alpha_mode = AlphaMode::Blend;
+                    } else {
+                        m.base_color.set_alpha(state.base_alpha);
+                        m.alpha_mode = state.orig_alpha_mode;
+                    }
+                    m.depth_bias = if meta.depth_check_enabled {
+                        0.0
+                    } else {
+                        500_000.0
+                    };
+                }
+            }
+            state.applied_flags_version = meta.flags_version;
+        } else if let Some(orig) = materials.get(&mat_comp.0).cloned() {
+            let base_alpha = orig.base_color.alpha();
+            let orig_alpha_mode = orig.alpha_mode;
+            let mut cloned_flag = false;
+            if meta.transparency > 0.001 || !meta.depth_check_enabled {
+                let mut m = orig;
+                if meta.transparency > 0.001 {
+                    m.base_color.set_alpha(
+                        (base_alpha * (1.0 - meta.transparency.clamp(0.0, 1.0))).clamp(0.0, 1.0),
+                    );
+                    m.alpha_mode = AlphaMode::Blend;
+                }
+                if !meta.depth_check_enabled {
+                    m.depth_bias = 500_000.0;
+                }
+                let h = materials.add(m);
+                commands.entity(ent).insert(MeshMaterial3d(h));
+                cloned_flag = true;
+            }
+            commands.entity(ent).insert(V2MeshOverrideState {
+                base_alpha,
+                orig_alpha_mode,
+                applied_flags_version: meta.flags_version,
+                cloned_for_override: cloned_flag,
+            });
+        }
+    }
+}
+
+/// Wait on Zenoh events or next viewport deadline without spinning CPU.
+fn v2_pace_and_wake_system(state: Res<V2ServerState>) {
+    let Some(ref tr) = state.transport else {
+        return;
+    };
+    if tr.has_pending_work()
+        || !state.deferred_sensor_batches.is_empty()
+        || state.consecutive_flush_ticks > 0
+    {
+        return;
+    }
+    if state
+        .viewports
+        .values()
+        .any(|vp| vp.pending_config_reply.is_some())
+    {
+        return;
+    }
+    let has_active_vp = state.viewports.values().any(|vp| vp.active);
+    let now = Instant::now();
+    if has_active_vp {
+        if state.cfg.target_fps <= 0.0 || now >= state.next_viewport_tick {
+            return;
+        }
+        let wait = state
+            .next_viewport_tick
+            .saturating_duration_since(now)
+            .min(Duration::from_millis(50));
+        tr.wake.wait_timeout(wait);
+    } else {
+        tr.wake.wait_timeout(Duration::from_millis(20));
+    }
+}
+
+#[derive(SystemParam)]
+pub(crate) struct V2ServerAssets<'w> {
+    meshes: ResMut<'w, Assets<Mesh>>,
+    materials: ResMut<'w, Assets<StandardMaterial>>,
+    images: ResMut<'w, Assets<Image>>,
+    asset_server: Res<'w, AssetServer>,
+}
+
+#[derive(SystemParam)]
+pub(crate) struct V2ServerQueries<'w, 's> {
+    meta_set: ParamSet<
+        'w,
+        's,
+        (
+            Query<
+                'w,
+                's,
+                (
+                    &'static GlobalTransform,
+                    &'static Mesh3d,
+                    Option<&'static V2VisualMeta>,
+                    Option<&'static InheritedVisibility>,
+                ),
+            >,
+            Query<'w, 's, &'static mut V2VisualMeta>,
+        ),
+    >,
+    transform_q: Query<'w, 's, &'static mut Transform, Without<MainViewportCamera>>,
+    vis_q: Query<'w, 's, &'static mut Visibility>,
+    cam_q: Query<
+        'w,
+        's,
+        (
+            &'static mut Camera,
+            &'static mut Projection,
+            &'static mut RenderLayers,
+        ),
+        Without<MainViewportCamera>,
+    >,
+    anchor_q: Query<
+        'w,
+        's,
+        (&'static mut Transform, &'static mut Projection),
+        (
+            With<MainViewportCamera>,
+            Without<V2ViewportCamera>,
+            Without<V2SensorCamera>,
+        ),
+    >,
+}
+
+/// Main Protocol v2 server loop system:
+/// 1. Drains disconnects & runs idle client GC.
+/// 2. Drains ALL pending `SceneDeltaBatch` updates first.
+/// 3. Processes HIGH-PRIORITY `SensorBatchTrigger` RPCs (preempting viewport frames).
+/// 4. Processes control RPCs (`Handshake`, `Snapshot`, `SceneMeta`, `RayPick`, `ViewportConfig`, `AssetBlob`).
+/// 5. Schedules due GUI viewport frames into `V2ExtractedFrame` (and handles `--screenshot` / `--max-frames`).
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) fn v2_server_update_system(
+    mut commands: Commands,
+    mut state: ResMut<V2ServerState>,
+    mut extracted: ResMut<V2ExtractedFrame>,
+    mut sync: ResMut<SceneSyncState>,
+    assets: V2ServerAssets,
+    mut clear_color: ResMut<ClearColor>,
+    mut quality: ResMut<QualityState>,
+    gi: Res<GiBakeState>,
+    gpu_handles: Res<V2SharedGpuHandles>,
+    mut exit_writer: MessageWriter<AppExit>,
+    queries: V2ServerQueries,
+) {
+    let V2ServerAssets {
+        mut meshes,
+        mut materials,
+        mut images,
+        asset_server,
+    } = assets;
+    let V2ServerQueries {
+        mut meta_set,
+        mut transform_q,
+        mut vis_q,
+        mut cam_q,
+        mut anchor_q,
+    } = queries;
+    extracted.viewport_jobs.clear();
+    extracted.sensor_batch = None;
+
+    let Some(world_root) = sync.world_root else {
+        return;
+    };
+
+    // Create optional default viewport when --enable-default-viewport or --screenshot is requested
+    if !state.default_viewport_created
+        && (state.cfg.enable_default_viewport || state.cfg.screenshot_out.is_some())
+    {
+        state.default_viewport_created = true;
+        let pose = state
+            .cfg
+            .camera_pose_override
+            .map(euler_rpy_to_pose3d)
+            .unwrap_or(Pose3d {
+                px: 4.0,
+                py: -3.0,
+                pz: 2.5,
+                qx: 0.0,
+                qy: 0.2,
+                qz: 0.9,
+                qw: 0.38,
+            });
+        let cfg = ViewportConfig {
+            client_id: 0,
+            camera_id: 0,
+            width: state.cfg.width,
+            height: state.cfg.height,
+            pixel_format: ShmPixelFormat::Rgba8Srgb as u32,
+            requested_transport: TRANSPORT_SHM,
+            visibility_mask: 0xFFFF_FFFF,
+            camera_pose: pose,
+            hfov: state.cfg.camera_hfov as f64,
+            near_clip: 0.05,
+            far_clip: 1000.0,
+            is_orthographic: false,
+            active: true,
+            properties: Vec::new(),
+        };
+        let (dummy_tx, _dummy_rx) = bounded(1);
+        let raw = encode_viewport_config(&cfg);
+        state.handle_viewport_config(
+            &raw,
+            dummy_tx,
+            &mut commands,
+            &mut images,
+            &quality,
+            &mut transform_q,
+            &mut cam_q,
+        );
+    }
+
+    // 1. Drain disconnects & idle overlay client GC
+    let disconnects: Vec<ClientDisconnect> = state
+        .transport
+        .as_ref()
+        .map(|tr| {
+            let mut out = Vec::new();
+            while let Ok(s) = tr.disconnect_rx.try_recv() {
+                if let Some(dc) = decode_client_disconnect(&s.data) {
+                    out.push(dc);
+                }
+            }
+            out
+        })
+        .unwrap_or_default();
+    for dc in disconnects {
+        state.remove_client(dc.client_id, &dc.namespace_prefix, &mut commands);
+        sync.geometry_version = sync.geometry_version.wrapping_add(1);
+    }
+
+    if state.last_gc_check.elapsed() >= Duration::from_millis(500) {
+        state.gc_timed_out_clients(&mut commands);
+        state.last_gc_check = Instant::now();
+    }
+
+    // 2. Drain ALL pending SceneDeltaBatch updates before any RPC or sensor execution
+    let deltas: Vec<SceneDeltaBatch> = state
+        .transport
+        .as_ref()
+        .map(|tr| {
+            let mut out = Vec::new();
+            while let Ok(s) = tr.delta_rx.try_recv() {
+                if let Some(b) = decode_scene_delta_batch(&s.data) {
+                    out.push(b);
+                }
+            }
+            out
+        })
+        .unwrap_or_default();
+
+    for batch in &deltas {
+        let mut meta_q = meta_set.p1();
+        state.apply_delta_batch(
+            batch,
+            world_root,
+            &mut commands,
+            &mut meshes,
+            &mut materials,
+            &mut images,
+            &asset_server,
+            &mut clear_color,
+            &mut quality,
+            &mut sync,
+            &mut transform_q,
+            &mut vis_q,
+            &mut meta_q,
+            &mut cam_q,
+        );
+    }
+
+    // If new scene deltas were applied this tick and we haven't just done a flush tick,
+    // let Bevy complete ApplyDeferred + sync_v2_visual_overrides_system + PostUpdate
+    // TransformPropagate (with all cameras inactive, ~0.2ms) so that subsequent RayPick,
+    // compute-sensor BVH builds, and raster cameras see 100% materialized entities and
+    // up-to-date GlobalTransforms on the immediately following tick.
+    if !deltas.is_empty() && state.consecutive_flush_ticks == 0 {
+        state.consecutive_flush_ticks = 1;
+        for (mut cam, _, _) in cam_q.iter_mut() {
+            cam.is_active = false;
+        }
+        return;
+    }
+    state.consecutive_flush_ticks = 0;
+
+    // Re-sync camera quality whenever QualityState changed (e.g. HDRI/ambient/exposure update)
+    if quality.dirty {
+        state.quality_sync_ver = state.quality_sync_ver.wrapping_add(1);
+    }
+    let q_ver = state.quality_sync_ver;
+    for vp in state.viewports.values_mut() {
+        if vp.synced_quality_ver != q_ver {
+            let mut ec = commands.entity(vp.cam_entity);
+            apply_v2_camera_quality(
+                &mut ec,
+                &quality,
+                true,
+                vp.exposure_override,
+                vp.tonemapper_override.as_deref(),
+            );
+            vp.synced_quality_ver = q_ver;
+        }
+    }
+    for ns in state.namespaces.values_mut() {
+        for s in ns.sensors.values_mut() {
+            if let Some(ce) = s.cam_entity {
+                if s.synced_quality_ver != q_ver {
+                    let mut ec = commands.entity(ce);
+                    apply_v2_camera_quality(&mut ec, &quality, false, None, None);
+                    s.synced_quality_ver = q_ver;
+                }
+            }
+        }
+    }
+
+    // Helper to capture current mesh instances for BVH (used by RayPick + GPU Compute sensors)
+    let collect_mesh_snaps = |mesh_inst_q: &Query<(
+        &GlobalTransform,
+        &Mesh3d,
+        Option<&V2VisualMeta>,
+        Option<&InheritedVisibility>,
+    )>|
+     -> Vec<MeshInstanceSnap> {
+        let mut snaps = Vec::new();
+        for (gtf, mesh3d, meta_opt, inh_vis) in mesh_inst_q.iter() {
+            if inh_vis.is_some_and(|v| !v.get()) {
+                continue;
+            }
+            let Some(meta) = meta_opt else {
+                continue;
+            };
+            snaps.push(MeshInstanceSnap {
+                mesh_id: mesh3d.0.id(),
+                world_mat: gtf.to_matrix(),
+                visibility_mask: meta.visibility_mask,
+                entity_id: meta.entity_id,
+                visual_id: meta.node_id,
+                visual_name: meta.name.clone(),
+                label: meta.label,
+                instance_id: meta.instance_id,
+                has_temperature: meta.has_temperature,
+                temperature: meta.temperature,
+                reflectivity: meta.reflectivity,
+                lin_vel_bevy: meta.lin_vel_bevy,
+                ang_vel_bevy: meta.ang_vel_bevy,
+            });
+        }
+        snaps
+    };
+
+    // 3. STRICT PRIORITY: Process pending SensorBatch RPCs before viewport frames!
+    let mut next_sensor_batch: Option<DeferredSensorBatch> =
+        state.deferred_sensor_batches.pop_front();
+    if next_sensor_batch.is_none() {
+        if let Some(rpc) = state
+            .transport
+            .as_ref()
+            .and_then(|tr| tr.sensor_batch_rx.try_recv().ok())
+        {
+            if let Some(trig) = decode_sensor_batch_trigger(&rpc.payload) {
+                next_sensor_batch = Some(DeferredSensorBatch {
+                    trig,
+                    reply_tx: rpc.reply_tx,
+                });
+            } else {
+                let empty = SensorBatchResult {
+                    world_epoch: state.world_epoch,
+                    ..Default::default()
+                };
+                let _ = rpc.reply_tx.send(vec![encode_sensor_batch_result(&empty)]);
+            }
+        }
+    }
+
+    let mut sensor_batch_active_this_frame = false;
+
+    if let Some(sb) = next_sensor_batch {
+        state.touch_client(sb.trig.client_id);
+
+        // Check if any requested raster camera entity was just spawned this frame and isn't in ECS yet
+        let mut need_defer = false;
+        let mut has_compute = false;
+        for item in &sb.trig.items {
+            if let Some(ns_name) = state.find_sensor_ns_and_id(sb.trig.client_id, item.sensor_id) {
+                if let Some(s) = state
+                    .namespaces
+                    .get(&ns_name)
+                    .and_then(|ns| ns.sensors.get(&item.sensor_id))
+                {
+                    if matches!(
+                        s.spec.kind,
+                        SensorKind::GpuRays
+                            | SensorKind::ThermalCamera
+                            | SensorKind::SegmentationCamera
+                    ) {
+                        has_compute = true;
+                    }
+                    if let Some(ce) = s.cam_entity {
+                        if cam_q.get(ce).is_err() {
+                            need_defer = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if need_defer {
+            // Newly spawned sensor camera materializes before next tick; retry immediately!
+            state.deferred_sensor_batches.push_front(sb);
+            sensor_batch_active_this_frame = true;
+        } else {
+            // Rebuild BVH once for all compute sensors in this batch
+            if has_compute {
+                let snaps = collect_mesh_snaps(&meta_set.p0());
+                state
+                    .bvh
+                    .rebuild_tlas_if_needed(sync.geometry_version, &meshes, &snaps);
+            }
+
+            let mut precomputed: Vec<(usize, SensorResultItem)> = Vec::new();
+            let mut raster_jobs: Vec<V2RasterSensorJob> = Vec::new();
+            let mut activated_sensor_cams: HashSet<Entity> = HashSet::new();
+
+            for (item_idx, item) in sb.trig.items.iter().enumerate() {
+                let Some(ns_name) = state.find_sensor_ns_and_id(sb.trig.client_id, item.sensor_id)
+                else {
+                    continue;
+                };
+                let spec_opt = state
+                    .namespaces
+                    .get(&ns_name)
+                    .and_then(|ns| ns.sensors.get(&item.sensor_id))
+                    .map(|s| s.spec.clone());
+                let Some(spec) = spec_opt else { continue };
+
+                match spec.kind {
+                    SensorKind::GpuRays
+                    | SensorKind::ThermalCamera
+                    | SensorKind::SegmentationCamera => {
+                        let r = state.execute_compute_sensor(&spec, item, &gpu_handles);
+                        precomputed.push((item_idx, r));
+                    }
+                    SensorKind::Camera
+                    | SensorKind::DepthCamera
+                    | SensorKind::RgbdCamera
+                    | SensorKind::WideAngleCamera => {
+                        let out_mask = if item.output_mask != 0 {
+                            item.output_mask
+                        } else {
+                            spec.output_mask
+                        };
+                        let w = if item.width > 0 { item.width } else { spec.width }.max(1);
+                        let h = if item.height > 0 { item.height } else { spec.height }.max(1);
+
+                        let want_depth = matches!(
+                            spec.kind,
+                            SensorKind::DepthCamera | SensorKind::RgbdCamera
+                        ) && (out_mask == 0 || (out_mask & SENSOR_OUT_DEPTH) != 0);
+                        let want_rgb = match spec.kind {
+                            SensorKind::Camera | SensorKind::WideAngleCamera => true,
+                            SensorKind::RgbdCamera => {
+                                out_mask == 0
+                                    || (out_mask & (SENSOR_OUT_RGB | SENSOR_OUT_RGBA)) != 0
+                            }
+                            SensorKind::DepthCamera => {
+                                (out_mask & (SENSOR_OUT_RGB | SENSOR_OUT_RGBA)) != 0
+                            }
+                            _ => false,
+                        };
+
+                        let rec = state
+                            .namespaces
+                            .get_mut(&ns_name)
+                            .and_then(|ns| ns.sensors.get_mut(&item.sensor_id));
+                        let Some(rec) = rec else { continue };
+                        let Some(cam_ent) = rec.cam_entity else { continue };
+
+                        // Dynamic resize if requested dimensions differ
+                        if rec.spec.width != w || rec.spec.height != h {
+                            let new_img = create_rgba_render_image(&mut images, w, h);
+                            rec.color_image = Some(new_img.clone());
+                            rec.spec.width = w;
+                            rec.spec.height = h;
+                            rec.color_target_active = true;
+                            commands
+                                .entity(cam_ent)
+                                .insert(RenderTarget::Image(ImageRenderTarget::from(new_img)));
+                        }
+
+                        if want_rgb {
+                            if !rec.color_target_active {
+                                if let Some(ref handle) = rec.color_image {
+                                    commands
+                                        .entity(cam_ent)
+                                        .remove::<DepthPrepass>()
+                                        .insert(RenderTarget::Image(ImageRenderTarget::from(
+                                            handle.clone(),
+                                        )));
+                                    rec.color_target_active = true;
+                                }
+                            }
+                        } else if rec.color_target_active {
+                            commands
+                                .entity(cam_ent)
+                                .insert((
+                                    RenderTarget::None {
+                                        size: UVec2::new(w, h),
+                                    },
+                                    DepthPrepass,
+                                ));
+                            rec.color_target_active = false;
+                        }
+
+                        if let Ok(mut tf) = transform_q.get_mut(cam_ent) {
+                            *tf = gz_pose_to_bevy_camera_transform(&item.world_pose);
+                        }
+                        if let Ok((mut cam, mut proj, mut layers)) = cam_q.get_mut(cam_ent) {
+                            cam.is_active = true;
+                            let near = rec.near_plane as f64;
+                            let far = (rec.spec.far_clip).max(near + 1.0) * 1.1;
+                            *proj = make_camera_projection(
+                                w,
+                                h,
+                                rec.spec.hfov,
+                                near,
+                                far,
+                                rec.spec.is_orthographic,
+                            );
+                            *layers = visibility_mask_to_render_layers(rec.spec.visibility_mask);
+                        }
+                        activated_sensor_cams.insert(cam_ent);
+
+                        let depth_near = if rec.spec.depth_near > 0.0 {
+                            rec.spec.depth_near as f32
+                        } else {
+                            (rec.spec.near_clip as f32).max(1e-3)
+                        };
+                        let depth_far = if rec.spec.depth_far > depth_near as f64 {
+                            rec.spec.depth_far as f32
+                        } else {
+                            (rec.spec.far_clip as f32).max(depth_near + 0.1)
+                        };
+                        raster_jobs.push(V2RasterSensorJob {
+                            item_index: item_idx,
+                            sensor_id: rec.spec.sensor_id,
+                            kind: rec.spec.kind,
+                            cam_entity: cam_ent,
+                            color_image_id: if want_rgb {
+                                rec.color_image.as_ref().map(|h| h.id())
+                            } else {
+                                None
+                            },
+                            width: w,
+                            height: h,
+                            hfov: (rec.spec.hfov as f32).clamp(0.05, 3.10),
+                            near_plane: rec.near_plane,
+                            depth_near,
+                            depth_far,
+                            output_mask: out_mask,
+                            pixel_format: rec.spec.pixel_format,
+                            want_rgb,
+                            want_depth,
+                            started_at: Instant::now(),
+                        });
+                    }
+                    _ => {}
+                }
+            }
+
+            // Deactivate any untriggered sensor cameras
+            for ns in state.namespaces.values() {
+                for s in ns.sensors.values() {
+                    if let Some(ce) = s.cam_entity {
+                        if !activated_sensor_cams.contains(&ce) {
+                            if let Ok((mut cam, _, _)) = cam_q.get_mut(ce) {
+                                cam.is_active = false;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if raster_jobs.is_empty() {
+                // Pure compute sensor batch (GpuRays / Thermal / Segmentation) -> reply IMMEDIATELY!
+                precomputed.sort_by_key(|(idx, _)| *idx);
+                let result = SensorBatchResult {
+                    world_epoch: state.world_epoch,
+                    batch_seq: sb.trig.batch_seq,
+                    sim_time: sb.trig.sim_time,
+                    results: precomputed.into_iter().map(|(_, r)| r).collect(),
+                };
+                let _ = sb.reply_tx.send(vec![encode_sensor_batch_result(&result)]);
+            } else {
+                extracted.sensor_batch = Some(V2PendingRasterBatch {
+                    world_epoch: state.world_epoch,
+                    batch_seq: sb.trig.batch_seq,
+                    sim_time: sb.trig.sim_time,
+                    total_items: sb.trig.items.len(),
+                    precomputed,
+                    raster_jobs,
+                    reply_tx: sb.reply_tx,
+                });
+                sensor_batch_active_this_frame = true;
+            }
+        }
+    } else {
+        // No sensor batch this tick -> ensure all sensor cameras are idle
+        for ns in state.namespaces.values() {
+            for s in ns.sensors.values() {
+                if let Some(ce) = s.cam_entity {
+                    if let Ok((mut cam, _, _)) = cam_q.get_mut(ce) {
+                        if cam.is_active {
+                            cam.is_active = false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Process control RPCs (preempted if a high-priority sensor batch arrived)
+    while let Some(rpc) = {
+        let has_sensor = state
+            .transport
+            .as_ref()
+            .is_some_and(|tr| !tr.sensor_batch_rx.is_empty());
+        if has_sensor {
+            None
+        } else {
+            state
+                .transport
+                .as_ref()
+                .and_then(|tr| tr.ctrl_rpc_rx.try_recv().ok())
+        }
+    } {
+        // Drain any newly arrived deltas before answering RayPick/SceneMeta/Snapshot
+        let extra_deltas: Vec<SceneDeltaBatch> = state
+            .transport
+            .as_ref()
+            .map(|tr| {
+                let mut out = Vec::new();
+                while let Ok(s) = tr.delta_rx.try_recv() {
+                    if let Some(b) = decode_scene_delta_batch(&s.data) {
+                        out.push(b);
+                    }
+                }
+                out
+            })
+            .unwrap_or_default();
+        for batch in &extra_deltas {
+            let mut meta_q = meta_set.p1();
+            state.apply_delta_batch(
+                batch,
+                world_root,
+                &mut commands,
+                &mut meshes,
+                &mut materials,
+                &mut images,
+                &asset_server,
+                &mut clear_color,
+                &mut quality,
+                &mut sync,
+                &mut transform_q,
+                &mut vis_q,
+                &mut meta_q,
+                &mut cam_q,
+            );
+        }
+
+        match rpc.kind {
+            RpcKind::Handshake => {
+                let rep = state.handle_handshake(&rpc.payload, &mut commands);
+                let _ = rpc.reply_tx.send(vec![rep]);
+            }
+            RpcKind::Snapshot => {
+                let chunks = state.handle_snapshot(&rpc.payload);
+                let _ = rpc.reply_tx.send(chunks);
+            }
+            RpcKind::SceneMeta => {
+                let rep = state.handle_scene_meta(&rpc.payload);
+                let _ = rpc.reply_tx.send(vec![rep]);
+            }
+            RpcKind::AssetBlob => {
+                let rep = state.handle_asset_blob(&rpc.payload);
+                let _ = rpc.reply_tx.send(vec![rep]);
+            }
+            RpcKind::RayPick => {
+                let snaps = collect_mesh_snaps(&meta_set.p0());
+                let rep = state.handle_ray_pick(
+                    &rpc.payload,
+                    sync.geometry_version,
+                    &meshes,
+                    &snaps,
+                );
+                let _ = rpc.reply_tx.send(vec![rep]);
+            }
+            RpcKind::ViewportConfig => {
+                state.handle_viewport_config(
+                    &rpc.payload,
+                    rpc.reply_tx,
+                    &mut commands,
+                    &mut images,
+                    &quality,
+                    &mut transform_q,
+                    &mut cam_q,
+                );
+            }
+            RpcKind::SensorBatch => {}
+        }
+    }
+
+    // 5. Schedule active viewports (skipped during raster SensorBatch for strict priority!)
+    let now = Instant::now();
+    let frame_interval = if state.cfg.target_fps > 0.0 {
+        Duration::from_secs_f64(1.0 / state.cfg.target_fps.clamp(1.0, 1000.0))
+    } else {
+        Duration::ZERO
+    };
+    let due_for_viewport = frame_interval.is_zero() || now >= state.next_viewport_tick;
+    let mut rendered_any_vp = false;
+
+    // Mirror primary viewport pose/projection onto the anchor MainViewportCamera (for PCSS/ShadowLod)
+    if let Some(primary) = state.viewports.values().find(|vp| vp.active) {
+        if let Ok((mut atf, mut aproj)) = anchor_q.single_mut() {
+            *atf = gz_pose_to_bevy_camera_transform(&primary.config.camera_pose);
+            *aproj = make_camera_projection(
+                primary.width,
+                primary.height,
+                primary.config.hfov,
+                primary.config.near_clip,
+                primary.config.far_clip,
+                primary.config.is_orthographic,
+            );
+        }
+    }
+
+    // Check auto-screenshot readiness (wait until scene nodes have arrived and GI settled)
+    let mut screenshot_this_frame: Option<PathBuf> = None;
+    if let Some(spath) = state.cfg.screenshot_out.clone() {
+        let has_scene = state.namespaces.values().any(|ns| !ns.nodes.is_empty());
+        let cur_frames = state.total_viewport_frames.load(Ordering::Acquire);
+        if has_scene && gi.settled() {
+            let start = *state.screenshot_start_frame.get_or_insert(cur_frames);
+            if !state.screenshot_requested
+                && cur_frames.saturating_sub(start) >= state.cfg.screenshot_after_frames
+            {
+                state.screenshot_requested = true;
+                screenshot_this_frame = Some(spath);
+            }
+        } else if !state.screenshot_requested {
+            state.screenshot_start_frame = None;
+        }
+    }
+
+    for (&key, vp) in state.viewports.iter_mut() {
+        let has_sync_reply = vp.pending_config_reply.is_some();
+        let should_render = vp.active
+            && !sensor_batch_active_this_frame
+            && (has_sync_reply || due_for_viewport || screenshot_this_frame.is_some());
+
+        if let Ok((mut cam, _, _)) = cam_q.get_mut(vp.cam_entity) {
+            cam.is_active = should_render;
+        } else if should_render {
+            // Newly spawned viewport camera isn't queryable yet; it will render on the very next tick!
+            continue;
+        }
+
+        if should_render {
+            let sync_reply = vp.pending_config_reply.take();
+            let shot = screenshot_this_frame.take();
+            extracted.viewport_jobs.push(V2ViewportRenderJob {
+                key: (key.client_id, key.camera_id),
+                camera_id: vp.camera_id,
+                generation: vp.generation,
+                width: vp.width,
+                height: vp.height,
+                pixel_format: vp.pixel_format,
+                color_image_id: vp.color_image.id(),
+                shm_writer: vp.shm_writer.clone(),
+                notify_pub: vp.notify_pub.clone(),
+                frame_id_counter: vp.frame_id.clone(),
+                fps_state: vp.fps_state.clone(),
+                sync_reply,
+                screenshot_out: shot,
+                started_at: now,
+            });
+            rendered_any_vp = true;
+        }
+    }
+
+    if rendered_any_vp && !frame_interval.is_zero() {
+        let next = state.next_viewport_tick + frame_interval;
+        state.next_viewport_tick = if next < now { now + frame_interval } else { next };
+    } else if sensor_batch_active_this_frame && !frame_interval.is_zero() && state.next_viewport_tick < now {
+        // Drop stale viewport deadlines accumulated during sensor lockstep bursts
+        state.next_viewport_tick = now;
+    }
+
+    // Check exit conditions (--max-frames or --exit-after-screenshot)
+    if state.cfg.exit_after_screenshot && state.screenshot_saved.load(Ordering::Acquire) {
+        info!("[bevy-v2] Screenshot saved; exiting cleanly.");
+        exit_writer.write(AppExit::Success);
+    } else if state.cfg.max_frames > 0
+        && state.total_viewport_frames.load(Ordering::Acquire) >= state.cfg.max_frames
+    {
+        info!("[bevy-v2] Reached max_frames={}; exiting cleanly.", state.cfg.max_frames);
+        exit_writer.write(AppExit::Success);
+    }
+}
+
+// ============================================================================
+// Render World Systems: Async 2-Slot Staging SHM Producer + Raster Sensor Readback
+// ============================================================================
+
+fn align_to_256(n: u32) -> u32 {
+    (n + 255) & !255
+}
+
+struct InFlightViewportCopy {
+    slot_idx: usize,
+    ready: Arc<AtomicBool>,
+    camera_id: u64,
+    generation: u32,
+    width: u32,
+    height: u32,
+    padded_bpr: u32,
+    pixel_format: ShmPixelFormat,
+    shm_writer: Arc<Mutex<ShmViewportWriter>>,
+    notify_pub: Option<Arc<ZenohPublisher>>,
+    frame_id_counter: Arc<AtomicU64>,
+    fps_state: Arc<Mutex<ViewportFpsState>>,
+    started_at: Instant,
+}
+
+struct ViewportStagingRing {
+    width: u32,
+    height: u32,
+    padded_bpr: u32,
+    buffers: [wgpu::Buffer; 2],
+    in_flight: [Option<InFlightViewportCopy>; 2],
+    next_slot: usize,
+}
+
+struct SensorRgbdGpuBufs {
+    width: u32,
+    height: u32,
+    padded_bpr: u32,
+    rgb_staging: wgpu::Buffer,
+    depth_params: wgpu::Buffer,
+    depth_out: wgpu::Buffer,
+    depth_staging: wgpu::Buffer,
+}
+
+#[derive(Resource, Default)]
+struct V2RenderPipelines {
+    rgbd_layout: Option<wgpu::BindGroupLayout>,
+    rgbd_pipeline: Option<wgpu::ComputePipeline>,
+    sensor_bufs: HashMap<u64, SensorRgbdGpuBufs>,
+    viewport_rings: HashMap<(u64, u64), ViewportStagingRing>,
+}
+
+impl V2RenderPipelines {
+    fn ensure_rgbd(&mut self, dev: &wgpu::Device) {
+        if self.rgbd_pipeline.is_some() {
+            return;
+        }
+        let layout = dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("gz_v2_rgbd_depth_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let pl_layout = dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("gz_v2_rgbd_depth_pl"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let shader = dev.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("gz_v2_rgbd_depth_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(V2_RGBD_DEPTH_WGSL)),
+        });
+        let pipeline = dev.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("gz_v2_rgbd_depth_pipeline"),
+            layout: Some(&pl_layout),
+            module: &shader,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        self.rgbd_layout = Some(layout);
+        self.rgbd_pipeline = Some(pipeline);
+    }
+
+    fn get_or_create_sensor_bufs(
+        &mut self,
+        dev: &wgpu::Device,
+        sensor_id: u64,
+        width: u32,
+        height: u32,
+    ) -> &SensorRgbdGpuBufs {
+        let need_new = self
+            .sensor_bufs
+            .get(&sensor_id)
+            .map(|b| b.width != width || b.height != height)
+            .unwrap_or(true);
+        if need_new {
+            let padded_bpr = align_to_256(width * 4);
+            let depth_bytes = (width as u64) * (height as u64) * 4;
+            self.sensor_bufs.insert(
+                sensor_id,
+                SensorRgbdGpuBufs {
+                    width,
+                    height,
+                    padded_bpr,
+                    rgb_staging: dev.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("gz_v2_sensor_rgb_staging"),
+                        size: (padded_bpr as u64) * (height as u64),
+                        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                        mapped_at_creation: false,
+                    }),
+                    depth_params: dev.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("gz_v2_sensor_depth_params"),
+                        size: std::mem::size_of::<V2RgbdDepthParams>() as u64,
+                        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    }),
+                    depth_out: dev.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("gz_v2_sensor_depth_out"),
+                        size: depth_bytes.max(4),
+                        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                        mapped_at_creation: false,
+                    }),
+                    depth_staging: dev.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("gz_v2_sensor_depth_staging"),
+                        size: depth_bytes.max(4),
+                        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                        mapped_at_creation: false,
+                    }),
+                },
+            );
+        }
+        self.sensor_bufs.get(&sensor_id).unwrap()
+    }
+
+    fn get_or_create_viewport_ring(
+        &mut self,
+        dev: &wgpu::Device,
+        key: (u64, u64),
+        width: u32,
+        height: u32,
+    ) -> &mut ViewportStagingRing {
+        let need_new = self
+            .viewport_rings
+            .get(&key)
+            .map(|r| r.width != width || r.height != height)
+            .unwrap_or(true);
+        if need_new {
+            let padded_bpr = align_to_256(width * 4);
+            let sz = (padded_bpr as u64) * (height as u64);
+            let make_buf = |lbl| {
+                dev.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(lbl),
+                    size: sz.max(256),
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                })
+            };
+            self.viewport_rings.insert(
+                key,
+                ViewportStagingRing {
+                    width,
+                    height,
+                    padded_bpr,
+                    buffers: [
+                        make_buf("gz_v2_vp_staging_0"),
+                        make_buf("gz_v2_vp_staging_1"),
+                    ],
+                    in_flight: [None, None],
+                    next_slot: 0,
+                },
+            );
+        }
+        self.viewport_rings.get_mut(&key).unwrap()
+    }
+}
+
+fn capture_v2_gpu_handles_system(
+    shared: Res<V2SharedGpuHandles>,
+    render_device: Res<RenderDevice>,
+    render_queue: Res<RenderQueue>,
+) {
+    if shared.0.get().is_none() {
+        let _ = shared.0.set((render_device.clone(), render_queue.clone()));
+    }
+}
+
+fn publish_shm_frame_from_mapped(
+    mapped: &[u8],
+    padded_bpr: u32,
+    width: u32,
+    height: u32,
+    pixel_format: ShmPixelFormat,
+    camera_id: u64,
+    generation: u32,
+    shm_writer: &Arc<Mutex<ShmViewportWriter>>,
+    notify_pub: &Option<Arc<ZenohPublisher>>,
+    frame_id_counter: &Arc<AtomicU64>,
+    fps_state: &Arc<Mutex<ViewportFpsState>>,
+    started_at: Instant,
+    total_viewport_frames: &Arc<AtomicU64>,
+) -> Option<u32> {
+    let render_ms = started_at.elapsed().as_secs_f32() * 1000.0;
+    let fps = if let Ok(mut st) = fps_state.lock() {
+        let now = Instant::now();
+        let dt_ms = now.duration_since(st.last_frame).as_secs_f32() * 1000.0;
+        st.last_frame = now;
+        if dt_ms > 0.1 && dt_ms < 2000.0 {
+            st.ema_ms = st.ema_ms * 0.9 + dt_ms * 0.1;
+        }
+        if st.ema_ms > 0.05 {
+            1000.0 / st.ema_ms
+        } else {
+            60.0
+        }
+    } else {
+        60.0
+    };
+
+    let fid = frame_id_counter.fetch_add(1, Ordering::AcqRel) + 1;
+    let (slot, shm_name) = {
+        let Ok(mut writer) = shm_writer.lock() else {
+            return None;
+        };
+        if !writer.is_open() || writer.generation() != generation {
+            return None;
+        }
+        let s = writer.write_frame_strided_rgba(
+            mapped,
+            padded_bpr as usize,
+            false,
+            fid,
+            render_ms,
+            fps,
+        )?;
+        (s, writer.shm_name().to_string())
+    };
+
+    total_viewport_frames.fetch_add(1, Ordering::AcqRel);
+
+    if let Some(pub_h) = notify_pub {
+        let notify = ViewportFrameNotify {
+            camera_id,
+            generation,
+            latest_slot: slot,
+            frame_id: fid,
+            width,
+            height,
+            pixel_format: pixel_format as u32,
+            render_ms,
+            fps,
+            shm_name,
+        };
+        pub_h.publish(&encode_viewport_frame_notify(&notify), false);
+    }
+    Some(slot)
+}
+
+fn save_shm_screenshot_png(shm_writer: &Arc<Mutex<ShmViewportWriter>>, path: &Path) -> bool {
+    let shm_name = match shm_writer.lock() {
+        Ok(w) if w.is_open() => w.shm_name().to_string(),
+        _ => return false,
+    };
+    let mut reader = ShmViewportReader::new();
+    if !reader.open(&shm_name) {
+        return false;
+    }
+    let Some(snap) = reader.acquire_copy(0) else {
+        return false;
+    };
+    let w = snap.width as usize;
+    let h = snap.height as usize;
+    let stride = snap.stride_bytes as usize;
+    let mut rgba = vec![0u8; w * h * 4];
+    for y in 0..h {
+        let src_row = &snap.data[y * stride..y * stride + w * 4];
+        let dst_row = &mut rgba[y * w * 4..(y + 1) * w * 4];
+        if snap.pixel_format == ShmPixelFormat::Bgra8Srgb {
+            for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                d[0] = s[2];
+                d[1] = s[1];
+                d[2] = s[0];
+                d[3] = 255;
+            }
+        } else {
+            dst_row.copy_from_slice(src_row);
+        }
+    }
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    match image::save_buffer(path, &rgba, snap.width, snap.height, image::ColorType::Rgba8) {
+        Ok(()) => {
+            info!("[bevy-v2] Saved viewport screenshot ({w}x{h}) to {}", path.display());
+            true
+        }
+        Err(e) => {
+            error!("[bevy-v2] Failed to save screenshot {}: {e}", path.display());
+            false
+        }
+    }
+}
+
+fn v2_render_finish_system(
+    extracted: Option<Res<V2ExtractedFrame>>,
+    mut pipes: ResMut<V2RenderPipelines>,
+    render_device: Res<RenderDevice>,
+    render_queue: Res<RenderQueue>,
+    gpu_images: Res<RenderAssets<GpuImage>>,
+    views: Query<(
+        MainEntity,
+        Option<&ViewDepthStencilTexture>,
+        Option<&ViewPrepassTextures>,
+    )>,
+) {
+    let Some(ext) = extracted else {
+        return;
+    };
+    let dev = render_device.wgpu_device();
+    let queue: &wgpu::Queue = &render_queue;
+
+    // 1. Poll any previously in-flight async viewport staging copies (ZERO stall!)
+    let _ = render_device.poll(wgpu::PollType::Poll);
+    for ring in pipes.viewport_rings.values_mut() {
+        for slot_i in 0..2 {
+            let is_ready = ring.in_flight[slot_i]
+                .as_ref()
+                .is_some_and(|inf| inf.ready.load(Ordering::Acquire));
+            if is_ready {
+                if let Some(inf) = ring.in_flight[slot_i].take() {
+                    let buf = &ring.buffers[inf.slot_idx];
+                    if let Ok(mapped) = buf.slice(..).get_mapped_range() {
+                        let _ = publish_shm_frame_from_mapped(
+                            &mapped,
+                            inf.padded_bpr,
+                            inf.width,
+                            inf.height,
+                            inf.pixel_format,
+                            inf.camera_id,
+                            inf.generation,
+                            &inf.shm_writer,
+                            &inf.notify_pub,
+                            &inf.frame_id_counter,
+                            &inf.fps_state,
+                            inf.started_at,
+                            &ext.total_viewport_frames,
+                        );
+                    }
+                    buf.unmap();
+                }
+            }
+        }
+    }
+
+    // 2. Execute raster SensorBatch readbacks (Camera / DepthCamera / RgbdCamera)
+    if let Some(ref sb) = ext.sensor_batch {
+        pipes.ensure_rgbd(dev);
+        let mut encoder = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("gz_v2_sensor_batch_encoder"),
+        });
+
+        struct RasterReadback {
+            job: V2RasterSensorJob,
+            rgb_buf: Option<(wgpu::Buffer, u32)>,
+            depth_buf: Option<wgpu::Buffer>,
+        }
+        let mut readbacks: Vec<RasterReadback> = Vec::with_capacity(sb.raster_jobs.len());
+
+        for job in &sb.raster_jobs {
+            let (rgb_staging, padded_bpr, depth_params, depth_out, depth_staging) = {
+                let b = pipes.get_or_create_sensor_bufs(dev, job.sensor_id, job.width, job.height);
+                (
+                    b.rgb_staging.clone(),
+                    b.padded_bpr,
+                    b.depth_params.clone(),
+                    b.depth_out.clone(),
+                    b.depth_staging.clone(),
+                )
+            };
+
+            let mut rgb_buf = None;
+            if job.want_rgb {
+                if let Some(img_id) = job.color_image_id {
+                    if let Some(gpu_img) = gpu_images.get(img_id) {
+                        encoder.copy_texture_to_buffer(
+                            wgpu::TexelCopyTextureInfo {
+                                texture: &gpu_img.texture,
+                                mip_level: 0,
+                                origin: wgpu::Origin3d::ZERO,
+                                aspect: wgpu::TextureAspect::All,
+                            },
+                            wgpu::TexelCopyBufferInfo {
+                                buffer: &rgb_staging,
+                                layout: wgpu::TexelCopyBufferLayout {
+                                    offset: 0,
+                                    bytes_per_row: Some(padded_bpr),
+                                    rows_per_image: Some(job.height),
+                                },
+                            },
+                            wgpu::Extent3d {
+                                width: job.width,
+                                height: job.height,
+                                depth_or_array_layers: 1,
+                            },
+                        );
+                        rgb_buf = Some((rgb_staging, padded_bpr));
+                    }
+                }
+            }
+
+            let mut depth_buf = None;
+            if job.want_depth {
+                let mut depth_view: Option<&wgpu::TextureView> = None;
+                for (main_ent, vd, pp) in &views {
+                    if main_ent == job.cam_entity {
+                        if let Some(vd) = vd {
+                            depth_view = Some(&vd.attachment.texture.default_view);
+                        } else if let Some(pp) = pp {
+                            if let Some(v) = pp.depth_only_view() {
+                                depth_view = Some(v);
+                            }
+                        }
+                        break;
+                    }
+                }
+                if let Some(dv) = depth_view {
+                    let fx = (job.width as f32) / (2.0 * (job.hfov * 0.5).tan());
+                    let params = V2RgbdDepthParams {
+                        width: job.width,
+                        height: job.height,
+                        near_plane: job.near_plane,
+                        depth_near: job.depth_near,
+                        depth_far_sq: job.depth_far * job.depth_far,
+                        fx,
+                        fy: fx,
+                        cx: job.width as f32 * 0.5,
+                        cy: job.height as f32 * 0.5,
+                        _p0: 0.0,
+                        _p1: 0.0,
+                        _p2: 0.0,
+                    };
+                    queue.write_buffer(&depth_params, 0, bytemuck::bytes_of(&params));
+                    let depth_bytes = (job.width as u64) * (job.height as u64) * 4;
+                    let bg = dev.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("gz_v2_rgbd_bg"),
+                        layout: pipes.rgbd_layout.as_ref().unwrap(),
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: wgpu::BindingResource::TextureView(dv),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: depth_params.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: depth_out.as_entire_binding(),
+                            },
+                        ],
+                    });
+                    {
+                        let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some("gz_v2_rgbd_depth_pass"),
+                            timestamp_writes: None,
+                        });
+                        cpass.set_pipeline(pipes.rgbd_pipeline.as_ref().unwrap());
+                        cpass.set_bind_group(0, &bg, &[]);
+                        cpass.dispatch_workgroups(job.width.div_ceil(8), job.height.div_ceil(8), 1);
+                    }
+                    encoder.copy_buffer_to_buffer(&depth_out, 0, &depth_staging, 0, depth_bytes);
+                    depth_buf = Some(depth_staging);
+                }
+            }
+
+            readbacks.push(RasterReadback {
+                job: job.clone(),
+                rgb_buf,
+                depth_buf,
+            });
+        }
+
+        queue.submit(std::iter::once(encoder.finish()));
+        for rb in &readbacks {
+            if let Some((ref buf, _)) = rb.rgb_buf {
+                buf.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+            }
+            if let Some(ref buf) = rb.depth_buf {
+                buf.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+            }
+        }
+        let _ = render_device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(Duration::from_millis(2000)),
+        });
+
+        let mut merged: Vec<(usize, SensorResultItem)> = sb.precomputed.clone();
+
+        for rb in readbacks {
+            let w = rb.job.width;
+            let h = rb.job.height;
+            let mut item = SensorResultItem {
+                sensor_id: rb.job.sensor_id,
+                kind: rb.job.kind,
+                width: w,
+                height: h,
+                output_mask: 0,
+                pixel_format: rb.job.pixel_format,
+                render_ms: rb.job.started_at.elapsed().as_secs_f32() * 1000.0,
+                ..Default::default()
+            };
+
+            if let Some((ref buf, padded_bpr)) = rb.rgb_buf {
+                if let Ok(mapped) = buf.slice(..).get_mapped_range() {
+                    let bpr = padded_bpr as usize;
+                    let rw = w as usize;
+                    let rh = h as usize;
+                    let want_rgba = rb.job.pixel_format == PF_R8G8B8A8
+                        || (rb.job.output_mask & SENSOR_OUT_RGBA) != 0;
+                    let want_bgr = rb.job.pixel_format == PF_B8G8R8;
+                    let want_l8 = rb.job.pixel_format == PF_L8;
+
+                    if want_rgba {
+                        let mut out = vec![0u8; rw * rh * 4];
+                        for y in 0..rh {
+                            let src = &mapped[y * bpr..y * bpr + rw * 4];
+                            let dst = &mut out[y * rw * 4..(y + 1) * rw * 4];
+                            dst.copy_from_slice(src);
+                            for px in dst.chunks_exact_mut(4) {
+                                px[3] = 255;
+                            }
+                        }
+                        item.rgb_data = out;
+                        item.pixel_format = PF_R8G8B8A8;
+                        item.output_mask |= SENSOR_OUT_RGBA;
+                    } else if want_l8 {
+                        let mut out = vec![0u8; rw * rh];
+                        for y in 0..rh {
+                            let src = &mapped[y * bpr..y * bpr + rw * 4];
+                            for x in 0..rw {
+                                let lum = 0.299 * src[x * 4] as f32
+                                    + 0.587 * src[x * 4 + 1] as f32
+                                    + 0.114 * src[x * 4 + 2] as f32;
+                                out[y * rw + x] = lum.round().clamp(0.0, 255.0) as u8;
+                            }
+                        }
+                        item.rgb_data = out;
+                        item.pixel_format = PF_L8;
+                        item.output_mask |= SENSOR_OUT_RGB;
+                    } else {
+                        let mut out = vec![0u8; rw * rh * 3];
+                        for y in 0..rh {
+                            let src = &mapped[y * bpr..y * bpr + rw * 4];
+                            let dst = &mut out[y * rw * 3..(y + 1) * rw * 3];
+                            for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(3)) {
+                                if want_bgr {
+                                    d[0] = s[2];
+                                    d[1] = s[1];
+                                    d[2] = s[0];
+                                } else {
+                                    d[0] = s[0];
+                                    d[1] = s[1];
+                                    d[2] = s[2];
+                                }
+                            }
+                        }
+                        item.rgb_data = out;
+                        item.pixel_format = if want_bgr { PF_B8G8R8 } else { PF_R8G8B8 };
+                        item.output_mask |= SENSOR_OUT_RGB;
+                    }
+                }
+                buf.unmap();
+            }
+
+            if let Some(ref buf) = rb.depth_buf {
+                if let Ok(mapped) = buf.slice(..).get_mapped_range() {
+                    let count = (w as usize) * (h as usize);
+                    let mut depth = vec![f32::INFINITY; count];
+                    let bytes = count * 4;
+                    if mapped.len() >= bytes {
+                        bytemuck::cast_slice_mut::<f32, u8>(&mut depth)
+                            .copy_from_slice(&mapped[..bytes]);
+                    }
+                    item.depth_data = depth;
+                    item.output_mask |= SENSOR_OUT_DEPTH;
+                }
+                buf.unmap();
+            }
+
+            merged.push((rb.job.item_index, item));
+        }
+
+        merged.sort_by_key(|(idx, _)| *idx);
+        let batch_res = SensorBatchResult {
+            world_epoch: sb.world_epoch,
+            batch_seq: sb.batch_seq,
+            sim_time: sb.sim_time,
+            results: merged.into_iter().map(|(_, r)| r).collect(),
+        };
+        let _ = sb.reply_tx.send(vec![encode_sensor_batch_result(&batch_res)]);
+    }
+
+    // 3. Viewport readbacks into Tier 1 CPU SHM rings
+    for vp_job in &ext.viewport_jobs {
+        let Some(gpu_img) = gpu_images.get(vp_job.color_image_id) else {
+            // Image asset still uploading; if a ViewportConfig reply was waiting, do not drop it silently
+            if let Some((ref tx, ref rep)) = vp_job.sync_reply {
+                let _ = tx.send(vec![encode_viewport_config_reply(rep)]);
+            }
+            continue;
+        };
+
+        let ring = pipes.get_or_create_viewport_ring(dev, vp_job.key, vp_job.width, vp_job.height);
+        let need_sync = vp_job.sync_reply.is_some() || vp_job.screenshot_out.is_some();
+
+        // Pick a staging buffer slot that is not currently in-flight
+        let mut slot_idx = None;
+        for off in 0..2 {
+            let cand = (ring.next_slot + off) % 2;
+            if ring.in_flight[cand].is_none() {
+                slot_idx = Some(cand);
+                break;
+            }
+        }
+        // If both staging buffers are in-flight and we need a synchronous reply, wait for one
+        if slot_idx.is_none() && need_sync {
+            let _ = render_device.poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: Some(Duration::from_millis(2000)),
+            });
+            for s in 0..2 {
+                if let Some(inf) = ring.in_flight[s].take() {
+                    ring.buffers[inf.slot_idx].unmap();
+                    slot_idx = Some(s);
+                    break;
+                }
+            }
+        }
+        let Some(slot_idx) = slot_idx else {
+            // Back-pressure: skip this async copy until GPU finishes the previous staging buffer
+            continue;
+        };
+        ring.next_slot = (slot_idx + 1) % 2;
+
+        let padded_bpr = ring.padded_bpr;
+        let staging_buf = &ring.buffers[slot_idx];
+        let mut encoder = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("gz_v2_vp_copy"),
+        });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &gpu_img.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: staging_buf,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bpr),
+                    rows_per_image: Some(vp_job.height),
+                },
+            },
+            wgpu::Extent3d {
+                width: vp_job.width,
+                height: vp_job.height,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(std::iter::once(encoder.finish()));
+
+        if need_sync {
+            let slice = staging_buf.slice(..);
+            slice.map_async(wgpu::MapMode::Read, |_| {});
+            let _ = render_device.poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: Some(Duration::from_millis(2000)),
+            });
+            if let Ok(mapped) = slice.get_mapped_range() {
+                let _ = publish_shm_frame_from_mapped(
+                    &mapped,
+                    padded_bpr,
+                    vp_job.width,
+                    vp_job.height,
+                    vp_job.pixel_format,
+                    vp_job.camera_id,
+                    vp_job.generation,
+                    &vp_job.shm_writer,
+                    &vp_job.notify_pub,
+                    &vp_job.frame_id_counter,
+                    &vp_job.fps_state,
+                    vp_job.started_at,
+                    &ext.total_viewport_frames,
+                );
+            }
+            staging_buf.unmap();
+
+            if let Some(ref shot_path) = vp_job.screenshot_out {
+                if save_shm_screenshot_png(&vp_job.shm_writer, shot_path) {
+                    ext.screenshot_saved.store(true, Ordering::Release);
+                }
+            }
+            if let Some((ref tx, ref rep)) = vp_job.sync_reply {
+                let _ = tx.send(vec![encode_viewport_config_reply(rep)]);
+            }
+        } else {
+            // Non-stalling async staging readback: map_async completes on GPU while Bevy renders frame N+1!
+            let ready = Arc::new(AtomicBool::new(false));
+            let ready_cb = ready.clone();
+            staging_buf.slice(..).map_async(wgpu::MapMode::Read, move |res| {
+                if res.is_ok() {
+                    ready_cb.store(true, Ordering::Release);
+                }
+            });
+            ring.in_flight[slot_idx] = Some(InFlightViewportCopy {
+                slot_idx,
+                ready,
+                camera_id: vp_job.camera_id,
+                generation: vp_job.generation,
+                width: vp_job.width,
+                height: vp_job.height,
+                padded_bpr,
+                pixel_format: vp_job.pixel_format,
+                shm_writer: vp_job.shm_writer.clone(),
+                notify_pub: vp_job.notify_pub.clone(),
+                frame_id_counter: vp_job.frame_id_counter.clone(),
+                fps_state: vp_job.fps_state.clone(),
+                started_at: vp_job.started_at,
+            });
+        }
+    }
+}
+
+// ============================================================================
+// Bevy Protocol v2 Plugin
+// ============================================================================
+
+pub struct RemoteV2Plugin {
+    pub config: V2ServerConfig,
+}
+
+impl Plugin for RemoteV2Plugin {
+    fn build(&self, app: &mut App) {
+        let server = V2ServerState::new(self.config.clone());
+        let extracted = V2ExtractedFrame {
+            viewport_jobs: Vec::new(),
+            sensor_batch: None,
+            total_viewport_frames: server.total_viewport_frames.clone(),
+            screenshot_saved: server.screenshot_saved.clone(),
+        };
+        let shared_gpu = V2SharedGpuHandles::default();
+
+        app.insert_resource(server)
+            .insert_resource(extracted)
+            .insert_resource(shared_gpu.clone())
+            .add_plugins(ExtractResourcePlugin::<V2ExtractedFrame>::default())
+            .add_systems(Startup, spawn_v2_anchor_camera_system)
+            .add_systems(First, v2_pace_and_wake_system)
+            .add_systems(
+                Update,
+                (
+                    v2_server_update_system,
+                    sync_v2_visual_overrides_system,
+                )
+                    .chain(),
+            );
+
+        if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
+            render_app
+                .insert_resource(shared_gpu)
+                .insert_resource(V2RenderPipelines::default())
+                .add_systems(Render, capture_v2_gpu_handles_system)
+                .add_systems(
+                    RenderGraph,
+                    v2_render_finish_system.in_set(RenderGraphSystems::Finish),
+                );
+        }
+    }
+}
+
+// ============================================================================
+// Unit Tests (RayPick, RayTable rolling shutter, RenderLayers visibility mask)
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn look_at_pose_gz(eye: Vec3, target: Vec3) -> Pose3d {
+        let fwd = (target - eye).normalize();
+        let right = fwd.cross(Vec3::Z).normalize();
+        let up = right.cross(fwd).normalize();
+        let left = -right;
+        let m = Mat3::from_cols(fwd, left, up);
+        let q = Quat::from_mat3(&m);
+        Pose3d {
+            px: eye.x as f64,
+            py: eye.y as f64,
+            pz: eye.z as f64,
+            qx: q.x as f64,
+            qy: q.y as f64,
+            qz: q.z as f64,
+            qw: q.w as f64,
+        }
+    }
+
+    #[test]
+    fn test_visibility_mask_render_layers_isolation() {
+        let gui_only = visibility_mask_to_render_layers(GZ_VISIBILITY_GUI);
+        let sensor_cam = visibility_mask_to_render_layers(GZ_VISIBILITY_ALL & !GZ_VISIBILITY_GUI);
+        let viewport_cam = visibility_mask_to_render_layers(0xFFFF_FFFF);
+        let world_visual = visibility_mask_to_render_layers(GZ_VISIBILITY_ALL);
+
+        // Sensor cameras must NOT see GUI-only overlays (grid/gizmos/markers)
+        assert!(!sensor_cam.intersects(&gui_only));
+        // Viewport cameras see BOTH world visuals AND GUI overlays
+        assert!(viewport_cam.intersects(&gui_only));
+        assert!(viewport_cam.intersects(&world_visual));
+        // Sensor cameras DO see world visuals
+        assert!(sensor_cam.intersects(&world_visual));
+        // Custom disjoint bitmasks stay isolated
+        let bit4 = visibility_mask_to_render_layers(1u32 << 4);
+        let bit5 = visibility_mask_to_render_layers(1u32 << 5);
+        assert!(!bit4.intersects(&bit5));
+    }
+
+    #[test]
+    fn test_ray_pick_bvh_explicit_and_camera_uv_and_mask() {
+        let mut meshes = Assets::<Mesh>::default();
+        let box_h = meshes.add(Cuboid::new(1.0, 1.0, 1.0));
+        let mut bvh = V2BvhCache::default();
+
+        // Box at Gazebo (0, 0, 0.5) -> Bevy (0, 0.5, 0)
+        let box_world = Mat4::from_translation(gz_to_bevy_dir(Vec3::new(0.0, 0.0, 0.5)));
+        let snaps = vec![MeshInstanceSnap {
+            mesh_id: box_h.id(),
+            world_mat: box_world,
+            visibility_mask: GZ_VISIBILITY_ALL & !GZ_VISIBILITY_GUI,
+            entity_id: 100,
+            visual_id: 11,
+            visual_name: "target_box".into(),
+            label: 7,
+            instance_id: 1,
+            has_temperature: true,
+            temperature: 340.0,
+            reflectivity: 0.8,
+            lin_vel_bevy: Vec3::ZERO,
+            ang_vel_bevy: Vec3::ZERO,
+        }];
+        bvh.rebuild_tlas_if_needed(1, &meshes, &snaps);
+
+        // 1. Explicit ray from (4, 0, 0.5) along (-1, 0, 0) hits +X face at (0.5, 0, 0.5), dist=3.5
+        let hit = bvh
+            .raycast_pick_gz(Vec3::new(4.0, 0.0, 0.5), Vec3::NEG_X, 0xFFFF_FFFF)
+            .expect("explicit ray hit");
+        assert_eq!(hit.entity_id, 100);
+        assert_eq!(hit.visual_id, 11);
+        assert!((hit.distance - 3.5).abs() < 1e-3, "dist={}", hit.distance);
+        assert!((hit.hit_pos[0] - 0.5).abs() < 1e-3);
+        assert!((hit.hit_normal[0] - 1.0).abs() < 1e-3);
+
+        // 2. Visibility mask exclusion (GUI-only mask must miss the world box)
+        assert!(
+            bvh.raycast_pick_gz(Vec3::new(4.0, 0.0, 0.5), Vec3::NEG_X, GZ_VISIBILITY_GUI)
+                .is_none()
+        );
+
+        // 3. Camera-UV (0.5, 0.5) pick aimed directly at target_box center
+        let cam_pose = look_at_pose_gz(Vec3::new(4.0, 0.0, 1.2), Vec3::new(0.0, 0.0, 0.5));
+        let (orig, dir) = camera_uv_to_gz_ray(&cam_pose, 1.0472, 320, 240, 0.5, 0.5, false);
+        let cam_hit = bvh
+            .raycast_pick_gz(orig, dir, 0xFFFF_FFFF)
+            .expect("camera UV pick hit");
+        assert_eq!(cam_hit.entity_id, 100);
+        assert!(cam_hit.distance > 3.0 && cam_hit.distance < 4.2);
+    }
+
+    #[test]
+    fn test_ray_table_rolling_shutter_and_thermal_seg_cpu_trace() {
+        let mut meshes = Assets::<Mesh>::default();
+        let box_h = meshes.add(Cuboid::new(1.0, 1.0, 1.0));
+        let mut bvh = V2BvhCache::default();
+
+        // Box at Gazebo (0, 0, 0.5), moving along +X at +2.0 m/s!
+        let box_world = Mat4::from_translation(gz_to_bevy_dir(Vec3::new(0.0, 0.0, 0.5)));
+        let snaps = vec![MeshInstanceSnap {
+            mesh_id: box_h.id(),
+            world_mat: box_world,
+            visibility_mask: 0xFFFF_FFFF,
+            entity_id: 100,
+            visual_id: 11,
+            visual_name: "moving_box".into(),
+            label: 7,
+            instance_id: 3,
+            has_temperature: true,
+            temperature: 340.0,
+            reflectivity: 0.8,
+            lin_vel_bevy: gz_to_bevy_dir(Vec3::new(2.0, 0.0, 0.0)),
+            ang_vel_bevy: Vec3::ZERO,
+        }];
+        bvh.rebuild_tlas_if_needed(1, &meshes, &snaps);
+
+        // Sensor at Gazebo (4, 0, 0.5) looking along -X
+        let pose = look_at_pose_gz(Vec3::new(4.0, 0.0, 0.5), Vec3::new(0.0, 0.0, 0.5));
+        let (origin, bx, by, bz) = gz_pose_to_bevy_basis(&pose);
+
+        // Ray 0 at dt=0.0s -> hits face at x=0.5 -> distance 3.5m
+        // Ray 1 at dt=+0.1s -> box moved +0.2m toward sensor (x=0.7) -> distance 3.3m!
+        let rt = vec![
+            V2RayTableEntry {
+                origin_local: [0.0, 0.0, 0.0],
+                time_offset_s: 0.0,
+                dir_local: [1.0, 0.0, 0.0],
+                _pad: 0.0,
+            },
+            V2RayTableEntry {
+                origin_local: [0.0, 0.0, 0.0],
+                time_offset_s: 0.1,
+                dir_local: [1.0, 0.0, 0.0],
+                _pad: 0.0,
+            },
+        ];
+        let params = V2TraceParams {
+            origin: origin.to_array(),
+            range_min: 0.1,
+            basis_x: bx.to_array(),
+            range_max: 25.0,
+            basis_y: by.to_array(),
+            h_min: 0.0,
+            basis_z: bz.to_array(),
+            h_step: 0.0,
+            width: 2,
+            height: 1,
+            v_min: 0.0,
+            v_step: 0.0,
+            tlas_node_count: bvh.tlas_nodes.len() as u32,
+            ray_count: 2,
+            mode: 1,
+            visibility_mask: 0xFFFF_FFFF,
+            tan_half_h: 0.0,
+            tan_half_v: 0.0,
+            ambient_temp: 295.0,
+            seg_type: 0,
+        };
+        let hits = bvh.trace_rays_cpu(&params, &rt);
+        assert_eq!(hits.len(), 2);
+        assert!((hits[0].distance - 3.5).abs() < 1e-3, "r0={}", hits[0].distance);
+        assert!((hits[1].distance - 3.3).abs() < 1e-3, "r1={}", hits[1].distance);
+        assert!(hits[0].aux > 0.1);
+        assert_eq!(hits[0].semantic_id, 7);
+
+        // Mode 2: pinhole thermal + segmentation center pixel hits box (temp=340K, label=7)
+        let p_cam = V2TraceParams {
+            width: 1,
+            height: 1,
+            ray_count: 1,
+            mode: 2,
+            tan_half_h: 0.577,
+            tan_half_v: 0.577,
+            ambient_temp: 295.0,
+            seg_type: 0,
+            ..params
+        };
+        let chits = bvh.trace_rays_cpu(&p_cam, &[]);
+        assert!((chits[0].aux - 340.0).abs() < 1e-3);
+        assert_eq!(chits[0].semantic_id, 7);
+    }
+}

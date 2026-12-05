@@ -22,6 +22,9 @@ image = { version = "0.25.10", default-features = false, features = ["png", "jpe
 wgpu = { version = "30", default-features = false }
 wgpu-hal = { version = "30", default-features = false }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 wgpu = { version = "30", default-features = false, features = ["metal"] }
 wgpu-hal = { version = "30", default-features = false, features = ["metal"] }
@@ -32,7 +35,6 @@ objc2-metal = "0.3.2"
 wgpu = { version = "30", default-features = false, features = ["vulkan"] }
 wgpu-hal = { version = "30", default-features = false, features = ["vulkan"] }
 ash = "0.38"
-libc = "0.2"
 
 [build-dependencies]
 cc = "1.5.1"
