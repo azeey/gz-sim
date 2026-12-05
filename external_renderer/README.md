@@ -159,9 +159,13 @@ Automatically injects `ExternalRendererSystem` and launches Gazebo's Qt GUI with
 
 ---
 
-## Bevy Quality Tiers & Environment Options
+## Bevy Quality Tiers, `RemoteRenderSettings` GUI Plugin & Environment Options
 
-* **Quality Tiers (`low` / `medium` / `high` / `ultra`):**
+* **Runtime GUI Controls (`RemoteRenderSettings` plugin — Wire Protocol v2):**
+  * Automatically docked at the top of the right panel in `run_with_remote_bevy.sh`, `run_with_remote_ogre2.sh`, and `run_scene.py <scene> remote-bevy|remote-ogre2` (or add manually from Gazebo's plugin menu, or opt out via `--no-settings-panel` / `GZ_RENDERING_REMOTE_NO_SETTINGS_PANEL=1`).
+  * Switch quality tiers (**`Low`** / **`Medium`** / **`High`** / **`Ultra`**) live at runtime, toggle individual rendering features (**IBL**, **Ambient Occlusion / SSAO+TAA**, **Global Illumination**, **Shadows**, **Bloom**, **AgX Tonemapping**, **MSAA**), adjust **Exposure EV** and **IBL Intensity** sliders, or click **Reset Defaults**.
+  * Controls automatically reflect each external renderer's live capabilities (`Bevy 0.20` supports all tiers/toggles/sliders; `Ogre2` exposes live `Shadows` toggling while unsupported controls stay cleanly disabled).
+* **Startup Quality Tiers (`low` / `medium` / `high` / `ultra`):**
   * Set at startup with `--quality <tier>` / `GZ_BEVY_QUALITY_PRESET=<tier>` (e.g. `./scripts/run_with_remote_bevy.sh --quality medium shapes.sdf -r` or `GZ_RENDERING_REMOTE_ARGS="--quality medium" ./examples/gltf_showcase/run_scene.py helmet remote-bevy`).
   * In legacy Protocol v1 (`ExternalRendererGui`), tiers can also be switched live via the HUD chips.
 * **Default Studio IBL:**

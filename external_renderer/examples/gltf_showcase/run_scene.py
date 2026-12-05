@@ -176,7 +176,8 @@ def prepare_bevy(sc: dict, tmp_dir: Path, port: int) -> tuple[Path, Path, dict[s
 
 
 def prepare_remote(
-    sc: dict, backend: str, tmp_dir: Path, port: int
+    sc: dict, backend: str, tmp_dir: Path, port: int,
+    include_settings_panel: bool = True,
 ) -> tuple[Path, Path, dict[str, str], list[str], list[str]]:
     sid = sc["id"]
     session = f"gltf_remote_{backend}_{sid}"
@@ -215,6 +216,31 @@ def prepare_remote(
         gui_xml,
         count=1,
     )
+    if include_settings_panel and 'filename="RemoteRenderSettings"' not in gui_xml:
+        settings_plugin = (
+            '<!-- Remote render settings -->\n'
+            '<plugin filename="RemoteRenderSettings" name="Remote Render Settings">\n'
+            '  <gz-gui>\n'
+            '    <title>Remote Render Settings</title>\n'
+            '    <property type="bool" key="showTitleBar">true</property>\n'
+            '    <property type="string" key="state">docked</property>\n'
+            '  </gz-gui>\n'
+            '</plugin>\n\n'
+        )
+        if '<plugin filename="ComponentInspector"' in gui_xml:
+            gui_xml = gui_xml.replace(
+                '<plugin filename="ComponentInspector"',
+                settings_plugin + '<plugin filename="ComponentInspector"',
+                1,
+            )
+        elif '<plugin filename="EntityTree"' in gui_xml:
+            gui_xml = gui_xml.replace(
+                '<plugin filename="EntityTree"',
+                settings_plugin + '<plugin filename="EntityTree"',
+                1,
+            )
+        else:
+            gui_xml = gui_xml.rstrip() + "\n\n" + settings_plugin
     gui_out = tmp_dir / f"{sid}_remote_{backend}_gui.config"
     gui_out.write_text(gui_xml, encoding="utf-8")
 
@@ -349,6 +375,11 @@ def main() -> None:
         help="Renderer engine (default: bevy; use remote-bevy or remote-ogre2 for gz-rendering-remote v2)",
     )
     ap.add_argument("--port", type=int, default=17447, help="Zenoh endpoint port (default: 17447)")
+    ap.add_argument(
+        "--no-settings-panel",
+        action="store_true",
+        help="With remote-bevy/remote-ogre2, omit the docked RemoteRenderSettings GUI plugin",
+    )
     ap.add_argument("--dry-run", action="store_true", help="Print the shell command without running it")
     args, extra = ap.parse_known_args()
 
@@ -362,12 +393,20 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix=f"gz_gltf_{sc['id']}_") as td:
         tmp_dir = Path(td)
         server_cmd: list[str] | None = None
+        include_settings = (
+            not args.no_settings_panel
+            and os.environ.get("GZ_RENDERING_REMOTE_NO_SETTINGS_PANEL", "0") != "1"
+        )
         if engine == "bevy":
             _sdf, _gui, extra_env, gz_args = prepare_bevy(sc, tmp_dir, args.port)
         elif engine == "remote-bevy":
-            _sdf, _gui, extra_env, gz_args, server_cmd = prepare_remote(sc, "bevy", tmp_dir, args.port)
+            _sdf, _gui, extra_env, gz_args, server_cmd = prepare_remote(
+                sc, "bevy", tmp_dir, args.port, include_settings_panel=include_settings
+            )
         elif engine == "remote-ogre2":
-            _sdf, _gui, extra_env, gz_args, server_cmd = prepare_remote(sc, "ogre2", tmp_dir, args.port)
+            _sdf, _gui, extra_env, gz_args, server_cmd = prepare_remote(
+                sc, "ogre2", tmp_dir, args.port, include_settings_panel=include_settings
+            )
         elif engine == "blender-gz":
             _sdf, _gui, extra_env, gz_args = prepare_blender_gz(sc, tmp_dir, args.port)
         else:

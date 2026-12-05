@@ -239,6 +239,7 @@ class RemoteOgre2Server
     SensorBatch,
     ViewportConfig,
     AssetBlob,
+    RendererSettings,
   };
 
   struct PendingRpc
@@ -277,6 +278,11 @@ class RemoteOgre2Server
   std::vector<uint8_t> HandleSensorBatch(const uint8_t *_data, size_t _len);
   std::vector<uint8_t> HandleViewportConfig(const uint8_t *_data, size_t _len);
   std::vector<uint8_t> HandleAssetBlob(const uint8_t *_data, size_t _len);
+  std::vector<uint8_t> HandleRendererSettings(
+      const uint8_t *_data, size_t _len);
+
+  gz::rendering::remote::RendererSettings BuildRendererSettings() const;
+  void ApplyShadowsEnabled(bool _enabled);
 
   // Scene delta application
   void ApplyDeltaBatch(const gz::rendering::remote::SceneDeltaBatch &_batch);
@@ -393,6 +399,7 @@ class RemoteOgre2Server
 
   bool screenshotSaved_ = false;
   uint64_t totalViewportFrames_ = 0;
+  bool shadowsEnabled_ = true;
 };
 
 }  // namespace gz::ext_render::remote_server

@@ -23,6 +23,7 @@ set -euo pipefail
 #   --screenshot-path <png>
 #   --screenshot-after-frames <n>
 #   --max-frames <n>
+#   --no-settings-panel
 #   --verbose
 #
 # Environment overrides:
@@ -57,6 +58,10 @@ GZ_SIM_ARGS=()
 WORLD_IN=""
 CLI_CAM_POSE=""
 CLI_HFOV=""
+INCLUDE_SETTINGS_PANEL=1
+if [[ "${GZ_RENDERING_REMOTE_NO_SETTINGS_PANEL:-0}" == "1" ]]; then
+  INCLUDE_SETTINGS_PANEL=0
+fi
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -110,6 +115,10 @@ while [[ $# -gt 0 ]]; do
       CLI_HFOV="$2"
       SERVER_EXTRA_ARGS+=(--camera-hfov "$2")
       shift 2
+      ;;
+    --no-settings-panel)
+      INCLUDE_SETTINGS_PANEL=0
+      shift
       ;;
     --headless|--default-viewport|--verbose)
       SERVER_EXTRA_ARGS+=("$1")
@@ -240,14 +249,14 @@ if [[ -n "${WORLD_ABS}" ]]; then
   python3 - "${WORLD_ABS}" "${TMP_WORLD}" "${BASE_GUI_CFG}" "${TMP_GUI}" \
     "${GZ_RENDERING_REMOTE_ENDPOINT}" "${GZ_RENDERING_REMOTE_SESSION}" \
     "${GZ_RENDERING_REMOTE_TRANSPORT}" "${GUI_REMOTE_ROLE}" \
-    "${CLI_CAM_POSE}" "${CLI_HFOV}" <<'PY'
+    "${CLI_CAM_POSE}" "${CLI_HFOV}" "${INCLUDE_SETTINGS_PANEL}" <<'PY'
 import math, re, sys
 
 (
     src_sdf, dst_sdf, src_gui, dst_gui,
     endpoint, session, transport, role,
-    cli_pose, cli_hfov,
-) = sys.argv[1:11]
+    cli_pose, cli_hfov, include_settings_panel,
+) = sys.argv[1:12]
 
 text = open(src_sdf, "r", encoding="utf-8").read()
 
@@ -346,6 +355,33 @@ if "<camera_pose>" in gui_text:
         gui_text,
         count=1,
     )
+
+if include_settings_panel == "1" and 'filename="RemoteRenderSettings"' not in gui_text:
+    settings_plugin = (
+        '<!-- Remote render settings -->\n'
+        '<plugin filename="RemoteRenderSettings" name="Remote Render Settings">\n'
+        '  <gz-gui>\n'
+        '    <title>Remote Render Settings</title>\n'
+        '    <property type="bool" key="showTitleBar">true</property>\n'
+        '    <property type="string" key="state">docked</property>\n'
+        '  </gz-gui>\n'
+        '</plugin>\n\n'
+    )
+    if '<plugin filename="ComponentInspector"' in gui_text:
+        gui_text = gui_text.replace(
+            '<plugin filename="ComponentInspector"',
+            settings_plugin + '<plugin filename="ComponentInspector"',
+            1,
+        )
+    elif '<plugin filename="EntityTree"' in gui_text:
+        gui_text = gui_text.replace(
+            '<plugin filename="EntityTree"',
+            settings_plugin + '<plugin filename="EntityTree"',
+            1,
+        )
+    else:
+        gui_text = gui_text.rstrip() + "\n\n" + settings_plugin
+
 open(dst_gui, "w", encoding="utf-8").write(gui_text)
 PY
 

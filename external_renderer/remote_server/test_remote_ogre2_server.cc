@@ -720,6 +720,50 @@ int main(int argc, char **argv)
               << " px])" << std::endl;
   }
 
+  // 10b. RendererSettingsQueryable (Get, SetFeatures for Shadows, ResetDefaults)
+  {
+    proto::RendererSettingsRequest req;
+    req.op = static_cast<uint8_t>(proto::RendererSettingsOp::Get);
+    proto::RendererSettingsReply rep;
+    CHECK(guiTransport.CallRendererSettings(session, req, rep, 3000),
+          "RendererSettings Get failed");
+    CHECK(rep.ok == 1, "RendererSettings Get ok != 1");
+    CHECK(rep.current.backend_name == "Ogre2",
+          "RendererSettings expected backend_name == Ogre2");
+    CHECK(rep.current.supported_features == proto::kFeatureShadows,
+          "RendererSettings expected supported_features == kFeatureShadows");
+    CHECK((rep.current.enabled_features & proto::kFeatureShadows) != 0u,
+          "RendererSettings expected shadows initially enabled");
+
+    // Disable Shadows live
+    proto::RendererSettingsRequest offReq;
+    offReq.op = static_cast<uint8_t>(proto::RendererSettingsOp::SetFeatures);
+    offReq.feature_mask = proto::kFeatureShadows | proto::kFeatureIbl;
+    offReq.feature_values = proto::kFeatureIbl;  // Shadows OFF, unsupported IBL ignored
+    proto::RendererSettingsReply offRep;
+    CHECK(guiTransport.CallRendererSettings(session, offReq, offRep, 3000),
+          "RendererSettings SetFeatures(off) failed");
+    CHECK(offRep.ok == 1, "RendererSettings SetFeatures(off) ok != 1");
+    CHECK((offRep.current.enabled_features & proto::kFeatureShadows) == 0u,
+          "RendererSettings expected shadows disabled");
+    CHECK((offRep.current.enabled_features & proto::kFeatureIbl) == 0u,
+          "RendererSettings must not enable unsupported IBL bit");
+
+    // ResetDefaults restores Shadows ON
+    proto::RendererSettingsRequest resetReq;
+    resetReq.op = static_cast<uint8_t>(proto::RendererSettingsOp::ResetDefaults);
+    proto::RendererSettingsReply resetRep;
+    CHECK(guiTransport.CallRendererSettings(session, resetReq, resetRep, 3000),
+          "RendererSettings ResetDefaults failed");
+    CHECK(resetRep.ok == 1, "RendererSettings ResetDefaults ok != 1");
+    CHECK((resetRep.current.enabled_features & proto::kFeatureShadows) != 0u,
+          "RendererSettings ResetDefaults expected shadows restored");
+
+    std::cout << "[PASS] 9. RendererSettingsQueryable (backend="
+              << rep.current.backend_name
+              << ", shadows toggle off/reset verified)" << std::endl;
+  }
+
   // 11. GUI disconnect -> verify gui/<cid> GC without affecting world/*
   {
     auto discPub = guiTransport.DeclarePublisher(
@@ -739,7 +783,7 @@ int main(int argc, char **argv)
           "SceneMeta after GUI disconnect failed");
     CHECK(mrep.entries.size() >= 3,
           "World entities must survive GUI disconnect");
-    std::cout << "[PASS] 9. ClientDisconnect GC (world intact: "
+    std::cout << "[PASS] 10. ClientDisconnect GC (world intact: "
               << mrep.entries.size() << " entries)" << std::endl;
   }
 

@@ -29,6 +29,7 @@ set -euo pipefail
 #   --target-fps <fps>
 #   --width <px>  --height <px>
 #   --session <name>  --endpoint <tcp/...>
+#   --no-settings-panel             # Do not dock the RemoteRenderSettings GUI panel
 #   --verbose
 #
 # Environment overrides:
@@ -68,6 +69,10 @@ HAS_CLI_ENV_MAP=0
 HAS_CLI_IBL_INTENSITY=0
 CLI_CAM_POSE=""
 CLI_HFOV=""
+INCLUDE_SETTINGS_PANEL=1
+if [[ "${GZ_RENDERING_REMOTE_NO_SETTINGS_PANEL:-0}" == "1" ]]; then
+  INCLUDE_SETTINGS_PANEL=0
+fi
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -144,6 +149,10 @@ while [[ $# -gt 0 ]]; do
     --no-default-ibl)
       HAS_CLI_ENV_MAP=1
       BEVY_EXTRA_ARGS+=("$1")
+      shift
+      ;;
+    --no-settings-panel)
+      INCLUDE_SETTINGS_PANEL=0
       shift
       ;;
     --exit-after-screenshot|--enable-default-viewport|--default-viewport|--verbose)
@@ -256,15 +265,15 @@ if [[ -n "${WORLD_ABS}" ]]; then
     "${GZ_RENDERING_REMOTE_ENDPOINT}" "${GZ_RENDERING_REMOTE_SESSION}" \
     "${GZ_RENDERING_REMOTE_TRANSPORT}" "${REMOTE_GUI_ROLE}" \
     "${HAS_CLI_ENV_MAP}" "${HAS_CLI_IBL_INTENSITY}" \
-    "${CLI_CAM_POSE}" "${CLI_HFOV}" <<'PY'
+    "${CLI_CAM_POSE}" "${CLI_HFOV}" "${INCLUDE_SETTINGS_PANEL}" <<'PY'
 import math, os, re, sys
 
 (
     src_sdf, dst_sdf, src_gui, dst_gui, dst_args,
     endpoint, session, transport, role,
     has_cli_env_map, has_cli_ibl_intensity,
-    cli_cam_pose, cli_hfov,
-) = sys.argv[1:14]
+    cli_cam_pose, cli_hfov, include_settings_panel,
+) = sys.argv[1:15]
 
 world_dir = os.path.dirname(os.path.abspath(src_sdf))
 text = open(src_sdf, "r", encoding="utf-8").read()
@@ -411,6 +420,26 @@ if eff_hfov_deg is not None:
             gui_text,
             count=1,
         )
+if include_settings_panel == "1" and 'filename="RemoteRenderSettings"' not in gui_text:
+    settings_plugin = (
+        '\n<!-- Remote renderer quality & feature settings -->\n'
+        '<plugin filename="RemoteRenderSettings" name="Remote Render Settings">\n'
+        '  <gz-gui>\n'
+        '    <title>Remote Render Settings</title>\n'
+        '    <property type="bool" key="showTitleBar">true</property>\n'
+        '    <property type="string" key="state">docked</property>\n'
+        '  </gz-gui>\n'
+        '</plugin>\n\n'
+    )
+    if 'filename="ComponentInspector"' in gui_text:
+        gui_text = re.sub(
+            r'(<plugin\b[^>]*filename="ComponentInspector")',
+            settings_plugin + r"\1",
+            gui_text,
+            count=1,
+        )
+    else:
+        gui_text += settings_plugin
 open(dst_gui, "w", encoding="utf-8").write(gui_text)
 
 # Write extracted Bevy CLI defaults (one token per line for safe Bash 3.2 reading)

@@ -1365,6 +1365,15 @@ impl GiBakeState {
         }
     }
 
+    /// Cancel any in-flight background bake and restart the settle counter so stale
+    /// irradiance volumes from superseded settings (e.g. a previous exposure EV or
+    /// IBL intensity) can never land after a runtime settings change.
+    pub fn invalidate(&mut self) {
+        self.running = None;
+        self.stable_frames = 0;
+        self.waiting_since = None;
+    }
+
     /// True once the lighting on screen reflects the current scene, i.e. there is
     /// no bake pending or running. Used to hold back automatic screenshots.
     pub fn settled(&self) -> bool {
@@ -1433,77 +1442,8 @@ pub fn gi_bake_system(
         return;
     }
 
-    // Apply a finished bake.
-    let finished = match gi.running.as_ref().map(|rx| rx.try_recv()) {
-        Some(Ok(out)) => Some(out),
-        Some(Err(crossbeam_channel::TryRecvError::Disconnected)) => {
-            warn!("Global illumination bake failed; keeping the previous lighting");
-            gi.running = None;
-            gi.baked_signature = Some(gi.signature);
-            None
-        }
-        _ => None,
-    };
-    if let Some(out) = finished {
-        gi.running = None;
-        let mut image = Image::new(
-            Extent3d {
-                width: out.dims.x,
-                height: out.dims.y * 2,
-                depth_or_array_layers: out.dims.z * 3,
-            },
-            TextureDimension::D3,
-            out.texels,
-            TextureFormat::Rgba16Float,
-            RenderAssetUsages::RENDER_WORLD,
-        );
-        image.sampler = bevy::image::ImageSampler::linear();
-        if let Some(old) = gi.probe.take() {
-            commands.entity(old).despawn();
-        }
-        let probe = commands
-            .spawn((
-                LightProbe::default(),
-                IrradianceVolume {
-                    voxels: images.add(image),
-                    intensity: VOLUME_SCALE,
-                    affects_lightmapped_meshes: true,
-                },
-                Transform::from_translation(out.center).with_scale(out.size),
-            ))
-            .id();
-        gi.probe = Some(probe);
-        gi.baked_signature = Some(out.signature);
-        gi.cell_size = Some(out.cell_size);
-
-        // Reflection probe: a cubemap of the lit scene, projected onto the scene bounds so
-        // surfaces reflect what is actually next to them rather than the open sky.
-        if let Some(old) = gi.reflection_probe.take() {
-            commands.entity(old).despawn();
-        }
-        if let Some(reflection) = out.reflection {
-            let cubemap = cubemap_image_from_rgba16f(REFLECTION_FACE_SIZE, reflection.faces);
-            // Uniform scale keeps cubemap directions undistorted; the box is given separately.
-            let scale = reflection.influence.max(1e-3);
-            let entity = commands
-                .spawn((
-                    LightProbe::default(),
-                    GeneratedEnvironmentMapLight {
-                        environment_map: images.add(cubemap),
-                        intensity: VOLUME_SCALE,
-                        rotation: Quat::IDENTITY,
-                        affects_lightmapped_mesh_diffuse: true,
-                    },
-                    ParallaxCorrection::Custom(reflection.room_half / scale),
-                    Transform::from_translation(reflection.origin).with_scale(Vec3::splat(scale)),
-                ))
-                .id();
-            gi.reflection_probe = Some(entity);
-        }
-        info!("Baked global illumination: {}", out.summary);
-    }
-
-    // A signature of everything the bake depends on except object motion.
+    // Compute the current scene/lighting/exposure signature BEFORE checking any finished
+    // background bake so stale bakes from superseded settings can never be installed.
     let mut entities = 0u64;
     for (entity, mesh, material, _) in mesh_q.iter() {
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -1552,10 +1492,83 @@ pub fn gi_bake_system(
     quality.exposure_ev.to_bits().hash(&mut h);
     let signature = h.finish();
 
+    // Apply a finished bake ONLY if its signature still matches the current scene & settings.
+    let finished = match gi.running.as_ref().map(|rx| rx.try_recv()) {
+        Some(Ok(out)) => Some(out),
+        Some(Err(crossbeam_channel::TryRecvError::Disconnected)) => {
+            warn!("Global illumination bake failed; keeping the previous lighting");
+            gi.running = None;
+            gi.baked_signature = Some(gi.signature);
+            None
+        }
+        _ => None,
+    };
+    if let Some(out) = finished {
+        gi.running = None;
+        if out.signature != signature {
+            debug!("Discarding stale global illumination bake (signature changed while in flight)");
+        } else {
+            let mut image = Image::new(
+                Extent3d {
+                    width: out.dims.x,
+                    height: out.dims.y * 2,
+                    depth_or_array_layers: out.dims.z * 3,
+                },
+                TextureDimension::D3,
+                out.texels,
+                TextureFormat::Rgba16Float,
+                RenderAssetUsages::RENDER_WORLD,
+            );
+            image.sampler = bevy::image::ImageSampler::linear();
+            if let Some(old) = gi.probe.take() {
+                commands.entity(old).despawn();
+            }
+            let probe = commands
+                .spawn((
+                    LightProbe::default(),
+                    IrradianceVolume {
+                        voxels: images.add(image),
+                        intensity: VOLUME_SCALE,
+                        affects_lightmapped_meshes: true,
+                    },
+                    Transform::from_translation(out.center).with_scale(out.size),
+                ))
+                .id();
+            gi.probe = Some(probe);
+            gi.baked_signature = Some(out.signature);
+            gi.cell_size = Some(out.cell_size);
+
+            // Reflection probe: a cubemap of the lit scene, projected onto the scene bounds so
+            // surfaces reflect what is actually next to them rather than the open sky.
+            if let Some(old) = gi.reflection_probe.take() {
+                commands.entity(old).despawn();
+            }
+            if let Some(reflection) = out.reflection {
+                let cubemap = cubemap_image_from_rgba16f(REFLECTION_FACE_SIZE, reflection.faces);
+                // Uniform scale keeps cubemap directions undistorted; the box is given separately.
+                let scale = reflection.influence.max(1e-3);
+                let entity = commands
+                    .spawn((
+                        LightProbe::default(),
+                        GeneratedEnvironmentMapLight {
+                            environment_map: images.add(cubemap),
+                            intensity: VOLUME_SCALE,
+                            rotation: Quat::IDENTITY,
+                            affects_lightmapped_mesh_diffuse: true,
+                        },
+                        ParallaxCorrection::Custom(reflection.room_half / scale),
+                        Transform::from_translation(reflection.origin).with_scale(Vec3::splat(scale)),
+                    ))
+                    .id();
+                gi.reflection_probe = Some(entity);
+            }
+            info!("Baked global illumination: {}", out.summary);
+        }
+    }
+
     if signature != gi.signature {
         gi.signature = signature;
-        gi.stable_frames = 0;
-        gi.waiting_since = None;
+        gi.invalidate();
         return;
     }
     gi.stable_frames = gi.stable_frames.saturating_add(1);
@@ -1660,4 +1673,73 @@ pub fn gi_bake_system(
     std::thread::spawn(move || {
         let _ = tx.send(run_bake(input));
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy::ecs::system::RunSystemOnce;
+
+    #[test]
+    fn test_stale_in_flight_gi_bake_is_discarded() {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()));
+        app.init_asset::<Mesh>()
+            .init_asset::<StandardMaterial>()
+            .init_asset::<Image>();
+
+        let cubemap_h = app
+            .world_mut()
+            .resource_mut::<Assets<Image>>()
+            .add(Image::default());
+
+        let mut quality = QualityState::default();
+        quality.flags = QUALITY_IBL;
+        quality.env_map_cubemap = Some(cubemap_h);
+        quality.env_map_is_default = false;
+        quality.exposure_ev = 9.7;
+
+        let mut sync = SceneSyncState::new(None, None, None);
+        sync.received_snapshot = true;
+
+        // Pre-populate an already-completed stale bake from a superseded exposure (e.g. 11.5 EV)
+        let (tx, rx) = bounded(1);
+        tx.send(BakeOutput {
+            signature: 0xDEAD_BEEF_CAFE_BABE,
+            dims: UVec3::new(2, 2, 2),
+            texels: vec![0u8; 2 * 4 * 6 * 8],
+            center: Vec3::ZERO,
+            size: Vec3::splat(2.0),
+            cell_size: 1.0,
+            reflection: None,
+            summary: "stale".into(),
+        })
+        .unwrap();
+
+        let mut gi = GiBakeState::new(true);
+        gi.running = Some(rx);
+
+        app.insert_resource(quality)
+            .insert_resource(sync)
+            .insert_resource(gi);
+
+        app.world_mut().run_system_once(gi_bake_system).unwrap();
+
+        let gi_after = app.world().resource::<GiBakeState>();
+        assert!(gi_after.running.is_none(), "Stale in-flight handle should be cleared");
+        assert!(
+            gi_after.probe.is_none(),
+            "Stale bake output with mismatched signature must NOT be installed"
+        );
+        assert_ne!(gi_after.baked_signature, Some(0xDEAD_BEEF_CAFE_BABE));
+
+        // Verify invalidate() also cancels an in-flight bake and resets settle frames
+        let mut gi_mut = app.world_mut().resource_mut::<GiBakeState>();
+        let (_tx2, rx2) = bounded(1);
+        gi_mut.running = Some(rx2);
+        gi_mut.stable_frames = 25;
+        gi_mut.invalidate();
+        assert!(gi_mut.running.is_none());
+        assert_eq!(gi_mut.stable_frames, 0);
+    }
 }

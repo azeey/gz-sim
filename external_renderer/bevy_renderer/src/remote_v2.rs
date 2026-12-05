@@ -76,7 +76,7 @@ use crate::env_map::{bevy_to_gz_dir, gz_to_bevy_dir};
 use crate::gi_bake::GiBakeState;
 use crate::protocol::{QUALITY_AGX, QUALITY_BLOOM, QUALITY_IBL, QUALITY_MSAA, QUALITY_SHADOWS, QUALITY_SSAO};
 use crate::protocol_v2::*;
-use crate::quality::{EnvMapOverride, EnvironmentSunLight, QualityState, SSAO_RADIUS};
+use crate::quality::{EnvMapOverride, EnvironmentSunLight, QualityState, QualityTier, SSAO_RADIUS};
 use crate::scene_sync::{SceneSyncState, SdfLightMeta};
 use crate::shm_ring::{
     ShmPixelFormat, ShmViewportReader, ShmViewportWriter, make_client_shm_viewport_name,
@@ -592,6 +592,7 @@ enum RpcKind {
     SensorBatch,
     ViewportConfig,
     AssetBlob,
+    RendererSettings,
 }
 
 struct PendingRpc {
@@ -739,6 +740,12 @@ impl V2Transport {
             &mut queryables,
             topics::asset_blob_query(session_name),
             RpcKind::AssetBlob,
+            ctrl_tx.clone(),
+        );
+        ok &= register_rpc(
+            &mut queryables,
+            topics::renderer_settings_query(session_name),
+            RpcKind::RendererSettings,
             ctrl_tx,
         );
         if !ok {
@@ -3373,6 +3380,18 @@ struct DeferredSensorBatch {
 // Main World Protocol v2 Server Resource
 // ============================================================================
 
+/// Captured startup defaults restored by `RendererSettingsOp::ResetDefaults`.
+#[derive(Clone, Debug)]
+struct InitialRendererDefaults {
+    tier: QualityTier,
+    flags: u32,
+    gi_enabled: bool,
+    exposure_ev: f32,
+    env_map_override: EnvMapOverride,
+    ibl_intensity_override: Option<f32>,
+    env_map_intensity: f32,
+}
+
 #[derive(Resource)]
 pub struct V2ServerState {
     cfg: V2ServerConfig,
@@ -3398,6 +3417,8 @@ pub struct V2ServerState {
     consecutive_flush_ticks: u32,
     env_warmup_ticks: u32,
     quality_sync_ver: u64,
+    initial_defaults: Option<InitialRendererDefaults>,
+    scene_default_ibl_intensity: Option<f32>,
     next_viewport_tick: Instant,
     last_gc_check: Instant,
     total_viewport_frames: Arc<AtomicU64>,
@@ -3440,6 +3461,8 @@ impl V2ServerState {
             consecutive_flush_ticks: 0,
             env_warmup_ticks: 6,
             quality_sync_ver: 1,
+            initial_defaults: None,
+            scene_default_ibl_intensity: None,
             next_viewport_tick: Instant::now(),
             last_gc_check: Instant::now(),
             total_viewport_frames: Arc::new(AtomicU64::new(0)),
@@ -3944,6 +3967,7 @@ impl V2ServerState {
             quality.env_map_dirty = true;
             self.env_warmup_ticks = self.env_warmup_ticks.max(4);
         }
+        self.scene_default_ibl_intensity = Some(target_intensity);
         quality.env_map_intensity = target_intensity;
         quality.dirty = true;
         self.quality_sync_ver = self.quality_sync_ver.wrapping_add(1);
@@ -6172,6 +6196,236 @@ impl V2ServerState {
         }
     }
 
+    fn snapshot_renderer_settings(
+        &self,
+        quality: &QualityState,
+        gi: &GiBakeState,
+    ) -> RendererSettings {
+        let mut enabled: u32 = 0;
+        if (quality.flags & QUALITY_IBL) != 0
+            && quality.env_map_override != EnvMapOverride::Disabled
+        {
+            enabled |= FEATURE_IBL;
+        }
+        let ssao_on = (quality.flags & QUALITY_SSAO) != 0;
+        if ssao_on {
+            enabled |= FEATURE_SSAO;
+        }
+        if (quality.flags & QUALITY_BLOOM) != 0 {
+            enabled |= FEATURE_BLOOM;
+        }
+        if (quality.flags & QUALITY_AGX) != 0 {
+            enabled |= FEATURE_AGX;
+        }
+        if (quality.flags & QUALITY_SHADOWS) != 0 {
+            enabled |= FEATURE_SHADOWS;
+        }
+        if (quality.flags & QUALITY_MSAA) != 0 && !ssao_on {
+            enabled |= FEATURE_MSAA;
+        }
+        if gi.enabled {
+            enabled |= FEATURE_GI;
+        }
+        RendererSettings {
+            quality_tier: quality.tier.to_wire_code() as u8,
+            enabled_features: enabled,
+            supported_features: FEATURE_ALL_BEVY,
+            exposure_ev: quality.exposure_ev,
+            ibl_intensity: quality
+                .ibl_intensity_override
+                .unwrap_or(quality.env_map_intensity),
+            backend_name: "Bevy 0.20".to_string(),
+        }
+    }
+
+    fn handle_renderer_settings(
+        &mut self,
+        data: &[u8],
+        quality: &mut QualityState,
+        gi: &mut GiBakeState,
+        images: &mut Assets<Image>,
+    ) -> Vec<u8> {
+        let Some(req) = decode_renderer_settings_request(data) else {
+            let rep = RendererSettingsReply {
+                ok: 0,
+                error: "Malformed RendererSettingsRequest".into(),
+                current: self.snapshot_renderer_settings(quality, gi),
+            };
+            return encode_renderer_settings_reply(&rep);
+        };
+
+        let mut ok = 1u8;
+        let mut error = String::new();
+
+        match req.op {
+            RENDERER_OP_GET => {}
+            RENDERER_OP_SET_TIER => {
+                let prev_ibl = (quality.flags & QUALITY_IBL) != 0;
+                let new_tier = QualityTier::from_wire_code(req.quality_tier as u32);
+                quality.tier = new_tier;
+                quality.flags = new_tier.default_flags();
+                gi.enabled = new_tier.default_gi();
+                gi.invalidate();
+                quality.dirty = true;
+                self.quality_sync_ver = self.quality_sync_ver.wrapping_add(1);
+                if (quality.flags & QUALITY_IBL) != 0 && !prev_ibl {
+                    self.env_warmup_ticks = self.env_warmup_ticks.max(4);
+                }
+                info!(
+                    "[bevy-v2] Runtime quality tier -> {} (flags=0x{:02x}, GI={})",
+                    new_tier.name(),
+                    quality.flags,
+                    gi.enabled
+                );
+            }
+            RENDERER_OP_SET_FEATURES => {
+                let prev_ibl = (quality.flags & QUALITY_IBL) != 0;
+                let mask = req.feature_mask;
+                let vals = req.feature_values;
+
+                for (feat_bit, q_bit) in [
+                    (FEATURE_IBL, QUALITY_IBL),
+                    (FEATURE_BLOOM, QUALITY_BLOOM),
+                    (FEATURE_AGX, QUALITY_AGX),
+                    (FEATURE_SHADOWS, QUALITY_SHADOWS),
+                ] {
+                    if (mask & feat_bit) != 0 {
+                        if (vals & feat_bit) != 0 {
+                            quality.flags |= q_bit;
+                        } else {
+                            quality.flags &= !q_bit;
+                        }
+                    }
+                }
+
+                // SSAO+TAA and 4x MSAA are mutually exclusive in Bevy (SSAO requires Msaa::Off).
+                let ssao_req_on = (mask & FEATURE_SSAO) != 0 && (vals & FEATURE_SSAO) != 0;
+                let ssao_req_off = (mask & FEATURE_SSAO) != 0 && (vals & FEATURE_SSAO) == 0;
+                let msaa_req_on = (mask & FEATURE_MSAA) != 0 && (vals & FEATURE_MSAA) != 0;
+                let msaa_req_off = (mask & FEATURE_MSAA) != 0 && (vals & FEATURE_MSAA) == 0;
+                if ssao_req_on {
+                    quality.flags |= QUALITY_SSAO;
+                    quality.flags &= !QUALITY_MSAA;
+                } else {
+                    if ssao_req_off {
+                        quality.flags &= !QUALITY_SSAO;
+                    }
+                    if msaa_req_on {
+                        quality.flags |= QUALITY_MSAA;
+                        quality.flags &= !QUALITY_SSAO;
+                    } else if msaa_req_off {
+                        quality.flags &= !QUALITY_MSAA;
+                    }
+                }
+
+                if (mask & FEATURE_GI) != 0 {
+                    gi.enabled = (vals & FEATURE_GI) != 0;
+                }
+
+                if req.has_exposure_ev != 0 && req.exposure_ev.is_finite() {
+                    quality.exposure_ev = req.exposure_ev.clamp(2.0, 18.0);
+                    for vp in self.viewports.values_mut() {
+                        vp.exposure_override = None;
+                    }
+                }
+
+                if req.has_ibl_intensity != 0 && req.ibl_intensity.is_finite() {
+                    let clamped = req.ibl_intensity.clamp(0.0, 10_000.0);
+                    quality.ibl_intensity_override = Some(clamped);
+                    quality.env_map_intensity = clamped;
+                }
+
+                // If IBL was explicitly turned ON after --env-map none or 0 intensity, ensure a usable probe exists.
+                if (mask & FEATURE_IBL) != 0 && (vals & FEATURE_IBL) != 0 {
+                    if quality.env_map_override == EnvMapOverride::Disabled {
+                        quality.env_map_override = EnvMapOverride::Auto;
+                    }
+                    if quality.ibl_intensity_override.is_some_and(|v| v <= 1e-4)
+                        && req.has_ibl_intensity == 0
+                    {
+                        let restored = self.scene_default_ibl_intensity.unwrap_or(350.0);
+                        quality.ibl_intensity_override = None;
+                        quality.env_map_intensity = restored;
+                    }
+                    if quality.env_map_cubemap.is_none() {
+                        let studio = crate::env_map::synthesize_studio_environment(
+                            [0.4, 0.4, 0.4, 1.0],
+                            [0.2, 0.2, 0.2, 1.0],
+                            128,
+                        );
+                        quality.env_map_cubemap = Some(images.add(studio));
+                        quality.env_map_is_default = true;
+                        quality.env_map_dirty = true;
+                    }
+                }
+
+                if (quality.flags & QUALITY_IBL) != 0 && !prev_ibl {
+                    self.env_warmup_ticks = self.env_warmup_ticks.max(4);
+                }
+                if (mask & (FEATURE_IBL | FEATURE_GI)) != 0
+                    || req.has_exposure_ev != 0
+                    || req.has_ibl_intensity != 0
+                {
+                    gi.invalidate();
+                }
+                quality.dirty = true;
+                self.quality_sync_ver = self.quality_sync_ver.wrapping_add(1);
+                if self.cfg.verbose {
+                    info!(
+                        "[bevy-v2] Runtime features updated: flags=0x{:02x} GI={} ev={:.2} ibl={:.1}",
+                        quality.flags,
+                        gi.enabled,
+                        quality.exposure_ev,
+                        quality
+                            .ibl_intensity_override
+                            .unwrap_or(quality.env_map_intensity)
+                    );
+                }
+            }
+            RENDERER_OP_RESET_DEFAULTS => {
+                if let Some(defs) = self.initial_defaults.clone() {
+                    let prev_ibl = (quality.flags & QUALITY_IBL) != 0;
+                    quality.tier = defs.tier;
+                    quality.flags = defs.flags;
+                    gi.enabled = defs.gi_enabled;
+                    quality.exposure_ev = defs.exposure_ev;
+                    quality.env_map_override = defs.env_map_override;
+                    quality.ibl_intensity_override = defs.ibl_intensity_override;
+                    quality.env_map_intensity = defs
+                        .ibl_intensity_override
+                        .or(self.scene_default_ibl_intensity)
+                        .unwrap_or(defs.env_map_intensity);
+                    for vp in self.viewports.values_mut() {
+                        vp.exposure_override = None;
+                    }
+                    if (quality.flags & QUALITY_IBL) != 0 && !prev_ibl {
+                        self.env_warmup_ticks = self.env_warmup_ticks.max(4);
+                    }
+                    gi.invalidate();
+                    quality.dirty = true;
+                    self.quality_sync_ver = self.quality_sync_ver.wrapping_add(1);
+                    info!(
+                        "[bevy-v2] Reset renderer settings to defaults (tier={}, flags=0x{:02x}, GI={})",
+                        quality.tier.name(),
+                        quality.flags,
+                        gi.enabled
+                    );
+                }
+            }
+            other => {
+                ok = 0;
+                error = format!("Unsupported RendererSettingsOp: {other}");
+            }
+        }
+
+        let rep = RendererSettingsReply {
+            ok,
+            error,
+            current: self.snapshot_renderer_settings(quality, gi),
+        };
+        encode_renderer_settings_reply(&rep)
+    }
+
     fn execute_compute_sensor(
         &mut self,
         spec: &SensorUpsert,
@@ -7089,7 +7343,7 @@ pub(crate) fn v2_server_update_system(
     assets: V2ServerAssets,
     mut clear_color: ResMut<ClearColor>,
     mut quality: ResMut<QualityState>,
-    gi: Res<GiBakeState>,
+    mut gi: ResMut<GiBakeState>,
     gpu_handles: Res<V2SharedGpuHandles>,
     mut exit_writer: MessageWriter<AppExit>,
     queries: V2ServerQueries,
@@ -7113,6 +7367,18 @@ pub(crate) fn v2_server_update_system(
     let Some(world_root) = sync.world_root else {
         return;
     };
+
+    if state.initial_defaults.is_none() {
+        state.initial_defaults = Some(InitialRendererDefaults {
+            tier: quality.tier,
+            flags: quality.flags,
+            gi_enabled: gi.enabled,
+            exposure_ev: quality.exposure_ev,
+            env_map_override: quality.env_map_override.clone(),
+            ibl_intensity_override: quality.ibl_intensity_override,
+            env_map_intensity: quality.env_map_intensity,
+        });
+    }
 
     if state.env_warmup_ticks > 0 {
         state.env_warmup_ticks -= 1;
@@ -7670,7 +7936,44 @@ pub(crate) fn v2_server_update_system(
                     &mut cam_q,
                 );
             }
+            RpcKind::RendererSettings => {
+                let rep = state.handle_renderer_settings(
+                    &rpc.payload,
+                    &mut quality,
+                    &mut gi,
+                    &mut images,
+                );
+                let _ = rpc.reply_tx.send(vec![rep]);
+            }
             RpcKind::SensorBatch => {}
+        }
+    }
+
+    // Re-sync camera quality immediately if any control RPC (e.g. RendererSettings) updated it
+    let q_ver_post = state.quality_sync_ver;
+    for vp in state.viewports.values_mut() {
+        if vp.synced_quality_ver != q_ver_post {
+            let mut ec = commands.entity(vp.cam_entity);
+            apply_v2_camera_quality(
+                &mut ec,
+                &quality,
+                Some(&gi),
+                true,
+                vp.exposure_override,
+                vp.tonemapper_override.as_deref(),
+            );
+            vp.synced_quality_ver = q_ver_post;
+        }
+    }
+    for ns in state.namespaces.values_mut() {
+        for s in ns.sensors.values_mut() {
+            if let Some(ce) = s.cam_entity {
+                if s.synced_quality_ver != q_ver_post {
+                    let mut ec = commands.entity(ce);
+                    apply_v2_camera_quality(&mut ec, &quality, Some(&gi), false, None, None);
+                    s.synced_quality_ver = q_ver_post;
+                }
+            }
         }
     }
 
@@ -8805,6 +9108,8 @@ mod tests {
             consecutive_flush_ticks: 0,
             env_warmup_ticks: 0,
             quality_sync_ver: 1,
+            initial_defaults: None,
+            scene_default_ibl_intensity: None,
             next_viewport_tick: Instant::now(),
             last_gc_check: Instant::now(),
             total_viewport_frames: Arc::new(AtomicU64::new(0)),
@@ -9056,5 +9361,177 @@ mod tests {
         assert!(!st.namespaces["gui/1"].nodes.contains_key(&12));
         assert!(st.namespaces["gui/1"].nodes.contains_key(&13));
         assert!(st.namespaces["gui/1"].lights.is_empty());
+    }
+
+    #[test]
+    fn test_renderer_settings_get_set_tier_features_and_reset() {
+        let mut images = Assets::<Image>::default();
+        let mut quality = QualityState::default();
+        quality.tier = QualityTier::Ultra;
+        quality.flags = QualityTier::Ultra.default_flags();
+        quality.exposure_ev = 9.7;
+        quality.ibl_intensity_override = Some(1000.0);
+        quality.env_map_intensity = 1000.0;
+        let mut gi = GiBakeState::new(true);
+
+        let mut state = V2ServerState {
+            cfg: V2ServerConfig::default(),
+            transport: None,
+            next_client_id: 1,
+            next_instance_id: 1,
+            next_cam_order: -10,
+            authoritative_present: false,
+            authoritative_client_id: 0,
+            world_epoch: 1,
+            world_latest_seq: 0,
+            has_world_scene_config: false,
+            last_world_scene_config: SceneConfigDelta::default(),
+            clients: HashMap::new(),
+            namespaces: HashMap::new(),
+            viewports: HashMap::new(),
+            tex_cache: HashMap::new(),
+            mesh_uri_cache: HashMap::new(),
+            inline_mesh_cache: HashMap::new(),
+            bvh: V2BvhCache::default(),
+            rt_gpu: V2RaytraceGpuState::default(),
+            deferred_sensor_batches: VecDeque::new(),
+            consecutive_flush_ticks: 0,
+            env_warmup_ticks: 0,
+            quality_sync_ver: 1,
+            initial_defaults: Some(InitialRendererDefaults {
+                tier: quality.tier,
+                flags: quality.flags,
+                gi_enabled: gi.enabled,
+                exposure_ev: quality.exposure_ev,
+                env_map_override: quality.env_map_override.clone(),
+                ibl_intensity_override: quality.ibl_intensity_override,
+                env_map_intensity: quality.env_map_intensity,
+            }),
+            scene_default_ibl_intensity: Some(1000.0),
+            next_viewport_tick: Instant::now(),
+            last_gc_check: Instant::now(),
+            total_viewport_frames: Arc::new(AtomicU64::new(0)),
+            screenshot_saved: Arc::new(AtomicBool::new(false)),
+            screenshot_requested: false,
+            screenshot_start_frame: None,
+            default_viewport_created: false,
+            unit_box: None,
+            unit_sphere: None,
+            unit_cylinder: None,
+            unit_cone: None,
+            unit_plane: None,
+        };
+
+        // 1. Get initial state
+        let get_req = encode_renderer_settings_request(&RendererSettingsRequest {
+            op: RENDERER_OP_GET,
+            ..Default::default()
+        });
+        let rep = decode_renderer_settings_reply(&state.handle_renderer_settings(
+            &get_req,
+            &mut quality,
+            &mut gi,
+            &mut images,
+        ))
+        .unwrap();
+        assert_eq!(rep.ok, 1);
+        assert_eq!(rep.current.backend_name, "Bevy 0.20");
+        assert_eq!(rep.current.quality_tier, 3);
+        assert_eq!(rep.current.supported_features, FEATURE_ALL_BEVY);
+        assert_ne!(rep.current.enabled_features & FEATURE_IBL, 0);
+        assert_ne!(rep.current.enabled_features & FEATURE_SSAO, 0);
+        assert_ne!(rep.current.enabled_features & FEATURE_GI, 0);
+        assert_eq!(rep.current.enabled_features & FEATURE_MSAA, 0);
+        assert!((rep.current.exposure_ev - 9.7).abs() < 1e-4);
+        assert!((rep.current.ibl_intensity - 1000.0).abs() < 1e-3);
+
+        // 2. SetTier -> Low disables shadows, SSAO, GI
+        let low_req = encode_renderer_settings_request(&RendererSettingsRequest {
+            op: RENDERER_OP_SET_TIER,
+            quality_tier: 0,
+            ..Default::default()
+        });
+        let rep = decode_renderer_settings_reply(&state.handle_renderer_settings(
+            &low_req,
+            &mut quality,
+            &mut gi,
+            &mut images,
+        ))
+        .unwrap();
+        assert_eq!(rep.ok, 1);
+        assert_eq!(rep.current.quality_tier, 0);
+        assert_eq!(quality.tier, QualityTier::Low);
+        assert!(!gi.enabled);
+        assert_eq!(rep.current.enabled_features & FEATURE_SHADOWS, 0);
+        assert_eq!(rep.current.enabled_features & FEATURE_SSAO, 0);
+        assert_eq!(rep.current.enabled_features & FEATURE_GI, 0);
+        assert_ne!(rep.current.enabled_features & FEATURE_IBL, 0);
+
+        // 3. SetFeatures -> enable MSAA, disable IBL, adjust exposure & IBL intensity
+        let feat_req = encode_renderer_settings_request(&RendererSettingsRequest {
+            op: RENDERER_OP_SET_FEATURES,
+            feature_mask: FEATURE_IBL | FEATURE_MSAA | FEATURE_BLOOM,
+            feature_values: FEATURE_MSAA | FEATURE_BLOOM,
+            has_exposure_ev: 1,
+            exposure_ev: 11.2,
+            has_ibl_intensity: 1,
+            ibl_intensity: 650.0,
+            ..Default::default()
+        });
+        let rep = decode_renderer_settings_reply(&state.handle_renderer_settings(
+            &feat_req,
+            &mut quality,
+            &mut gi,
+            &mut images,
+        ))
+        .unwrap();
+        assert_eq!(rep.ok, 1);
+        assert_eq!(rep.current.enabled_features & FEATURE_IBL, 0);
+        assert_ne!(rep.current.enabled_features & FEATURE_MSAA, 0);
+        assert_ne!(rep.current.enabled_features & FEATURE_BLOOM, 0);
+        assert_eq!(rep.current.enabled_features & FEATURE_SSAO, 0);
+        assert!((rep.current.exposure_ev - 11.2).abs() < 1e-4);
+        assert!((rep.current.ibl_intensity - 650.0).abs() < 1e-3);
+
+        // 4. Enabling SSAO automatically clears mutually exclusive MSAA
+        let ssao_req = encode_renderer_settings_request(&RendererSettingsRequest {
+            op: RENDERER_OP_SET_FEATURES,
+            feature_mask: FEATURE_SSAO | FEATURE_IBL,
+            feature_values: FEATURE_SSAO | FEATURE_IBL,
+            ..Default::default()
+        });
+        let rep = decode_renderer_settings_reply(&state.handle_renderer_settings(
+            &ssao_req,
+            &mut quality,
+            &mut gi,
+            &mut images,
+        ))
+        .unwrap();
+        assert_ne!(rep.current.enabled_features & FEATURE_SSAO, 0);
+        assert_eq!(rep.current.enabled_features & FEATURE_MSAA, 0);
+        assert_ne!(rep.current.enabled_features & FEATURE_IBL, 0);
+        assert!(state.env_warmup_ticks >= 4);
+
+        // 5. ResetDefaults restores Ultra + GI + 9.7 EV + 1000 lux
+        let reset_req = encode_renderer_settings_request(&RendererSettingsRequest {
+            op: RENDERER_OP_RESET_DEFAULTS,
+            ..Default::default()
+        });
+        let rep = decode_renderer_settings_reply(&state.handle_renderer_settings(
+            &reset_req,
+            &mut quality,
+            &mut gi,
+            &mut images,
+        ))
+        .unwrap();
+        assert_eq!(rep.ok, 1);
+        assert_eq!(rep.current.quality_tier, 3);
+        assert_eq!(quality.tier, QualityTier::Ultra);
+        assert!(gi.enabled);
+        assert_ne!(rep.current.enabled_features & FEATURE_GI, 0);
+        assert_ne!(rep.current.enabled_features & FEATURE_SSAO, 0);
+        assert_eq!(rep.current.enabled_features & FEATURE_BLOOM, 0);
+        assert!((rep.current.exposure_ev - 9.7).abs() < 1e-4);
+        assert!((rep.current.ibl_intensity - 1000.0).abs() < 1e-3);
     }
 }

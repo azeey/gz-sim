@@ -317,6 +317,8 @@ bool RemoteOgre2Server::InitTransport()
                           RpcKind::ViewportConfig, false);
   ok = ok && regSingleRpc(proto::topics::AssetBlobQuery(s), RpcKind::AssetBlob,
                           false);
+  ok = ok && regSingleRpc(proto::topics::RendererSettingsQuery(s),
+                          RpcKind::RendererSettings, false);
 
   ok = ok && this->transport_.DeclareMultiReplyQueryable(
       proto::topics::SnapshotQuery(s),
@@ -810,6 +812,9 @@ void RemoteOgre2Server::ProcessControlRpcs()
         break;
       case RpcKind::AssetBlob:
         replies.push_back(this->HandleAssetBlob(d, n));
+        break;
+      case RpcKind::RendererSettings:
+        replies.push_back(this->HandleRendererSettings(d, n));
         break;
       case RpcKind::SensorBatch:
         replies.push_back(this->HandleSensorBatch(d, n));
@@ -1645,6 +1650,90 @@ std::vector<uint8_t> RemoteOgre2Server::HandleAssetBlob(
   return proto::Encode(rep);
 }
 
+proto::RendererSettings RemoteOgre2Server::BuildRendererSettings() const
+{
+  proto::RendererSettings s;
+  s.quality_tier = static_cast<uint8_t>(proto::QualityTier::High);
+  s.supported_features = proto::kFeatureShadows;
+  s.enabled_features = this->shadowsEnabled_ ? proto::kFeatureShadows : 0u;
+  s.exposure_ev = 0.0f;
+  s.ibl_intensity = 1.0f;
+  s.backend_name = "Ogre2";
+  return s;
+}
+
+void RemoteOgre2Server::ApplyShadowsEnabled(bool _enabled)
+{
+  this->shadowsEnabled_ = _enabled;
+  for (auto &[nsName, ns] : this->namespaces_)
+  {
+    for (auto &[lid, rec] : ns.lights)
+    {
+      if (rec.light)
+      {
+        rec.light->SetCastShadows(_enabled && rec.spec.cast_shadows);
+      }
+    }
+  }
+  this->sceneDirty_ = true;
+}
+
+std::vector<uint8_t> RemoteOgre2Server::HandleRendererSettings(
+    const uint8_t *_data, size_t _len)
+{
+  proto::RendererSettingsRequest req;
+  proto::RendererSettingsReply rep;
+  if (!proto::Decode(_data, _len, req))
+  {
+    rep.ok = 0;
+    rep.error = "Malformed RendererSettingsRequest";
+    rep.current = this->BuildRendererSettings();
+    return proto::Encode(rep);
+  }
+
+  const auto op = static_cast<proto::RendererSettingsOp>(req.op);
+  switch (op)
+  {
+    case proto::RendererSettingsOp::Get:
+      rep.ok = 1;
+      break;
+    case proto::RendererSettingsOp::SetFeatures:
+      if ((req.feature_mask & proto::kFeatureShadows) != 0u)
+      {
+        const bool enableShadows =
+            (req.feature_values & proto::kFeatureShadows) != 0u;
+        this->ApplyShadowsEnabled(enableShadows);
+      }
+      rep.ok = 1;
+      break;
+    case proto::RendererSettingsOp::SetTier:
+      // Ogre2 does not expose quality tiers (kFeatureQualityTiers unset);
+      // preserve current settings and reply ok=1 so GUI controls remain synced.
+      rep.ok = 1;
+      break;
+    case proto::RendererSettingsOp::ResetDefaults:
+      this->ApplyShadowsEnabled(true);
+      rep.ok = 1;
+      break;
+    default:
+      rep.ok = 0;
+      rep.error =
+          "Unsupported RendererSettingsOp: " + std::to_string(req.op);
+      break;
+  }
+
+  rep.current = this->BuildRendererSettings();
+  if (this->opts_.verbose)
+  {
+    std::cerr << "[gz_remote_ogre2_server] RendererSettings op="
+              << static_cast<int>(req.op)
+              << " ok=" << static_cast<int>(rep.ok)
+              << " shadows=" << (this->shadowsEnabled_ ? "on" : "off")
+              << std::endl;
+  }
+  return proto::Encode(rep);
+}
+
 // ===========================================================================
 // Scene Delta Processing & Dual Namespaces
 // ===========================================================================
@@ -2401,7 +2490,7 @@ void RemoteOgre2Server::UpsertLight(
   light->SetAttenuationConstant(_l.atten_constant);
   light->SetAttenuationLinear(_l.atten_linear);
   light->SetAttenuationQuadratic(_l.atten_quadratic);
-  light->SetCastShadows(_l.cast_shadows);
+  light->SetCastShadows(this->shadowsEnabled_ && _l.cast_shadows);
 
   if (auto parent = this->ResolveParentVisual(_ns, _l.parent_id))
     parent->AddChild(light);

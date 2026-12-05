@@ -55,6 +55,9 @@ pub mod topics {
     pub fn viewport_config_query(session: &str) -> String {
         format!("{}/rpc/viewport_config", prefix(session))
     }
+    pub fn renderer_settings_query(session: &str) -> String {
+        format!("{}/rpc/renderer_settings", prefix(session))
+    }
 
     pub fn scene_delta_pub(session: &str) -> String {
         format!("{}/pub/scene_delta", prefix(session))
@@ -124,7 +127,37 @@ pub enum MsgType {
     ViewportConfigReply = 15,
     ViewportFrameNotify = 16,
     ClientDisconnect = 17,
+    RendererSettingsRequest = 18,
+    RendererSettingsReply = 19,
 }
+
+// RendererSettingsOp values matching gz::rendering::remote::RendererSettingsOp
+pub const RENDERER_OP_GET: u8 = 0;
+pub const RENDERER_OP_SET_TIER: u8 = 1;
+pub const RENDERER_OP_SET_FEATURES: u8 = 2;
+pub const RENDERER_OP_RESET_DEFAULTS: u8 = 3;
+
+// RendererFeatureFlags bitmask matching gz::rendering::remote::RendererFeatureFlags
+pub const FEATURE_IBL: u32 = 1 << 0;
+pub const FEATURE_SSAO: u32 = 1 << 1;
+pub const FEATURE_BLOOM: u32 = 1 << 2;
+pub const FEATURE_AGX: u32 = 1 << 3;
+pub const FEATURE_SHADOWS: u32 = 1 << 4;
+pub const FEATURE_MSAA: u32 = 1 << 5;
+pub const FEATURE_GI: u32 = 1 << 6;
+pub const FEATURE_EXPOSURE: u32 = 1 << 7;
+pub const FEATURE_IBL_INTENSITY: u32 = 1 << 8;
+pub const FEATURE_QUALITY_TIERS: u32 = 1 << 9;
+pub const FEATURE_ALL_BEVY: u32 = FEATURE_IBL
+    | FEATURE_SSAO
+    | FEATURE_BLOOM
+    | FEATURE_AGX
+    | FEATURE_SHADOWS
+    | FEATURE_MSAA
+    | FEATURE_GI
+    | FEATURE_EXPOSURE
+    | FEATURE_IBL_INTENSITY
+    | FEATURE_QUALITY_TIERS;
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -1205,6 +1238,35 @@ pub struct ViewportFrameNotify {
 pub struct ClientDisconnect {
     pub client_id: u64,
     pub namespace_prefix: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct RendererSettings {
+    pub quality_tier: u8,
+    pub enabled_features: u32,
+    pub supported_features: u32,
+    pub exposure_ev: f32,
+    pub ibl_intensity: f32,
+    pub backend_name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct RendererSettingsRequest {
+    pub op: u8,
+    pub quality_tier: u8,
+    pub feature_mask: u32,
+    pub feature_values: u32,
+    pub has_exposure_ev: u8,
+    pub exposure_ev: f32,
+    pub has_ibl_intensity: u8,
+    pub ibl_intensity: f32,
+}
+
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct RendererSettingsReply {
+    pub ok: u8,
+    pub error: String,
+    pub current: RendererSettings,
 }
 
 /// Deterministic 64-bit FNV-1a hash matching `gz::rendering::remote::HashAssetUri64`.
@@ -2871,6 +2933,72 @@ pub fn decode_client_disconnect(data: &[u8]) -> Option<ClientDisconnect> {
     })
 }
 
+pub fn encode_renderer_settings_request(m: &RendererSettingsRequest) -> Vec<u8> {
+    let mut w = ByteWriter::with_capacity(MSG_HEADER_BYTES + 20);
+    w.begin_msg(MsgType::RendererSettingsRequest, 0);
+    w.write_u8(m.op);
+    w.write_u8(m.quality_tier);
+    w.write_u32(m.feature_mask);
+    w.write_u32(m.feature_values);
+    w.write_u8(m.has_exposure_ev);
+    w.write_f32(m.exposure_ev);
+    w.write_u8(m.has_ibl_intensity);
+    w.write_f32(m.ibl_intensity);
+    w.finish_msg()
+}
+
+pub fn decode_renderer_settings_request(data: &[u8]) -> Option<RendererSettingsRequest> {
+    let mut r = ByteReader::new(data);
+    let hdr = r.read_header()?;
+    if hdr.msg_type != MsgType::RendererSettingsRequest as u16 {
+        return None;
+    }
+    Some(RendererSettingsRequest {
+        op: r.read_u8()?,
+        quality_tier: r.read_u8()?,
+        feature_mask: r.read_u32()?,
+        feature_values: r.read_u32()?,
+        has_exposure_ev: r.read_u8()?,
+        exposure_ev: r.read_f32()?,
+        has_ibl_intensity: r.read_u8()?,
+        ibl_intensity: r.read_f32()?,
+    })
+}
+
+pub fn encode_renderer_settings_reply(m: &RendererSettingsReply) -> Vec<u8> {
+    let mut w = ByteWriter::with_capacity(MSG_HEADER_BYTES + 64);
+    w.begin_msg(MsgType::RendererSettingsReply, 0);
+    w.write_u8(m.ok);
+    w.write_string(&m.error);
+    w.write_u8(m.current.quality_tier);
+    w.write_u32(m.current.enabled_features);
+    w.write_u32(m.current.supported_features);
+    w.write_f32(m.current.exposure_ev);
+    w.write_f32(m.current.ibl_intensity);
+    w.write_string(&m.current.backend_name);
+    w.finish_msg()
+}
+
+pub fn decode_renderer_settings_reply(data: &[u8]) -> Option<RendererSettingsReply> {
+    let mut r = ByteReader::new(data);
+    let hdr = r.read_header()?;
+    if hdr.msg_type != MsgType::RendererSettingsReply as u16 {
+        return None;
+    }
+    Some(RendererSettingsReply {
+        ok: r.read_u8()?,
+        error: r.read_string()?,
+        current: RendererSettings {
+            quality_tier: r.read_u8()?,
+            enabled_features: r.read_u32()?,
+            supported_features: r.read_u32()?,
+            exposure_ev: r.read_f32()?,
+            ibl_intensity: r.read_f32()?,
+            backend_name: r.read_string()?,
+        },
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2886,6 +3014,10 @@ mod tests {
         assert_eq!(topics::sensor_batch_query("s1"), "gz/render/v2/s1/rpc/sensor_batch");
         assert_eq!(topics::asset_blob_query("s1"), "gz/render/v2/s1/rpc/asset_blob");
         assert_eq!(topics::viewport_config_query("s1"), "gz/render/v2/s1/rpc/viewport_config");
+        assert_eq!(
+            topics::renderer_settings_query("s1"),
+            "gz/render/v2/s1/rpc/renderer_settings"
+        );
         assert_eq!(topics::scene_delta_pub("s1"), "gz/render/v2/s1/pub/scene_delta");
         assert_eq!(topics::client_disconnect_pub("s1"), "gz/render/v2/s1/pub/client_disconnect");
         assert_eq!(topics::viewport_notify_pub("s1", 77), "gz/render/v2/s1/pub/viewport_notify/77");
@@ -3315,5 +3447,63 @@ mod tests {
             decode_client_disconnect(&encode_client_disconnect(&dc)).unwrap(),
             dc
         );
+
+        let rs_req = RendererSettingsRequest {
+            op: RENDERER_OP_SET_FEATURES,
+            quality_tier: 3,
+            feature_mask: FEATURE_IBL | FEATURE_SSAO | FEATURE_GI,
+            feature_values: FEATURE_IBL | FEATURE_GI,
+            has_exposure_ev: 1,
+            exposure_ev: 10.25,
+            has_ibl_intensity: 1,
+            ibl_intensity: 1200.0,
+        };
+        let rs_req_bytes = encode_renderer_settings_request(&rs_req);
+        // Exact 16-byte header + 20-byte fixed payload matching RemoteProtocol.hh
+        assert_eq!(rs_req_bytes.len(), MSG_HEADER_BYTES + 20);
+        assert_eq!(
+            &rs_req_bytes[6..8],
+            &(MsgType::RendererSettingsRequest as u16).to_le_bytes()
+        );
+        assert_eq!(rs_req_bytes[16], RENDERER_OP_SET_FEATURES);
+        assert_eq!(rs_req_bytes[17], 3);
+        assert_eq!(
+            u32::from_le_bytes(rs_req_bytes[18..22].try_into().unwrap()),
+            FEATURE_IBL | FEATURE_SSAO | FEATURE_GI
+        );
+        assert_eq!(
+            u32::from_le_bytes(rs_req_bytes[22..26].try_into().unwrap()),
+            FEATURE_IBL | FEATURE_GI
+        );
+        assert_eq!(rs_req_bytes[26], 1);
+        assert_eq!(
+            f32::from_le_bytes(rs_req_bytes[27..31].try_into().unwrap()),
+            10.25
+        );
+        assert_eq!(rs_req_bytes[31], 1);
+        assert_eq!(
+            f32::from_le_bytes(rs_req_bytes[32..36].try_into().unwrap()),
+            1200.0
+        );
+        assert_eq!(decode_renderer_settings_request(&rs_req_bytes).unwrap(), rs_req);
+
+        let rs_rep = RendererSettingsReply {
+            ok: 1,
+            error: String::new(),
+            current: RendererSettings {
+                quality_tier: 3,
+                enabled_features: FEATURE_IBL | FEATURE_AGX | FEATURE_SHADOWS | FEATURE_GI,
+                supported_features: FEATURE_ALL_BEVY,
+                exposure_ev: 10.25,
+                ibl_intensity: 1200.0,
+                backend_name: "Bevy 0.20".into(),
+            },
+        };
+        let rs_rep_bytes = encode_renderer_settings_reply(&rs_rep);
+        assert_eq!(
+            &rs_rep_bytes[6..8],
+            &(MsgType::RendererSettingsReply as u16).to_le_bytes()
+        );
+        assert_eq!(decode_renderer_settings_reply(&rs_rep_bytes).unwrap(), rs_rep);
     }
 }
