@@ -1,0 +1,25 @@
+<?xml version="1.0"?>
+<sdf version="1.12">
+  <model name="thor_table">
+    <static>true</static>
+    <link name="link">
+      <!-- shift origin to top of table -->
+      <pose>0.0 0.0 -1.19 0 0 0</pose>
+      <collision name="collision">
+        <pose>0 0 0.595 0 0 0</pose>
+        <geometry>
+          <box>
+            <size>1.8 1.5 1.19</size>
+          </box>
+        </geometry>
+      </collision>
+      <visual name="visual">
+        <geometry>
+          <mesh>
+            <uri>thor_table.glb</uri>
+          </mesh>
+        </geometry>
+      </visual>
+    </link>
+  </model>
+</sdf>

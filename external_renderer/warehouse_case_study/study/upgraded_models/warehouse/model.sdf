@@ -1,0 +1,352 @@
+<?xml version="1.0" ?>
+<sdf version="1.6">
+  <model name="Warehouse_Small">
+    <link name="base_link">
+      <visual name="visual">
+        <geometry>
+          <mesh>
+            <uri>model://warehouse/simple_warehouse.glb</uri>
+          </mesh>
+        </geometry>
+      </visual>
+      <collision name="s_forkliftbody001_collider_box">
+        <pose>-7.308056 -2.840933 1.075566 0.0 0.0 -1.570796</pose>
+        <geometry>
+          <box>
+            <size>1.213807 2.422581 2.154945</size>
+          </box>
+        </geometry>
+      </collision>
+      <collision name="sm_rackshield_02_collider_box">
+        <pose>-9.320003 -3.624014 0.25 0.0 -0.0 1.570796</pose>
+        <geometry>
+          <box>
+            <size>0.348386 1.174556 0.5</size>
+          </box>
+        </geometry>
+      </collision>
+      <collision name="section2008_collider_box">
+        <pose>-9.320001 -1.700005 4.138608 0.0 0.0 -1.570796</pose>
+        <geometry>
+          <box>
+            <size>4.0 1.076775 0.370299</size>
+          </box>
+        </geometry>
+      </collision>
+      <collision name="section2009_collider_box">
+        <pose>-9.320001 -1.700005 2.640256 0.0 0.0 -1.570796</pose>
+        <geometry>
+          <box>
+            <size>4.0 1.076775 0.370299</size>
+          </box>
+        </geometry>
+      </collision>
+      <collision name="sm_palettea_01029_collider_box">
+        <pose>-9.29565 4.344426 0.105526 -3e-06 -1.9e-05 -1.570792</pose>
+        <geometry>
+          <box>
+            <size>15.525209 1.110712 0.211346</size>
+          </box>
+        </geometry>
+      </collision>
+      <collision name="section1067_collider_box">
+        <pose>-9.319997 4.299998 3.0 0.0 0.0 -1.570796</pose>
+        <geometry>
+          <box>
+            <size>0.126888 0.999994 6.000002</size>
+          </box>
+        </geometry>
+      </collision>
+      <collision name="section1068_collider_box">
+        <pose>-9.319997 8.299998 3.0 0.0 0.0 -1.570796</pose>
+        <geometry>
+          <box>
+            <size>0.126888 0.999994 6.000002</size>
+          </box>
+        </geometry>
+      </collision>
+      <collision name="section2015_collider_box">
+        <pose>-9.320001 6.299994 2.640256 0.0 0.0 -1.570796</pose>
+        <geometry>
+          <box>
+            <size>12.0 1.07678 0.370299</size>
+          </box>
+        </geometry>
+      </collision>
+      <collision name="section2013_collider_box">
+        <pose>-9.320001 4.299996 1.140256 0.0 0.0 -1.570796</pose>
+        <geometry>
+          <box>
+            <size>15.999997 1.076784 0.370299</size>
+          </box>
+        </geometry>
+      </collision>
+      <collision name="section1068_collider_box.001">
+        <pose>-9.319997 12.299998 3.0 0.0 0.0 -1.570796</pose>
+        <geometry>
+          <box>
+            <size>0.126888 0.999994 6.000002</size>
+          </box>
+        </geometry>
+      </collision>
+      <collision name="sm_rackshield_02002_collider_box">
+        <pose>-9.319997 12.324015 0.25 0.0 0.0 -1.570797</pose>
+        <geometry>
+          <box>
+            <size>0.348386 1.174556 0.5</size>
+          </box>
+        </geometry>
+      </collision>
+      <collision name="section1068_collider_box.002">
+        <pose>-9.319997 -3.700001 3.0 0.0 0.0 -1.570796</pose>
+        <geometry>
+          <box>
+            <size>0.126889 0.999994 6.000002</size>
+          </box>
+        </geometry>
+      </collision>
+      <collision name="section1068_collider_box.003">
+        <pose>-9.319997 0.299999 3.0 0.0 0.0 -1.570796</pose>
+        <geometry>
+          <box>
+            <size>0.126888 0.999994 6.000002</size>
+          </box>
+        </geometry>
+      </collision>
+      <collision name="section2013_collider_box.001">
+        <pose>-9.320001 6.299995 3.940256 0.0 0.0 -1.570796</pose>
+        <geometry>
+          <box>
+            <size>11.999997 1.076781 0.370299</size>
+          </box>
+        </geometry>
+      </collision>
+      <collision name="section2013_collider_box.002">
+        <pose>-9.320001 6.299995 5.802217 0.0 0.0 -1.570796</pose>
+        <geometry>
+          <box>
+            <size>4.0 1.076775 0.370299</size>
+          </box>
+        </geometry>
+      </collision>
+      <collision name="sm_palettea_02001_collider_box">
+        <pose>-9.425194 6.188312 2.905557 0.0 -0.0 1.611435</pose>
+        <geometry>
+          <box>
+            <size>3.591865 1.278773 0.21112</size>
+          </box>
+        </geometry>
+      </collision>
+      <collision name="sm_palettea_01025_collider_box">
+        <pose>-9.308108 10.946609 2.955666 2e-06 -2.1e-05 1.570799</pose>
+        <geometry>
+          <box>
+            <size>2.436317 1.00575 0.21112</size>
+          </box>
+        </geometry>
+      </collision>
+      <collision name="sm_palettea_01025_collider_box.001">
+        <pose>-9.215019 1.435913 2.906088 0.0 -0.0 3.141593</pose>
+        <geometry>
+          <box>
+            <size>1.216317 2.04 0.21112</size>
+          </box>
+        </geometry>
+      </collision>
+      <collision name="sm_palettea_01024_collider_box">
+        <pose>-9.213478 2.273227 1.404076 0.0 -0.0 0.0</pose>
+        <geometry>
+          <box>
+            <size>1.213235 3.631118 0.21112</size>
+          </box>
+        </geometry>
+      </collision>
+      <collision name="sm_barelplastic_a_01001_collider_cylinder">
+        <pose>-9.1346 4.856679 1.750277 0.0 -0.0 0.0</pose>
+        <geometry>
+          <cylinder>
+            <radius>0.354041</radius>
+            <length>0.90136</length>
+          </cylinder>
+        </geometry>
+      </collision>
+      <collision name="sm_barelplastic_a_03001_collider_cylinder">
+        <pose>-9.066951 5.57791 1.754834 0.0 -0.0 0.0</pose>
+        <geometry>
+          <cylinder>
+            <radius>0.3</radius>
+            <length>0.90136</length>
+          </cylinder>
+        </geometry>
+      </collision>
+      <collision name="sm_cardboxa_02001_collider_box">
+        <pose>-9.213728 10.452745 1.551 0.0 -0.0 1.226094</pose>
+        <geometry>
+          <box>
+            <size>0.797026 0.636509 0.503287</size>
+          </box>
+        </geometry>
+      </collision>
+      <collision name="sm_palettea_01024_collider_box.001">
+        <pose>-9.383892 9.118155 1.379085 2e-06 -2.1e-05 1.570799</pose>
+        <geometry>
+          <box>
+            <size>1.213235 1.002873 0.21112</size>
+          </box>
+        </geometry>
+      </collision>
+      <collision name="fof_mesh_magenta_box138_collider_box">
+        <pose>-9.29675 9.070049 1.76376 1.570797 3.141593 0.0</pose>
+        <geometry>
+          <box>
+            <size>0.685942 0.5298 0.907536</size>
+          </box>
+        </geometry>
+      </collision>
+      <collision name="fof_mesh_magenta_box138_collider_box.001">
+        <pose>-9.381852 9.167376 0.486978 1.570797 3.141593 0.0</pose>
+        <geometry>
+          <box>
+            <size>0.681739 0.496272 0.870988</size>
+          </box>
+        </geometry>
+      </collision>
+      <collision name="fof_mesh_magenta_box139_collider_box">
+        <pose>-9.379751 10.32655 0.470215 -1.570796 -0.0 1e-06</pose>
+        <geometry>
+          <box>
+            <size>0.685945 0.529798 0.907534</size>
+          </box>
+        </geometry>
+      </collision>
+      <collision name="fof_mesh_magenta_box139_collider_box.001">
+        <pose>-9.37975 11.61965 0.470215 -1.570796 -0.0 1e-06</pose>
+        <geometry>
+          <box>
+            <size>0.685944 0.529798 0.90753</size>
+          </box>
+        </geometry>
+      </collision>
+      <collision name="sm_fireextinguisher_02003_collider_box">
+        <pose>-8.858524 12.450828 1.274848 0.0 -0.0 1.570796</pose>
+        <geometry>
+          <box>
+            <size>0.18282 0.295755 0.67356</size>
+          </box>
+        </geometry>
+      </collision>
+      <collision name="fof_mesh_magenta_box138_collider_box.002">
+        <pose>-6.039799 13.677851 0.855572 4.712389 0.0 -1.240666</pose>
+        <geometry>
+          <box>
+            <size>0.685902 0.529796 0.907429</size>
+          </box>
+        </geometry>
+      </collision>
+      <collision name="sm_palettea_01024_collider_box.002">
+        <pose>-6.100856 13.683823 0.464744 0.0 0.0 -2.792527</pose>
+        <geometry>
+          <box>
+            <size>1.213235 1.002873 0.21112</size>
+          </box>
+        </geometry>
+      </collision>
+      <collision name="sm_pushcarta_02001_collider_box">
+        <pose>-6.1284 13.6228 0.188703 0.0 0.0 -1.221732</pose>
+        <geometry>
+          <box>
+            <size>0.9357 1.648113 0.377405</size>
+          </box>
+        </geometry>
+      </collision>
+      <collision name="sm_cardboxc_01001_collider_box">
+        <pose>-9.108801 6.456675 1.426947 0.0 -0.0 0.0</pose>
+        <geometry>
+          <box>
+            <size>0.5 0.5 0.25</size>
+          </box>
+        </geometry>
+      </collision>
+      <collision name="sm_cardboxd_02001_collider_box">
+        <pose>-9.061109 6.974688 1.387888 0.0 0.0 -0.597775</pose>
+        <geometry>
+          <box>
+            <size>0.38 0.25 0.166338</size>
+          </box>
+        </geometry>
+      </collision>
+      <collision name="sm_wallb_6m028_collider_box">
+        <pose>-0.470782 17.939146 4.5 0.0 0.0 -1.570796</pose>
+        <geometry>
+          <box>
+            <size>0.393427 19.789034 9.0</size>
+          </box>
+        </geometry>
+      </collision>
+      <collision name="s_forkliftbody002_collider_box">
+        <pose>4.094101 -1.708134 1.075566 0.0 0.0 -1.012291</pose>
+        <geometry>
+          <box>
+            <size>1.213807 2.424772 2.154945</size>
+          </box>
+        </geometry>
+      </collision>
+      <collision name="s_forkliftfork001_collider_box">
+        <pose>2.694212 -2.582881 0.078924 0.0 0.0 -1.012291</pose>
+        <geometry>
+          <box>
+            <size>1.148969 1.26315 0.043518</size>
+          </box>
+        </geometry>
+      </collision>
+      <collision name="s_forkliftfork001_collider_box.001">
+        <pose>-8.959871 -2.840933 0.078924 0.0 0.0 -1.570796</pose>
+        <geometry>
+          <box>
+            <size>1.148969 1.26315 0.043518</size>
+          </box>
+        </geometry>
+      </collision>
+      <collision name="sm_wallb_innercorner008_collider_box">
+        <pose>-0.024028 0.030672 -0.418355 0.0 0.0 -3.141593</pose>
+        <geometry>
+          <box>
+            <size>23.951942 35.938652 0.83671</size>
+          </box>
+        </geometry>
+      </collision>
+      <collision name="section0067_collider_box">
+        <pose>-0.459016 2.967871 7.439631 0.0 0.0 -1.570794</pose>
+        <geometry>
+          <box>
+            <size>30.335968 19.941963 3.143755</size>
+          </box>
+        </geometry>
+      </collision>
+      <collision name="section1068_collider_box.004">
+        <pose>9.41399 2.967864 4.563548 0.0 0.0 -3.141593</pose>
+        <geometry>
+          <box>
+            <size>0.6041 30.335983 9.127096</size>
+          </box>
+        </geometry>
+      </collision>
+      <collision name="section1067_collider_box.001">
+        <pose>-0.341333 -12.10402 4.509282 0.0 -0.0 1.570796</pose>
+        <geometry>
+          <box>
+            <size>0.208043 20.247341 9.018564</size>
+          </box>
+        </geometry>
+      </collision>
+      <collision name="sm_wallb_innercorner008_collider_box.001">
+        <pose>-10.161962 2.9 4.53042 0.0 0.0 -1e-06</pose>
+        <geometry>
+          <box>
+            <size>0.336375 30.200258 9.060839</size>
+          </box>
+        </geometry>
+      </collision>
+    </link>
+  </model>
+</sdf>

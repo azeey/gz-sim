@@ -115,7 +115,9 @@ PY
 
   WORLD_DIR="$(dirname "${WORLD_ABS}")"
   EXTRA_RES="${WORLD_DIR}:${WORLD_DIR}/models"
+  [[ -d "${WORLD_DIR}/.." ]] && EXTRA_RES="${EXTRA_RES}:$(cd "${WORLD_DIR}/.." && pwd)"
   [[ -d "${WORLD_DIR}/upgraded_models" ]] && EXTRA_RES="${WORLD_DIR}/upgraded_models:${EXTRA_RES}"
+  [[ -d "${EXT_DIR}/warehouse_case_study/study/upgraded_models" ]] && EXTRA_RES="${EXTRA_RES}:${EXT_DIR}/warehouse_case_study/study/upgraded_models"
   export GZ_SIM_RESOURCE_PATH="${EXTRA_RES}:${GZ_SIM_RESOURCE_PATH:-}"
   WORLD_TO_RUN="${TMP_WORLD}"
   GUI_CFG="${TMP_GUI}"

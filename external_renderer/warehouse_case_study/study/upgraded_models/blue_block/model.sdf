@@ -1,0 +1,30 @@
+<?xml version="1.0" ?>
+<sdf version="1.12">
+  <model name="blue_box">
+  <pose>0.0 0.0 0.0 0.0 0.0 0.0</pose>
+  <static>false</static>
+  <link name="link">
+    <inertial auto="true"><mass>0.1</mass></inertial>
+    <collision name="collision">
+      <geometry><box><size>0.047 0.047 0.047</size></box></geometry>
+    </collision>
+    <visual name="visual">
+      <geometry><box><size>0.047 0.047 0.047</size></box></geometry>
+      <material>
+        <ambient>0.28 0.45 0.98 1</ambient>
+        <diffuse>0.28 0.45 0.98 1</diffuse>
+        <specular>0.8 0.8 0.8 1</specular>
+        <pbr>
+          <metal>
+            <albedo_map>materials/textures/basic_block_blue1_BaseColor.png</albedo_map>
+            <normal_map>materials/textures/basic_block_blue1_Normal.png</normal_map>
+            <roughness_map>materials/textures/basic_block_blue1_Roughness.png</roughness_map>
+            <roughness>0.85</roughness>
+            <metalness>0.0</metalness>
+          </metal>
+        </pbr>
+      </material>
+    </visual>
+  </link>
+  </model>
+</sdf>

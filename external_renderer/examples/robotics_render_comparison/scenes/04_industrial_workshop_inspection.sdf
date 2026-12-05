@@ -1,0 +1,304 @@
+<?xml version="1.0" ?>
+<sdf version="1.9">
+  <world name="industrial_workshop_inspection">
+    <physics name="fast" type="ignored">
+      <max_step_size>0.01</max_step_size>
+      <real_time_factor>1.0</real_time_factor>
+    </physics>
+
+    <plugin filename="gz-sim-sensors-system" name="gz::sim::systems::Sensors">
+      <render_engine>ogre2</render_engine>
+    </plugin>
+    <plugin filename="gz-sim-scene-broadcaster-system" name="gz::sim::systems::SceneBroadcaster"/>
+
+    <scene>
+      <ambient>0.18 0.19 0.20 1</ambient>
+      <background>0.12 0.13 0.14 1</background>
+      <grid>false</grid>
+      <sky></sky>
+    </scene>
+
+    <light type="spot" name="shop_lamp_main">
+      <pose>0.0 1.8 3.08 0 0 0</pose>
+      <diffuse>1.0 0.97 0.92 1</diffuse>
+      <specular>1.0 0.97 0.92 1</specular>
+      <intensity>36.0</intensity>
+      <attenuation><range>26</range><constant>0.0</constant><linear>0.0</linear><quadratic>1.0</quadratic></attenuation>
+      <direction>0 0 -1</direction>
+      <spot><inner_angle>1.35</inner_angle><outer_angle>2.25</outer_angle><falloff>1.0</falloff></spot>
+      <cast_shadows>true</cast_shadows>
+      <visualize>false</visualize>
+    </light>
+    <light type="spot" name="shop_lamp_bench">
+      <pose>-1.6 2.2 4.1 0 0 0</pose>
+      <diffuse>0.96 0.98 1.0 1</diffuse>
+      <specular>0.96 0.98 1.0 1</specular>
+      <intensity>32.0</intensity>
+      <attenuation><range>24</range><constant>0.0</constant><linear>0.0</linear><quadratic>1.0</quadratic></attenuation>
+      <direction>0 0 -1</direction>
+      <spot><inner_angle>1.25</inner_angle><outer_angle>2.15</outer_angle><falloff>1.0</falloff></spot>
+      <cast_shadows>true</cast_shadows>
+      <visualize>false</visualize>
+    </light>
+
+    <model name="workshop_room">
+      <static>true</static>
+      <pose>0 0 0 0 0 0</pose>
+      <link name="link">
+        <visual name="visual">
+          <pose>0 0 0 1.5707963 0 0</pose>
+          <geometry>
+            <mesh>
+              <uri>assets/rooms/workshop_room.glb</uri>
+              <scale>1 1 1</scale>
+            </mesh>
+          </geometry>
+        </visual>
+      </link>
+    </model>
+    <model name="workbench">
+      <static>true</static>
+      <pose>-1.15 2.40 0.0 0 0 0</pose>
+      <link name="link">
+        <visual name="visual">
+          <pose>0 0 0 1.5707963 0 0</pose>
+          <geometry>
+            <mesh>
+              <uri>assets/polyhaven/WoodenTable_03/WoodenTable_03.gltf</uri>
+              <scale>1.3 1.0 1.4</scale>
+            </mesh>
+          </geometry>
+        </visual>
+      </link>
+    </model>
+    <include>
+      <static>true</static>
+      <name>ur10_inspector</name>
+      <uri>model://ur10</uri>
+      <pose>-1.65 2.45 0.83 0 0 0.15</pose>
+    </include>
+    <model name="bench_vice">
+      <static>true</static>
+      <pose>-0.48 2.04 0.83 0 0 0.0</pose>
+      <link name="link">
+        <visual name="visual">
+          <pose>0 0 0 1.5707963 0 0</pose>
+          <geometry>
+            <mesh>
+              <uri>assets/polyhaven/bench_vice_01/bench_vice_01.gltf</uri>
+              <scale>1 1 1</scale>
+            </mesh>
+          </geometry>
+        </visual>
+      </link>
+    </model>
+    <model name="cordless_drill">
+      <static>true</static>
+      <pose>-0.92 2.22 0.83 0 0 0.65</pose>
+      <link name="link">
+        <visual name="visual">
+          <pose>0 0 0 1.5707963 0 0</pose>
+          <geometry>
+            <mesh>
+              <uri>assets/polyhaven/Drill_01/Drill_01.gltf</uri>
+              <scale>1 1 1</scale>
+            </mesh>
+          </geometry>
+        </visual>
+      </link>
+    </model>
+    <model name="metal_toolbox">
+      <static>true</static>
+      <pose>-0.62 2.58 0.83 0 0 -0.25</pose>
+      <link name="link">
+        <visual name="visual">
+          <pose>0 0 0 1.5707963 0 0</pose>
+          <geometry>
+            <mesh>
+              <uri>assets/polyhaven/metal_toolbox/metal_toolbox.gltf</uri>
+              <scale>1 1 1</scale>
+            </mesh>
+          </geometry>
+        </visual>
+      </link>
+    </model>
+    <model name="ammo_box">
+      <static>true</static>
+      <pose>-1.22 2.15 0.83 0 0 0.35</pose>
+      <link name="link">
+        <visual name="visual">
+          <pose>0 0 0 1.5707963 0 0</pose>
+          <geometry>
+            <mesh>
+              <uri>assets/polyhaven/ammo_box/ammo_box.gltf</uri>
+              <scale>1 1 1</scale>
+            </mesh>
+          </geometry>
+        </visual>
+      </link>
+    </model>
+    <include>
+      <static>true</static>
+      <name>dingo_inspector</name>
+      <uri>model://dingo_d</uri>
+      <pose>0.52 0.55 0.05 0 0 2.35</pose>
+    </include>
+    <model name="storage_cart">
+      <static>true</static>
+      <pose>1.65 3.35 0.0 0 0 -0.28</pose>
+      <link name="link">
+        <visual name="visual">
+          <pose>0 0 0 1.5707963 0 0</pose>
+          <geometry>
+            <mesh>
+              <uri>assets/polyhaven/industrial_storage_cart/industrial_storage_cart.gltf</uri>
+              <scale>1 1 1</scale>
+            </mesh>
+          </geometry>
+        </visual>
+      </link>
+    </model>
+    <model name="barrel_1">
+      <static>true</static>
+      <pose>-3.35 1.35 0.0 0 0 0.4</pose>
+      <link name="link">
+        <visual name="visual">
+          <pose>0 0 0 1.5707963 0 0</pose>
+          <geometry>
+            <mesh>
+              <uri>assets/polyhaven/Barrel_01/Barrel_01.gltf</uri>
+              <scale>1 1 1</scale>
+            </mesh>
+          </geometry>
+        </visual>
+      </link>
+    </model>
+    <model name="barrel_2">
+      <static>true</static>
+      <pose>-3.55 2.12 0.0 0 0 -0.8</pose>
+      <link name="link">
+        <visual name="visual">
+          <pose>0 0 0 1.5707963 0 0</pose>
+          <geometry>
+            <mesh>
+              <uri>assets/polyhaven/Barrel_02/Barrel_02.gltf</uri>
+              <scale>1 1 1</scale>
+            </mesh>
+          </geometry>
+        </visual>
+      </link>
+    </model>
+    <model name="barrel_3">
+      <static>true</static>
+      <pose>-2.72 2.22 0.0 0 0 1.2</pose>
+      <link name="link">
+        <visual name="visual">
+          <pose>0 0 0 1.5707963 0 0</pose>
+          <geometry>
+            <mesh>
+              <uri>assets/polyhaven/barrel_03/barrel_03.gltf</uri>
+              <scale>1 1 1</scale>
+            </mesh>
+          </geometry>
+        </visual>
+      </link>
+    </model>
+    <model name="tool_chest">
+      <static>true</static>
+      <pose>-3.50 3.35 0.0 0 0 0.3</pose>
+      <link name="link">
+        <visual name="visual">
+          <pose>0 0 0 1.5707963 0 0</pose>
+          <geometry>
+            <mesh>
+              <uri>assets/polyhaven/metal_tool_chest/metal_tool_chest.gltf</uri>
+              <scale>1 1 1</scale>
+            </mesh>
+          </geometry>
+        </visual>
+      </link>
+    </model>
+    <model name="wall_shelf">
+      <static>true</static>
+      <pose>-0.1 4.72 0.0 0 0 0.0</pose>
+      <link name="link">
+        <visual name="visual">
+          <pose>0 0 0 1.5707963 0 0</pose>
+          <geometry>
+            <mesh>
+              <uri>assets/polyhaven/Shelf_01/Shelf_01.gltf</uri>
+              <scale>1 1 1</scale>
+            </mesh>
+          </geometry>
+        </visual>
+      </link>
+    </model>
+    <model name="hand_truck">
+      <static>true</static>
+      <pose>-2.85 0.45 0.0 0 0 0.95</pose>
+      <link name="link">
+        <visual name="visual">
+          <pose>0 0 0 1.5707963 0 0</pose>
+          <geometry>
+            <mesh>
+              <uri>assets/polyhaven/hand_truck/hand_truck.gltf</uri>
+              <scale>1 1 1</scale>
+            </mesh>
+          </geometry>
+        </visual>
+      </link>
+    </model>
+    <model name="fire_extinguisher">
+      <static>true</static>
+      <pose>-4.35 0.70 0.0 0 0 1.57</pose>
+      <link name="link">
+        <visual name="visual">
+          <pose>0 0 0 1.5707963 0 0</pose>
+          <geometry>
+            <mesh>
+              <uri>assets/polyhaven/korean_fire_extinguisher_01/korean_fire_extinguisher_01.gltf</uri>
+              <scale>1 1 1</scale>
+            </mesh>
+          </geometry>
+        </visual>
+      </link>
+    </model>
+    <model name="overhead_lamp">
+      <static>true</static>
+      <pose>0.0 1.8 4.45 0 0 0</pose>
+      <link name="link">
+        <visual name="visual">
+          <pose>0 0 0 1.5707963 0 0</pose>
+          <geometry>
+            <mesh>
+              <uri>assets/polyhaven/hanging_industrial_lamp/hanging_industrial_lamp.gltf</uri>
+              <scale>1 1 1</scale>
+            </mesh>
+          </geometry>
+        </visual>
+      </link>
+    </model>
+
+    <model name="eval_camera">
+      <static>true</static>
+      <pose>3.55 -2.45 2.05 0.0 0.18 2.32</pose>
+      <link name="link">
+        <sensor name="camera" type="camera">
+          <topic>/eval_camera</topic>
+          <always_on>1</always_on>
+          <update_rate>30</update_rate>
+          <camera>
+            <horizontal_fov>1.06</horizontal_fov>
+            <image>
+              <width>1280</width>
+              <height>720</height>
+              <anti_aliasing>4</anti_aliasing>
+            </image>
+            <clip><near>0.05</near><far>200</far></clip>
+            <save enabled="true"><path>/tmp/gz_cmp_frames_industrial_workshop_inspection</path></save>
+          </camera>
+        </sensor>
+      </link>
+    </model>
+  </world>
+</sdf>

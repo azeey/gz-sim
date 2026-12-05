@@ -1,0 +1,34 @@
+<?xml version='1.0'?>
+<sdf version='1.12'>
+  <model name='ur10'>
+    <static>true</static>
+    <link name='base'>
+      <pose>0.00000 0.00000 0.00000 0.00000 -0.00000 0.00000</pose>
+      <visual name='visual'><geometry><mesh><uri>model://ur10/meshes/base.glb</uri></mesh></geometry></visual>
+    </link>
+    <link name='shoulder'>
+      <pose>0.00000 0.00000 0.12730 0.00000 -0.00000 -0.10000</pose>
+      <visual name='visual'><geometry><mesh><uri>model://ur10/meshes/shoulder.glb</uri></mesh></geometry></visual>
+    </link>
+    <link name='upper_arm'>
+      <pose>0.02206 0.21984 0.12730 0.00000 0.42080 -0.10000</pose>
+      <visual name='visual'><geometry><mesh><uri>model://ur10/meshes/upperarm.glb</uri></mesh></geometry></visual>
+    </link>
+    <link name='forearm'>
+      <pose>0.25364 0.02384 0.68591 3.14159 1.07080 3.04159</pose>
+      <visual name='visual'><geometry><mesh><uri>model://ur10/meshes/forearm.glb</uri></mesh></geometry></visual>
+    </link>
+    <link name='wrist_1'>
+      <pose>0.75337 -0.02630 0.41154 3.14159 -1.57000 3.04159</pose>
+      <visual name='visual'><geometry><mesh><uri>model://ur10/meshes/wrist1.glb</uri></mesh></geometry></visual>
+    </link>
+    <link name='wrist_2'>
+      <pose>0.76484 0.08802 0.41154 3.14159 -1.57000 3.04159</pose>
+      <visual name='visual'><geometry><mesh><uri>model://ur10/meshes/wrist2.glb</uri></mesh></geometry></visual>
+    </link>
+    <link name='wrist_3'>
+      <pose>0.64972 0.09957 0.41144 0.00000 -1.27159 -0.10000</pose>
+      <visual name='visual'><geometry><mesh><uri>model://ur10/meshes/wrist3.glb</uri></mesh></geometry></visual>
+    </link>
+  </model>
+</sdf>

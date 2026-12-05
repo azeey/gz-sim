@@ -1,0 +1,155 @@
+#!/usr/bin/env python3
+"""Bake Blender's AgX view transform into a lookup table Bevy can tone map with.
+
+Bevy's ``Tonemapping::AgX`` is Troy Sobotka's original AgX: scene-linear colour
+goes through an inset matrix, a log2 encode over [-10, +6.5] EV and a 3D LUT.
+Blender ships a later revision of AgX (different inset, an outset that restores
+chroma, a slightly different contrast curve), so the same scene-linear pixel
+comes out lighter and visibly less saturated in Bevy than in Blender.
+
+This script evaluates Blender's own OpenColorIO configuration (through the
+PyOpenColorIO module bundled with Blender) on a lattice over Bevy's LUT input
+encoding and writes the result as a standard ``.cube`` file. Loaded by the Bevy
+renderer (``--tonemap-lut``), it makes the display transform match what Blender
+applies to a Cycles render, up to LUT interpolation error (measured below).
+
+    python make_blender_agx_lut.py [--size 65] [--view AgX] [--out blender_agx_for_bevy.cube]
+"""
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+import numpy as np
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import bevy_agx  # noqa: E402
+from compare_agx import blender_display  # noqa: E402
+
+# The renderer resamples tables that are not 32^3 onto a texture of this size
+# (see tonemap_lut.rs); the accuracy check below mirrors that.
+RENDERER_TEXTURE_SIZE = 64
+
+
+def trilinear(lut: np.ndarray, p: np.ndarray) -> np.ndarray:
+    """Trilinear lookup at fractional texel positions ``p`` (x=red, y=green, z=blue)."""
+    n = lut.shape[0]
+    i0 = np.clip(np.floor(p).astype(int), 0, n - 2)
+    f = np.clip(p - i0, 0.0, 1.0)
+    out = np.zeros(p.shape[:-1] + (3,), dtype=np.float64)
+    for dz in (0, 1):
+        for dy in (0, 1):
+            for dx in (0, 1):
+                w = (
+                    (f[..., 0] if dx else 1 - f[..., 0])
+                    * (f[..., 1] if dy else 1 - f[..., 1])
+                    * (f[..., 2] if dz else 1 - f[..., 2])
+                )
+                out += w[..., None] * lut[i0[..., 2] + dz, i0[..., 1] + dy, i0[..., 0] + dx]
+    return out
+
+
+def sample_cube(cube: np.ndarray, coords: np.ndarray) -> np.ndarray:
+    """Standard .cube semantics: input domain [0, 1], lattice i / (N - 1)."""
+    return trilinear(cube, np.clip(coords, 0.0, 1.0) * (cube.shape[0] - 1))
+
+
+def renderer_texture(cube: np.ndarray) -> np.ndarray:
+    """The 3D texture the renderer builds from the cube (tonemap_lut.rs, CubeLut::to_image)."""
+    if cube.shape[0] == 32:
+        return cube
+    m = RENDERER_TEXTURE_SIZE
+    c = ((np.arange(m) + 0.5) / m - 0.5 / 32.0) * 32.0 / 31.0
+    b, g, r = np.meshgrid(c, c, c, indexing="ij")
+    return sample_cube(cube, np.stack([r, g, b], axis=-1))
+
+
+def shader_sample(texture: np.ndarray, coords: np.ndarray) -> np.ndarray:
+    """Bevy's applyLUT3D: sample at c * 31/32 + 0.5/32 whatever the texture size."""
+    m = texture.shape[0]
+    u = np.clip(coords, 0.0, 1.0) * (31.0 / 32.0) + 0.5 / 32.0
+    return trilinear(texture, u * m - 0.5)
+
+
+def build(n: int, view: str) -> np.ndarray:
+    c = np.linspace(0.0, 1.0, n)
+    # File order: red fastest, then green, then blue.
+    b, g, r = np.meshgrid(c, c, c, indexing="ij")
+    coords = np.stack([r, g, b], axis=-1)
+    # Lattice points outside the cone that non-negative Rec.709 colours map into decode
+    # to negative components, i.e. colours outside Rec.709. Blender's AgX accepts those
+    # (it works in a wider gamut), which continues the transform smoothly across the
+    # gamut boundary and keeps interpolation accurate for saturated colours.
+    scene = bevy_agx.agx_log_decode(coords)
+    display = blender_display(scene.reshape(-1, 3), view).reshape(n, n, n, 3)
+    if not np.isfinite(display).all():
+        raise SystemExit("Blender returned non-finite values")
+    # Bevy expects linear display light and applies the sRGB encoding itself.
+    return bevy_agx.srgb_eotf(display)
+
+
+def test_colours(count: int, seed: int = 7) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    hue = rng.random((count, 3))
+    # A third of the samples each: arbitrary, one channel zero, two channels zero.
+    kind = rng.integers(0, 3, count)
+    for k in range(count):
+        if kind[k] >= 1:
+            hue[k, rng.integers(0, 3)] = 0.0
+        if kind[k] == 2:
+            keep = rng.integers(0, 3)
+            hue[k] = np.where(np.arange(3) == keep, 1.0, 0.0)
+    hue /= np.maximum(hue.max(axis=1, keepdims=True), 1e-9)
+    level = 0.18 * np.exp2(rng.uniform(-8.0, 6.0, (count, 1)))
+    return hue * level
+
+
+def write_cube(path: Path, lut: np.ndarray, view: str) -> None:
+    n = lut.shape[0]
+    lines = [
+        f'TITLE "Blender {view} view transform, sampled in Bevy AgX log space"',
+        "# Input: Bevy applyAgXLog coordinates (inset matrix, log2 over -10..+6.5 EV around 0.18).",
+        "# Output: linear display light for an sRGB display.",
+        "# Generated by make_blender_agx_lut.py from Blender's OpenColorIO configuration.",
+        f"LUT_3D_SIZE {n}",
+        "DOMAIN_MIN 0 0 0",
+        "DOMAIN_MAX 1 1 1",
+    ]
+    lines += [f"{v[0]:.6g} {v[1]:.6g} {v[2]:.6g}" for v in lut.reshape(-1, 3)]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def report(label: str, cand: np.ndarray, reference: np.ndarray, zero_channels: np.ndarray) -> None:
+    err = np.abs(cand - reference).max(axis=1)
+    parts = []
+    for k, name in ((0, "ordinary"), (1, "one channel 0"), (2, "pure primary")):
+        e = err[zero_channels == k]
+        parts.append(f"{name}: mean {e.mean():.4f} p95 {np.percentile(e, 95):.4f} max {e.max():.4f}")
+    print(f"  {label:26s} " + " | ".join(parts))
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--size", type=int, default=65)
+    ap.add_argument("--view", default="AgX")
+    ap.add_argument("--out", default=str(HERE / "blender_agx_for_bevy.cube"))
+    args = ap.parse_args()
+
+    cube = build(args.size, args.view)
+    write_cube(Path(args.out), cube, args.view)
+    print(f"wrote {args.out} ({args.size}^3)")
+
+    colours = test_colours(20000)
+    zero_channels = (colours == 0).sum(axis=1)
+    reference = blender_display(colours, args.view)
+    baked = bevy_agx.srgb_oetf(shader_sample(renderer_texture(cube), bevy_agx.agx_log_encode(colours)))
+    stock = bevy_agx.bevy_agx_display(colours)
+    print(f"error against Blender's '{args.view}' view, sRGB-encoded 0-1, worst channel, 20000 random colours:")
+    report("Bevy built-in AgX", stock, reference, zero_channels)
+    report(f"Bevy + this {args.size}^3 table", baked, reference, zero_channels)
+
+
+if __name__ == "__main__":
+    main()

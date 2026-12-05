@@ -1,0 +1,251 @@
+<?xml version="1.0" ?>
+<sdf version="1.9">
+  <world name="tabletop_kitchen_manipulation">
+    <physics name="fast" type="ignored">
+      <max_step_size>0.01</max_step_size>
+      <real_time_factor>1.0</real_time_factor>
+    </physics>
+
+    <plugin filename="gz-sim-sensors-system" name="gz::sim::systems::Sensors">
+      <render_engine>ogre2</render_engine>
+    </plugin>
+    <plugin filename="gz-sim-scene-broadcaster-system" name="gz::sim::systems::SceneBroadcaster"/>
+
+    <scene>
+      <ambient>0.25 0.24 0.23 1</ambient>
+      <background>0.18 0.17 0.16 1</background>
+      <grid>false</grid>
+      <sky></sky>
+    </scene>
+
+    <light type="directional" name="window_sun">
+      <pose>0 0 10 0 0 0</pose>
+      <diffuse>1.0 0.96 0.90 1</diffuse>
+      <specular>1.0 0.96 0.90 1</specular>
+      <intensity>1.8</intensity>
+      <direction>-0.55 0.45 -0.70</direction>
+      <cast_shadows>true</cast_shadows>
+      <visualize>false</visualize>
+    </light>
+    <light type="spot" name="kitchen_overhead">
+      <pose>0.1 0.3 3.2 0 0 0</pose>
+      <diffuse>1.0 0.97 0.93 1</diffuse>
+      <specular>1.0 0.97 0.93 1</specular>
+      <intensity>18.0</intensity>
+      <attenuation><range>16</range><constant>0.0</constant><linear>0.0</linear><quadratic>1.0</quadratic></attenuation>
+      <direction>0 0 -1</direction>
+      <spot><inner_angle>1.1</inner_angle><outer_angle>2.0</outer_angle><falloff>1.0</falloff></spot>
+      <cast_shadows>true</cast_shadows>
+      <visualize>false</visualize>
+    </light>
+
+    <model name="kitchen_room">
+      <static>true</static>
+      <pose>0 0 0 0 0 0</pose>
+      <link name="link">
+        <visual name="visual">
+          <pose>0 0 0 1.5707963 0 0</pose>
+          <geometry>
+            <mesh>
+              <uri>assets/rooms/kitchen_room.glb</uri>
+              <scale>1 1 1</scale>
+            </mesh>
+          </geometry>
+        </visual>
+      </link>
+    </model>
+    <model name="kitchen_table">
+      <static>true</static>
+      <pose>0.0 0.50 0.0 0 0 0</pose>
+      <link name="link">
+        <visual name="visual">
+          <pose>0 0 0 1.5707963 0 0</pose>
+          <geometry>
+            <mesh>
+              <uri>assets/polyhaven/WoodenTable_03/WoodenTable_03.gltf</uri>
+              <scale>1.3 1.0 1.45</scale>
+            </mesh>
+          </geometry>
+        </visual>
+      </link>
+    </model>
+    <include>
+      <static>true</static>
+      <name>ur10_robot</name>
+      <uri>model://ur10</uri>
+      <pose>-0.54 0.54 0.83 0 0 0.25</pose>
+    </include>
+    <model name="commercial_fridge">
+      <static>true</static>
+      <pose>1.52 1.92 0.0 0 0 -0.45</pose>
+      <link name="link">
+        <visual name="visual">
+          <pose>0 0 0 1.5707963 0 0</pose>
+          <geometry>
+            <mesh>
+              <uri>assets/khronos/CommercialRefrigerator/CommercialRefrigerator.glb</uri>
+              <scale>1 1 1</scale>
+            </mesh>
+          </geometry>
+        </visual>
+      </link>
+    </model>
+    <model name="dining_chair">
+      <static>true</static>
+      <pose>1.32 -0.05 0.0 0 0 -1.35</pose>
+      <link name="link">
+        <visual name="visual">
+          <pose>0 0 0 1.5707963 0 0</pose>
+          <geometry>
+            <mesh>
+              <uri>assets/polyhaven/dining_chair_02/dining_chair_02.gltf</uri>
+              <scale>1 1 1</scale>
+            </mesh>
+          </geometry>
+        </visual>
+      </link>
+    </model>
+    <model name="brass_pot">
+      <static>true</static>
+      <pose>0.38 0.68 0.83 0 0 0.4</pose>
+      <link name="link">
+        <visual name="visual">
+          <pose>0 0 0 1.5707963 0 0</pose>
+          <geometry>
+            <mesh>
+              <uri>assets/polyhaven/brass_pot_02/brass_pot_02.gltf</uri>
+              <scale>1 1 1</scale>
+            </mesh>
+          </geometry>
+        </visual>
+      </link>
+    </model>
+    <model name="wooden_plate">
+      <static>true</static>
+      <pose>0.04 0.30 0.83 0 0 0.2</pose>
+      <link name="link">
+        <visual name="visual">
+          <pose>0 0 0 1.5707963 0 0</pose>
+          <geometry>
+            <mesh>
+              <uri>assets/polyhaven/carved_wooden_plate/carved_wooden_plate.gltf</uri>
+              <scale>1 1 1</scale>
+            </mesh>
+          </geometry>
+        </visual>
+      </link>
+    </model>
+    <model name="apple">
+      <static>true</static>
+      <pose>0.00 0.27 0.855 0 0 0.3</pose>
+      <link name="link">
+        <visual name="visual">
+          <pose>0 0 0 1.5707963 0 0</pose>
+          <geometry>
+            <mesh>
+              <uri>assets/polyhaven/food_apple_01/food_apple_01.gltf</uri>
+              <scale>1 1 1</scale>
+            </mesh>
+          </geometry>
+        </visual>
+      </link>
+    </model>
+    <model name="avocado">
+      <static>true</static>
+      <pose>0.10 0.32 0.855 0 0 -0.5</pose>
+      <link name="link">
+        <visual name="visual">
+          <pose>0 0 0 1.5707963 0 0</pose>
+          <geometry>
+            <mesh>
+              <uri>assets/polyhaven/food_avocado_01/food_avocado_01.gltf</uri>
+              <scale>1 1 1</scale>
+            </mesh>
+          </geometry>
+        </visual>
+      </link>
+    </model>
+    <model name="bananas">
+      <static>true</static>
+      <pose>0.42 0.30 0.852 0 0 0.6</pose>
+      <link name="link">
+        <visual name="visual">
+          <pose>0 0 0 1.5707963 0 0</pose>
+          <geometry>
+            <mesh>
+              <uri>assets/polyhaven/bananas/bananas.gltf</uri>
+              <scale>0.55 0.55 0.55</scale>
+            </mesh>
+          </geometry>
+        </visual>
+      </link>
+    </model>
+    <model name="cleaner_spray">
+      <static>true</static>
+      <pose>-0.12 0.72 0.83 0 0 -0.4</pose>
+      <link name="link">
+        <visual name="visual">
+          <pose>0 0 0 1.5707963 0 0</pose>
+          <geometry>
+            <mesh>
+              <uri>assets/polyhaven/all_purpose_cleaner/all_purpose_cleaner.gltf</uri>
+              <scale>1 1 1</scale>
+            </mesh>
+          </geometry>
+        </visual>
+      </link>
+    </model>
+    <model name="bleach_bottle">
+      <static>true</static>
+      <pose>0.08 0.74 0.83 0 0 0.3</pose>
+      <link name="link">
+        <visual name="visual">
+          <pose>0 0 0 1.5707963 0 0</pose>
+          <geometry>
+            <mesh>
+              <uri>assets/polyhaven/bleach_bottle/bleach_bottle.gltf</uri>
+              <scale>1 1 1</scale>
+            </mesh>
+          </geometry>
+        </visual>
+      </link>
+    </model>
+    <model name="ceramic_vase">
+      <static>true</static>
+      <pose>0.68 0.66 0.83 0 0 0.0</pose>
+      <link name="link">
+        <visual name="visual">
+          <pose>0 0 0 1.5707963 0 0</pose>
+          <geometry>
+            <mesh>
+              <uri>assets/polyhaven/antique_ceramic_vase_01/antique_ceramic_vase_01.gltf</uri>
+              <scale>1 1 1</scale>
+            </mesh>
+          </geometry>
+        </visual>
+      </link>
+    </model>
+
+    <model name="eval_camera">
+      <static>true</static>
+      <pose>1.78 -2.18 1.68 0.0 0.20 2.15</pose>
+      <link name="link">
+        <sensor name="camera" type="camera">
+          <topic>/eval_camera</topic>
+          <always_on>1</always_on>
+          <update_rate>30</update_rate>
+          <camera>
+            <horizontal_fov>1.02</horizontal_fov>
+            <image>
+              <width>1280</width>
+              <height>720</height>
+              <anti_aliasing>4</anti_aliasing>
+            </image>
+            <clip><near>0.05</near><far>200</far></clip>
+            <save enabled="true"><path>/tmp/gz_cmp_frames_tabletop_kitchen_manipulation</path></save>
+          </camera>
+        </sensor>
+      </link>
+    </model>
+  </world>
+</sdf>

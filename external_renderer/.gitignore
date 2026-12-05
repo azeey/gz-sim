@@ -1,0 +1,13 @@
+build/
+.cache/
+bevy_renderer/target/
+**/__pycache__/
+*.pyc
+bevy_capture_*.png
+examples/robotics_render_comparison/renders/
+examples/robotics_render_comparison/logs/
+examples/robotics_render_comparison/report/
+examples/robotics_render_comparison/diag/
+warehouse_case_study/study/renders/
+warehouse_case_study/study/logs/
+warehouse_case_study/study/bench/
