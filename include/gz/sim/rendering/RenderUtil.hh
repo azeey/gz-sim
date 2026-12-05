@@ -17,6 +17,7 @@
 #ifndef GZ_SIM_RENDERUTIL_HH_
 #define GZ_SIM_RENDERUTIL_HH_
 
+#include <map>
 #include <memory>
 #include <set>
 #include <string>
@@ -95,6 +96,36 @@ inline namespace GZ_SIM_VERSION_NAMESPACE {
     /// \brief Get the name of the rendering engine used
     /// \return Name of the rendering engine
     public: std::string EngineName() const;
+
+    /// \brief Set additional key-value parameters passed to
+    /// gz::rendering::engine(_engineName, _params) (e.g. endpoint, session,
+    /// role, frame_transport, auto_spawn, renderer_bin for the remote engine).
+    /// \param[in] _params Map of engine parameters.
+    public: void SetEngineParams(
+        const std::map<std::string, std::string> &_params);
+
+    /// \brief Get the additional rendering engine parameters.
+    /// \return Map of engine parameters.
+    public: const std::map<std::string, std::string> &EngineParams() const;
+
+    /// \brief Enable or disable dual-authority overlay_client mode.
+    /// When enabled on a remote scene, RenderUtil populates entity-to-visual
+    /// maps from RemoteScene's SceneMeta mirror and skips creating, updating
+    /// poses of, or destroying server-owned world entities, while still
+    /// executing all GUI-only overlay operations into gui/<client_id>/*.
+    /// \param[in] _enable True to enable overlay_client mode.
+    public: void SetOverlayClient(bool _enable);
+
+    /// \brief Get whether dual-authority overlay_client mode is active.
+    /// \return True if overlay_client mode is active.
+    public: bool OverlayClient() const;
+
+    /// \brief Synchronize mirrored entity metadata from RemoteScene's
+    /// SceneMetaQueryable into SceneManager when in overlay_client mode.
+    /// Must be called on the rendering thread.
+    /// \param[in] _force Force an immediate query even if already synced.
+    /// \return True if metadata was synced successfully.
+    public: bool SyncRemoteSceneMeta(bool _force = false);
 
     /// \brief Set the API backend the rendering engine will use
     /// \param[in] _apiBackend Name of the api backend.

@@ -18,6 +18,7 @@ list(APPEND CMAKE_PREFIX_PATH
 
 find_package(gz-sim REQUIRED)
 find_package(gz-gui REQUIRED)
+find_package(gz-rendering REQUIRED)
 find_package(gz-common REQUIRED COMPONENTS graphics)
 find_package(gz-math REQUIRED)
 find_package(gz-msgs REQUIRED)
@@ -25,6 +26,7 @@ find_package(gz-transport REQUIRED)
 find_package(gz-plugin REQUIRED COMPONENTS register)
 find_package(sdformat REQUIRED)
 find_package(Qt6 REQUIRED COMPONENTS Core Gui Quick Qml Widgets)
+find_package(Threads REQUIRED)
 
 # Locate zenohc headers + library cleanly (supports ZENOHC_PREFIX, standard package, or system lib + staged headers)
 set(ZENOHC_PREFIX "" CACHE PATH "Optional prefix containing include/zenoh.h and/or lib/libzenohc")
@@ -239,7 +241,6 @@ elseif (UNIX)
   # ---------------------------------------------------------------------------
   # 5. Standalone External Ogre2 Renderer (gz-rendering + Vulkan->GL zero-copy)
   # ---------------------------------------------------------------------------
-  find_package(gz-rendering REQUIRED)
   add_executable(gz_ogre2_renderer
     ogre2_renderer/main.cc
     ogre2_renderer/Ogre2ExternalRenderer.cc
@@ -264,3 +265,43 @@ elseif (UNIX)
     Threads::Threads
   )
 endif()
+
+# ---------------------------------------------------------------------------
+# 6. Wire Protocol v2 Reference External Renderer Server (Cross-Platform:
+#    macOS Metal & Linux OpenGL/Vulkan + Universal Tier 1 CPU SHM Viewport Ring)
+# ---------------------------------------------------------------------------
+set(REMOTE_SERVER_PLATFORM_LIBS "")
+if (UNIX AND NOT APPLE)
+  list(APPEND REMOTE_SERVER_PLATFORM_LIBS rt)
+endif()
+
+add_executable(gz_remote_ogre2_server
+  remote_server/main.cc
+  remote_server/RemoteOgre2Server.hh
+  remote_server/RemoteOgre2Server.cc
+)
+target_include_directories(gz_remote_ogre2_server PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/remote_server"
+)
+target_link_libraries(gz_remote_ogre2_server PRIVATE
+  gz-rendering::gz-rendering
+  gz-common::gz-common
+  gz-common::graphics
+  gz-math::gz-math
+  zenohc::lib
+  Threads::Threads
+  ${REMOTE_SERVER_PLATFORM_LIBS}
+)
+
+add_executable(test_remote_ogre2_server
+  remote_server/test_remote_ogre2_server.cc
+)
+target_link_libraries(test_remote_ogre2_server PRIVATE
+  gz-rendering::gz-rendering
+  gz-common::gz-common
+  gz-common::graphics
+  gz-math::gz-math
+  zenohc::lib
+  Threads::Threads
+  ${REMOTE_SERVER_PLATFORM_LIBS}
+)

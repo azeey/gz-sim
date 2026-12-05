@@ -16,11 +16,16 @@
  */
 
 #include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <cstdlib>
+#include <limits>
 #include <map>
 #include <stack>
 #include <string>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 #include <variant>
 #include <vector>
 
@@ -48,12 +53,14 @@
 
 #include <gz/msgs/Utility.hh>
 
+#include <gz/rendering/GraphicsAPI.hh>
 #include <gz/rendering/Grid.hh>
 #include <gz/rendering/RenderEngine.hh>
 #include <gz/rendering/RenderingIface.hh>
 #include <gz/rendering/Scene.hh>
 #include <gz/rendering/ThermalCamera.hh>
 #include <gz/rendering/WireBox.hh>
+#include <gz/rendering/remote/RemoteViewportInterface.hh>
 
 #include "gz/sim/components/Actor.hh"
 #include "gz/sim/components/BoundingBoxCamera.hh"
@@ -162,12 +169,14 @@ class gz::sim::RenderUtilPrivate
   /// \param[in] _name Name component
   /// \param[in] _pose Pose component
   /// \param[in] _parent ParentEntity component
+  /// \param[in] _isGuiOwned True when created locally by GUI (e.g. ModelEditor)
   public: void CreateLink(
       const EntityComponentManager &_ecm,
       const Entity &_entity,
       const components::Name *_name,
       const components::Pose *_pose,
-      const components::ParentEntity *_parent);
+      const components::ParentEntity *_parent,
+      bool _isGuiOwned = false);
 
   /// \brief Helper function to create a visual for a visual entity
   /// \param[in] _ecm The entity-component manager
@@ -179,6 +188,7 @@ class gz::sim::RenderUtilPrivate
   /// \param[in] _transparency Transparency component
   /// \param[in] _visibilityFlags VisibilityFlags component
   /// \param[in] _parent ParentEntity component
+  /// \param[in] _isGuiOwned True when created locally by GUI (e.g. ModelEditor)
   public: void CreateVisual(
       const EntityComponentManager &_ecm,
       const Entity &_entity,
@@ -188,7 +198,8 @@ class gz::sim::RenderUtilPrivate
       const components::CastShadows *_castShadows,
       const components::Transparency *_transparency,
       const components::VisibilityFlags *_visibilityFlags,
-      const components::ParentEntity *_parent);
+      const components::ParentEntity *_parent,
+      bool _isGuiOwned = false);
 
   /// \brief Helper function to create a visual for a light entity
   /// \param[in] _ecm The entity-component manager
@@ -196,12 +207,31 @@ class gz::sim::RenderUtilPrivate
   /// \param[in] _light Light component
   /// \param[in] _name Name component
   /// \param[in] _parent ParentEntity component
+  /// \param[in] _isGuiOwned True when created locally by GUI (e.g. ModelEditor)
   public: void CreateLight(
       const EntityComponentManager &_ecm,
       const Entity &_entity,
       const components::Light *_light,
       const components::Name *_name,
-      const components::ParentEntity *_parent);
+      const components::ParentEntity *_parent,
+      bool _isGuiOwned = false);
+
+  /// \brief Inspect _scene and configure RemoteSceneInterface + overlay_client
+  /// state if attached to a remote render engine.
+  public: void AttachRemoteScene(const rendering::ScenePtr &_scene);
+
+  /// \brief Auto-detect whether overlay_client mode should be active for the
+  /// attached RemoteSceneInterface.
+  public: bool DetectOverlayClientMode() const;
+
+  /// \brief True if any expected ECM world entities have not yet appeared in
+  /// mirroredEntities.
+  public: bool HasUnresolvedMirroredEntities(
+      const std::unordered_set<Entity> &_expected) const;
+
+  /// \brief Query RemoteSceneInterface::SyncSceneMeta() and bind mirrored
+  /// visuals/lights into SceneManager with gazebo-entity user-data.
+  public: bool SyncRemoteSceneMeta(bool _force = false);
 
   /// \brief Event manager used for emitting render / scene events
   public: EventManager *eventManager{nullptr};
@@ -212,6 +242,41 @@ class gz::sim::RenderUtilPrivate
 
   /// \brief Name of rendering engine
   public: std::string engineName = "ogre2";
+
+  /// \brief Additional key-value parameters passed to rendering::engine()
+  public: std::map<std::string, std::string> engineParams;
+
+  /// \brief Optional RemoteSceneInterface when attached to a remote engine
+  public: rendering::remote::RemoteSceneInterfacePtr remoteScene;
+
+  /// \brief True when running as a dual-authority GUI overlay_client
+  public: bool overlayClient{false};
+
+  /// \brief True if SetOverlayClient() was explicitly called by the caller
+  public: bool overlayClientExplicit{false};
+
+  /// \brief True after at least one SceneMeta sync succeeded
+  public: bool sceneMetaSynced{false};
+
+  /// \brief True when ECM saw added/removed entities requiring SceneMeta sync
+  public: bool sceneMetaDirty{false};
+
+  /// \brief Last remote world_epoch synced via SceneMeta
+  public: uint64_t lastSyncedWorldEpoch{0};
+
+  /// \brief Wall clock time of the last SceneMeta sync attempt
+  public: std::chrono::steady_clock::time_point lastSceneMetaSyncTime{};
+
+  /// \brief Server-owned entities currently mirrored into SceneManager
+  /// (render-thread only)
+  public: std::unordered_set<Entity> mirroredEntities;
+
+  /// \brief Server-owned entities seen in ECM (protected by updateMutex)
+  public: std::unordered_set<Entity> expectedWorldEntities;
+
+  /// \brief Entities created locally by the GUI (e.g. via
+  /// CreateVisualsForEntities / ModelEditor), protected by updateMutex
+  public: std::unordered_set<Entity> guiOwnedEntities;
 
   /// \brief Name of API backend
   public: std::string apiBackend = "";
@@ -1165,25 +1230,56 @@ void RenderUtil::Update()
     newSensors = std::move(this->dataPtr->newSensors);
     this->dataPtr->newSensors.clear();
   }
+  const bool isOverlay = this->dataPtr->overlayClient;
+  const std::unordered_set<Entity> guiOwned =
+      isOverlay ? this->dataPtr->guiOwnedEntities : std::unordered_set<Entity>{};
   this->dataPtr->updateMutex.unlock();
+
+  // In overlay_client mode, handle any server-owned entities that may have
+  // been enqueued by UpdateFromECM before SetScene() detected overlay_client,
+  // and sync the compact SceneMeta mirror before running GUI overlay ops.
+  if (isOverlay)
+  {
+    bool sawServerEntities = false;
+    auto recordSkipped = [&](Entity _id)
+    {
+      if (guiOwned.find(_id) == guiOwned.end())
+      {
+        sawServerEntities = true;
+        std::lock_guard<std::mutex> lk(this->dataPtr->updateMutex);
+        this->dataPtr->expectedWorldEntities.insert(_id);
+      }
+    };
+    for (const auto &m : newModels) recordSkipped(std::get<0>(m));
+    for (const auto &a : newActors) recordSkipped(std::get<0>(a));
+    for (const auto &l : newLinks) recordSkipped(std::get<0>(l));
+    for (const auto &v : newVisuals) recordSkipped(std::get<0>(v));
+    for (const auto &lt : newLights) recordSkipped(std::get<0>(lt));
+
+    this->dataPtr->SyncRemoteSceneMeta(sawServerEntities);
+  }
 
   // scene - only one scene is supported for now
   // extend the sensor system to support multiple scenes in the future
   for (auto &scene : newScenes)
   {
-    // Only set the ambient color if the RenderUtil::SetBackgroundColor
-    // was not called.
-    if (!this->dataPtr->ambientLight)
-      this->dataPtr->scene->SetAmbientLight(scene.Ambient());
+    if (!isOverlay)
+    {
+      // Only set the ambient color if the RenderUtil::SetBackgroundColor
+      // was not called.
+      if (!this->dataPtr->ambientLight)
+        this->dataPtr->scene->SetAmbientLight(scene.Ambient());
 
-    // Only set the background color if the RenderUtil::SetBackgroundColor
-    // was not called.
-    if (!this->dataPtr->backgroundColor)
-      this->dataPtr->scene->SetBackgroundColor(scene.Background());
+      // Only set the background color if the RenderUtil::SetBackgroundColor
+      // was not called.
+      if (!this->dataPtr->backgroundColor)
+        this->dataPtr->scene->SetBackgroundColor(scene.Background());
+    }
 
     if (scene.Grid() && !this->dataPtr->enableSensors)
       this->ShowGrid();
-    if (scene.Sky())
+
+    if (!isOverlay && scene.Sky())
     {
       this->dataPtr->scene->SetSkyEnabled(true);
     }
@@ -1203,6 +1299,8 @@ void RenderUtil::Update()
           this->dataPtr->selectedEntities.end(), entity.first),
           this->dataPtr->selectedEntities.end());
       this->dataPtr->sceneManager.RemoveEntity(entity.first);
+      if (isOverlay)
+        this->dataPtr->mirroredEntities.erase(entity.first);
 
       this->dataPtr->RemoveSensor(entity.first);
       this->dataPtr->RemoveBoundingBox(entity.first);
@@ -1222,6 +1320,8 @@ void RenderUtil::Update()
     {
       uint64_t iteration = std::get<3>(model);
       Entity entityId = std::get<0>(model);
+      if (isOverlay && guiOwned.find(entityId) == guiOwned.end())
+        continue;
       // since entities to be created and removed are queued, we need
       // to check their creation timestamp to make sure we do not create a new
       // entity when there is also a remove request with a more recent
@@ -1241,6 +1341,8 @@ void RenderUtil::Update()
 
     for (const auto &actor : newActors)
     {
+      if (isOverlay && guiOwned.find(std::get<0>(actor)) == guiOwned.end())
+        continue;
       this->dataPtr->sceneManager.CreateActor(
           std::get<0>(actor), std::get<1>(actor), std::get<2>(actor),
           std::get<3>(actor));
@@ -1248,18 +1350,24 @@ void RenderUtil::Update()
 
     for (const auto &link : newLinks)
     {
+      if (isOverlay && guiOwned.find(std::get<0>(link)) == guiOwned.end())
+        continue;
       this->dataPtr->sceneManager.CreateLink(
           std::get<0>(link), std::get<1>(link), std::get<2>(link));
     }
 
     for (const auto &visual : newVisuals)
     {
+      if (isOverlay && guiOwned.find(std::get<0>(visual)) == guiOwned.end())
+        continue;
       this->dataPtr->sceneManager.CreateVisual(
           std::get<0>(visual), std::get<1>(visual), std::get<2>(visual));
     }
 
     for (const auto &light : newLights)
     {
+      if (isOverlay && guiOwned.find(std::get<0>(light)) == guiOwned.end())
+        continue;
       auto newLightRendering = this->dataPtr->sceneManager.CreateLight(
         std::get<0>(light),
         std::get<1>(light),
@@ -1288,18 +1396,24 @@ void RenderUtil::Update()
 
     for (const auto &emitter : newParticleEmitters)
     {
+      if (isOverlay && guiOwned.find(std::get<0>(emitter)) == guiOwned.end())
+        continue;
       this->dataPtr->sceneManager.CreateParticleEmitter(
           std::get<0>(emitter), std::get<1>(emitter), std::get<2>(emitter));
     }
 
     for (const auto &emitterCmd : newParticleEmittersCmds)
     {
+      if (isOverlay && guiOwned.find(emitterCmd.first) == guiOwned.end())
+        continue;
       this->dataPtr->sceneManager.UpdateParticleEmitter(
           emitterCmd.first, emitterCmd.second);
     }
 
     for (const auto &projector : newProjectors)
     {
+      if (isOverlay && guiOwned.find(std::get<0>(projector)) == guiOwned.end())
+        continue;
       this->dataPtr->sceneManager.CreateProjector(
           std::get<0>(projector), std::get<1>(projector),
           std::get<2>(projector));
@@ -1350,13 +1464,29 @@ void RenderUtil::Update()
     }
   }
 
-  this->dataPtr->UpdateLights(entityLights);
+  if (!isOverlay)
+  {
+    this->dataPtr->UpdateLights(entityLights);
+  }
+  else if (!entityLights.empty() && !guiOwned.empty())
+  {
+    std::unordered_map<Entity, msgs::Light> guiLights;
+    for (const auto &it : entityLights)
+    {
+      if (guiOwned.find(it.first) != guiOwned.end())
+        guiLights.insert(it);
+    }
+    if (!guiLights.empty())
+      this->dataPtr->UpdateLights(guiLights);
+  }
 
   // update entities' pose
   {
     GZ_PROFILE("RenderUtil::Update Poses");
     for (const auto &pose : entityPoses)
     {
+      if (isOverlay && guiOwned.find(pose.first) == guiOwned.end())
+        continue;
       auto node = this->dataPtr->sceneManager.NodeById(pose.first);
       if (!node)
         continue;
@@ -1372,10 +1502,13 @@ void RenderUtil::Update()
         // the render thread should pause updating it's true location,
         // this functionality is needed for temporal placement of a
         // visual such as an align preview
-        updateNode = std::get<int>(vis->UserData("pause-update"));
-        entityId = std::get<uint64_t>(vis->UserData("gazebo-entity"));
+        if (std::holds_alternative<int>(vis->UserData("pause-update")))
+          updateNode = std::get<int>(vis->UserData("pause-update"));
+        if (std::holds_alternative<uint64_t>(vis->UserData("gazebo-entity")))
+          entityId = std::get<uint64_t>(vis->UserData("gazebo-entity"));
       }
       if ((this->dataPtr->transformActive &&
+          !this->dataPtr->selectedEntities.empty() &&
           (pose.first == this->dataPtr->selectedEntities.back() ||
           entityId == this->dataPtr->selectedEntities.back())) ||
           updateNode)
@@ -1387,81 +1520,87 @@ void RenderUtil::Update()
     }
 
     // update entities' local transformations
-    if (this->dataPtr->actorManualSkeletonUpdate)
+    if (!isOverlay)
     {
-      for (auto &tf : actorTransforms)
+      if (this->dataPtr->actorManualSkeletonUpdate)
       {
-        auto actorMesh = this->dataPtr->sceneManager.ActorMeshById(tf.first);
-        auto actorVisual = this->dataPtr->sceneManager.NodeById(tf.first);
-        if (!actorVisual)
+        for (auto &tf : actorTransforms)
         {
-          gzerr << "Actor with Entity ID '" << tf.first << "'. not found. "
-                 << "Skipping skeleton animation update." << std::endl;
-          continue;
-        }
+          auto actorMesh = this->dataPtr->sceneManager.ActorMeshById(tf.first);
+          auto actorVisual = this->dataPtr->sceneManager.NodeById(tf.first);
+          if (!actorVisual)
+          {
+            gzerr << "Actor with Entity ID '" << tf.first << "'. not found. "
+                   << "Skipping skeleton animation update." << std::endl;
+            continue;
+          }
 
-        math::Pose3d globalPose;
-        if (entityPoses.find(tf.first) != entityPoses.end())
-        {
-          globalPose = entityPoses[tf.first];
-        }
+          math::Pose3d globalPose;
+          if (entityPoses.find(tf.first) != entityPoses.end())
+          {
+            globalPose = entityPoses[tf.first];
+          }
 
-        math::Pose3d trajPose;
-        // Trajectory from the ECS
-        if (trajectoryPoses.find(tf.first) != trajectoryPoses.end())
-        {
-          trajPose = trajectoryPoses[tf.first];
-        }
-        // Trajectory from the SDF script
-        else
-        {
-          trajPose.Pos() = tf.second["actorPose"].Translation();
-          trajPose.Rot() = tf.second["actorPose"].Rotation();
-        }
+          math::Pose3d trajPose;
+          // Trajectory from the ECS
+          if (trajectoryPoses.find(tf.first) != trajectoryPoses.end())
+          {
+            trajPose = trajectoryPoses[tf.first];
+          }
+          // Trajectory from the SDF script
+          else
+          {
+            trajPose.Pos() = tf.second["actorPose"].Translation();
+            trajPose.Rot() = tf.second["actorPose"].Rotation();
+          }
 
-        math::Pose3d worldPose = globalPose * trajPose;
-        actorVisual->SetLocalPose(worldPose);
-        {
-          // populate world pose map which is used to update ECM
-          std::lock_guard<std::mutex> lock(this->dataPtr->updateMutex);
-          this->dataPtr->actorWorldPoses[tf.first] = worldPose;
-        }
+          math::Pose3d worldPose = globalPose * trajPose;
+          actorVisual->SetLocalPose(worldPose);
+          {
+            // populate world pose map which is used to update ECM
+            std::lock_guard<std::mutex> lock(this->dataPtr->updateMutex);
+            this->dataPtr->actorWorldPoses[tf.first] = worldPose;
+          }
 
-        tf.second.erase("actorPose");
-        if (actorMesh)
-          actorMesh->SetSkeletonLocalTransforms(tf.second);
+          tf.second.erase("actorPose");
+          if (actorMesh)
+            actorMesh->SetSkeletonLocalTransforms(tf.second);
+        }
       }
-    }
-    else
-    {
-      this->dataPtr->UpdateAnimation(actorAnimationData, entityPoses,
-          trajectoryPoses);
+      else
+      {
+        this->dataPtr->UpdateAnimation(actorAnimationData, entityPoses,
+            trajectoryPoses);
+      }
     }
   }
 
   // set visual temperature
-  for (const auto &temp : entityTemp)
+  if (!isOverlay)
   {
-    auto node = this->dataPtr->sceneManager.NodeById(temp.first);
-    if (!node)
-      continue;
-
-    auto visual = std::dynamic_pointer_cast<rendering::Visual>(node);
-    if (!visual)
-      continue;
-
-    const auto &heatSignature = std::get<2>(temp.second);
-    if (heatSignature.empty())
-      visual->SetUserData("temperature", std::get<0>(temp.second));
-    else
+    for (const auto &temp : entityTemp)
     {
-      visual->SetUserData("minTemp", std::get<0>(temp.second));
-      visual->SetUserData("maxTemp", std::get<1>(temp.second));
-      visual->SetUserData("temperature", heatSignature);
-    }
-  }
+      auto node = this->dataPtr->sceneManager.NodeById(temp.first);
+      if (!node)
+        continue;
 
-  this->dataPtr->UpdateVisualLabels(entityLabel);
+      auto visual = std::dynamic_pointer_cast<rendering::Visual>(node);
+      if (!visual)
+        continue;
+
+      const auto &heatSignature = std::get<2>(temp.second);
+      if (heatSignature.empty())
+        visual->SetUserData("temperature", std::get<0>(temp.second));
+      else
+      {
+        visual->SetUserData("minTemp", std::get<0>(temp.second));
+        visual->SetUserData("maxTemp", std::get<1>(temp.second));
+        visual->SetUserData("temperature", heatSignature);
+      }
+    }
+
+    this->dataPtr->UpdateVisualLabels(entityLabel);
+  }
 
   // update joint parent visual poses
   {
@@ -1482,11 +1621,28 @@ void RenderUtil::Update()
       {
         if (!this->dataPtr->viewingTransparent[visEntity])
         {
-          auto vis = this->dataPtr->sceneManager.VisualById(visEntity);
-
-          this->dataPtr->sceneManager.UpdateTransparency(vis,
-              true /* transparent */);
-          this->dataPtr->viewingTransparent[visEntity] = true;
+          if (isOverlay && this->dataPtr->remoteScene &&
+              guiOwned.find(visEntity) == guiOwned.end())
+          {
+            this->dataPtr->remoteScene->SetRemoteVisualFlags(
+                static_cast<uint64_t>(visEntity),
+                /*_byEntityId=*/true,
+                /*_setVisibilityMask=*/false, 0u,
+                /*_setDepthCheck=*/false, true,
+                /*_setWireframe=*/false, false,
+                /*_setTransparency=*/true, 0.5f);
+            this->dataPtr->viewingTransparent[visEntity] = true;
+          }
+          else
+          {
+            auto vis = this->dataPtr->sceneManager.VisualById(visEntity);
+            if (vis)
+            {
+              this->dataPtr->sceneManager.UpdateTransparency(vis,
+                  true /* transparent */);
+              this->dataPtr->viewingTransparent[visEntity] = true;
+            }
+          }
         }
       }
     }
@@ -1507,8 +1663,11 @@ void RenderUtil::Update()
           rendering::VisualPtr inrVisual =
             this->dataPtr->sceneManager.CreateInertiaVisual(
               id, this->dataPtr->entityInertials[link], link);
-          this->dataPtr->viewingInertias[link] = true;
-          this->dataPtr->linkToInertiaVisuals[link] = id;
+          if (inrVisual)
+          {
+            this->dataPtr->viewingInertias[link] = true;
+            this->dataPtr->linkToInertiaVisuals[link] = id;
+          }
           break;
         }
       }
@@ -1540,12 +1699,15 @@ void RenderUtil::Update()
 
           auto vis = this->dataPtr->sceneManager.CreateJointVisual(
               jointEntity, joint, childId, parentId);
-          this->dataPtr->viewingJoints[jointEntity] = true;
-
-          // Update joint parent visual pose
-          if (joint.Axis(1))
+          if (vis)
           {
-            this->dataPtr->updateJointParentPoses.push_back(jointEntity);
+            this->dataPtr->viewingJoints[jointEntity] = true;
+
+            // Update joint parent visual pose
+            if (joint.Axis(1))
+            {
+              this->dataPtr->updateJointParentPoses.push_back(jointEntity);
+            }
           }
         }
       }
@@ -1567,8 +1729,11 @@ void RenderUtil::Update()
           rendering::VisualPtr inrVisual =
             this->dataPtr->sceneManager.CreateCOMVisual(
               id, this->dataPtr->entityInertials[link], link);
-          this->dataPtr->viewingCOM[link] = true;
-          this->dataPtr->linkToCOMVisuals[link] = id;
+          if (inrVisual)
+          {
+            this->dataPtr->viewingCOM[link] = true;
+            this->dataPtr->linkToCOMVisuals[link] = id;
+          }
           break;
         }
       }
@@ -1586,9 +1751,29 @@ void RenderUtil::Update()
       {
         if (!this->dataPtr->viewingWireframes[visEntity])
         {
-          auto vis = this->dataPtr->sceneManager.VisualById(visEntity);
-          vis->SetWireframe(true);
-          this->dataPtr->viewingWireframes[visEntity] = true;
+          if (isOverlay && this->dataPtr->remoteScene &&
+              guiOwned.find(visEntity) == guiOwned.end())
+          {
+            this->dataPtr->remoteScene->SetRemoteVisualFlags(
+                static_cast<uint64_t>(visEntity),
+                /*_byEntityId=*/true,
+                /*_setVisibilityMask=*/false, 0u,
+                /*_setDepthCheck=*/false, true,
+                /*_setWireframe=*/true, true,
+                /*_setTransparency=*/false, 0.0f);
+            if (auto vis = this->dataPtr->sceneManager.VisualById(visEntity))
+              vis->SetWireframe(true);
+            this->dataPtr->viewingWireframes[visEntity] = true;
+          }
+          else
+          {
+            auto vis = this->dataPtr->sceneManager.VisualById(visEntity);
+            if (vis)
+            {
+              vis->SetWireframe(true);
+              this->dataPtr->viewingWireframes[visEntity] = true;
+            }
+          }
         }
       }
     }
@@ -1607,6 +1792,8 @@ void RenderUtil::Update()
         {
           auto vis = this->dataPtr->sceneManager.CreateCollision(colEntity,
               this->dataPtr->entityCollisions[colEntity], link);
+          if (!vis)
+            continue;
           this->dataPtr->viewingCollisions[colEntity] = true;
 
           // add geometry material to originalEmissive map
@@ -1636,10 +1823,13 @@ void RenderUtil::Update()
   // update visuals
   // TODO(anyone) currently updates material colors of visual only,
   // need to extend to other updates
+  if (!isOverlay || !guiOwned.empty())
   {
     GZ_PROFILE("RenderUtil::Update Visuals");
     for (const auto &visual : entityVisuals)
     {
+      if (isOverlay && guiOwned.find(visual.first) == guiOwned.end())
+        continue;
       if (!visual.second.has_material())
         continue;
 
@@ -1772,12 +1962,18 @@ void RenderUtilPrivate::CreateEntitiesFirstUpdate(
           const components::Pose *_pose,
           const components::ParentEntity *_parent)->bool
       {
+        this->modelToModelEntities[_parent->Data()].push_back(_entity);
+        if (this->overlayClient)
+        {
+          this->expectedWorldEntities.insert(_entity);
+          this->sceneMetaDirty = true;
+          return true;
+        }
         sdf::Model model;
         model.SetName(_name->Data());
         model.SetRawPose(_pose->Data());
         this->newModels.push_back(std::make_tuple(_entity, model,
             _parent->Data(), _info.iterations));
-        this->modelToModelEntities[_parent->Data()].push_back(_entity);
         return true;
       });
 
@@ -1822,6 +2018,12 @@ void RenderUtilPrivate::CreateEntitiesFirstUpdate(
           const components::Name *_name,
           const components::ParentEntity *_parent) -> bool
       {
+        if (this->overlayClient)
+        {
+          this->expectedWorldEntities.insert(_entity);
+          this->sceneMetaDirty = true;
+          return true;
+        }
         this->newActors.push_back(std::make_tuple(_entity, _actor->Data(),
             _name->Data(), _parent->Data()));
 
@@ -1917,6 +2119,8 @@ void RenderUtilPrivate::CreateEntitiesFirstUpdate(
           const components::ParticleEmitter *_emitter,
           const components::ParentEntity *_parent) -> bool
       {
+        if (this->overlayClient)
+          return true;
         this->newParticleEmitters.push_back(
             std::make_tuple(_entity, _emitter->Data(), _parent->Data()));
         return true;
@@ -1928,6 +2132,8 @@ void RenderUtilPrivate::CreateEntitiesFirstUpdate(
           const components::Projector *_projector,
           const components::ParentEntity *_parent) -> bool
       {
+        if (this->overlayClient)
+          return true;
         this->newProjectors.push_back(
             std::make_tuple(_entity, _projector->Data(), _parent->Data()));
         return true;
@@ -2060,12 +2266,18 @@ void RenderUtilPrivate::CreateEntitiesRuntime(
           const components::Pose *_pose,
           const components::ParentEntity *_parent)->bool
       {
+        this->modelToModelEntities[_parent->Data()].push_back(_entity);
+        if (this->overlayClient)
+        {
+          this->expectedWorldEntities.insert(_entity);
+          this->sceneMetaDirty = true;
+          return true;
+        }
         sdf::Model model;
         model.SetName(_name->Data());
         model.SetRawPose(_pose->Data());
         this->newModels.push_back(std::make_tuple(_entity, model,
             _parent->Data(), _info.iterations));
-        this->modelToModelEntities[_parent->Data()].push_back(_entity);
         return true;
       });
 
@@ -2110,6 +2322,12 @@ void RenderUtilPrivate::CreateEntitiesRuntime(
           const components::Name *_name,
           const components::ParentEntity *_parent) -> bool
       {
+        if (this->overlayClient)
+        {
+          this->expectedWorldEntities.insert(_entity);
+          this->sceneMetaDirty = true;
+          return true;
+        }
         this->newActors.push_back(
             std::make_tuple(_entity, _actor->Data(), _name->Data(),
               _parent->Data()));
@@ -2206,6 +2424,8 @@ void RenderUtilPrivate::CreateEntitiesRuntime(
           const components::ParticleEmitter *_emitter,
           const components::ParentEntity *_parent) -> bool
       {
+        if (this->overlayClient)
+          return true;
         this->newParticleEmitters.push_back(
             std::make_tuple(_entity, _emitter->Data(), _parent->Data()));
         return true;
@@ -2217,6 +2437,8 @@ void RenderUtilPrivate::CreateEntitiesRuntime(
           const components::Projector *_projector,
           const components::ParentEntity *_parent) -> bool
       {
+        if (this->overlayClient)
+          return true;
         this->newProjectors.push_back(
             std::make_tuple(_entity, _projector->Data(), _parent->Data()));
         return true;
@@ -2319,6 +2541,18 @@ void RenderUtilPrivate::UpdateRenderingEntities(
     const EntityComponentManager &_ecm)
 {
   GZ_PROFILE("RenderUtilPrivate::UpdateRenderingEntities");
+  if (this->overlayClient)
+  {
+    // Server owns world/* transforms; only update poses for GUI-created
+    // entities (e.g. ModelEditor previews).
+    for (const Entity &ent : this->guiOwnedEntities)
+    {
+      if (auto pose = _ecm.Component<components::Pose>(ent))
+        this->entityPoses[ent] = pose->Data();
+    }
+    return;
+  }
+
   _ecm.Each<components::Model, components::Pose>(
       [&](const Entity &_entity,
         const components::Model *,
@@ -2426,6 +2660,10 @@ void RenderUtilPrivate::RemoveRenderingEntities(
         this->actorAnimationData.erase(_entity);
         this->actorTransforms.erase(_entity);
         this->trajectoryPoses.erase(_entity);
+        this->expectedWorldEntities.erase(_entity);
+        this->guiOwnedEntities.erase(_entity);
+        if (this->overlayClient)
+          this->sceneMetaDirty = true;
         return true;
       });
 
@@ -2436,6 +2674,10 @@ void RenderUtilPrivate::RemoveRenderingEntities(
         this->modelToLinkEntities.erase(_entity);
         this->modelToModelEntities.erase(_entity);
         this->matchLinksWithEntities.erase(_entity);
+        this->expectedWorldEntities.erase(_entity);
+        this->guiOwnedEntities.erase(_entity);
+        if (this->overlayClient)
+          this->sceneMetaDirty = true;
         return true;
       });
 
@@ -2445,6 +2687,10 @@ void RenderUtilPrivate::RemoveRenderingEntities(
         this->removeEntities[_entity] = _info.iterations;
         this->linkToVisualEntities.erase(_entity);
         this->linkToCollisionEntities.erase(_entity);
+        this->expectedWorldEntities.erase(_entity);
+        this->guiOwnedEntities.erase(_entity);
+        if (this->overlayClient)
+          this->sceneMetaDirty = true;
 
         if (this->linkToInertiaVisuals.find(_entity) !=
             this->linkToInertiaVisuals.end())
@@ -2473,6 +2719,12 @@ void RenderUtilPrivate::RemoveRenderingEntities(
       [&](const Entity &_entity, const components::Visual *)->bool
       {
         this->removeEntities[_entity] = _info.iterations;
+        this->viewingWireframes.erase(_entity);
+        this->viewingTransparent.erase(_entity);
+        this->expectedWorldEntities.erase(_entity);
+        this->guiOwnedEntities.erase(_entity);
+        if (this->overlayClient)
+          this->sceneMetaDirty = true;
         return true;
       });
 
@@ -2481,6 +2733,10 @@ void RenderUtilPrivate::RemoveRenderingEntities(
       [&](const Entity &_entity, const components::Light *)->bool
       {
         this->removeEntities[_entity] = _info.iterations;
+        this->expectedWorldEntities.erase(_entity);
+        this->guiOwnedEntities.erase(_entity);
+        if (this->overlayClient)
+          this->sceneMetaDirty = true;
         auto visualIt = this->matchLightWithVisuals.find(_entity);
         if (visualIt != this->matchLightWithVisuals.end())
         {
@@ -2620,32 +2876,72 @@ void RenderUtil::Init()
 
   this->InitRenderEnginePluginPaths();
 
-  std::map<std::string, std::string> params;
-  if (this->dataPtr->useCurrentGLContext &&
-      this->dataPtr->apiBackend != "vulkan" &&
-      this->dataPtr->apiBackend != "metal")
+  auto buildStandardParams = [&]()
   {
-    params["useCurrentGLContext"] = "1";
-  }
-  if (this->dataPtr->apiBackend == "vulkan")
-  {
-    params["vulkan"] = "1";
-  }
-  else if (this->dataPtr->apiBackend == "metal")
-  {
-    params["metal"] = "1";
-  }
+    std::map<std::string, std::string> p;
+    if (this->dataPtr->useCurrentGLContext &&
+        this->dataPtr->apiBackend != "vulkan" &&
+        this->dataPtr->apiBackend != "metal")
+    {
+      p["useCurrentGLContext"] = "1";
+    }
+    if (this->dataPtr->apiBackend == "vulkan")
+    {
+      p["vulkan"] = "1";
+    }
+    else if (this->dataPtr->apiBackend == "metal")
+    {
+      p["metal"] = "1";
+    }
 
-  if (this->dataPtr->isHeadlessRendering)
-    params["headless"] = "1";
-  params["winID"] = this->dataPtr->winID;
+    if (this->dataPtr->isHeadlessRendering)
+      p["headless"] = "1";
+    p["winID"] = this->dataPtr->winID;
+    return p;
+  };
+
+  std::map<std::string, std::string> params;
+  if (this->dataPtr->engineName == "remote")
+  {
+    auto addEnvIfSet = [&](const char *_envName, const std::string &_key)
+    {
+      if (const char *val = std::getenv(_envName))
+      {
+        if (*val != '\0')
+          params[_key] = val;
+      }
+    };
+    addEnvIfSet("GZ_RENDERING_REMOTE_ENDPOINT", "endpoint");
+    addEnvIfSet("GZ_RENDERING_REMOTE_SESSION", "session");
+    addEnvIfSet("GZ_RENDERING_REMOTE_ROLE", "role");
+    addEnvIfSet("GZ_RENDERING_REMOTE_TRANSPORT", "frame_transport");
+    addEnvIfSet("GZ_RENDERING_REMOTE_FRAME_TRANSPORT", "frame_transport");
+    addEnvIfSet("GZ_RENDERING_REMOTE_AUTO_SPAWN", "auto_spawn");
+    addEnvIfSet("GZ_RENDERING_REMOTE_RENDERER_BIN", "renderer_bin");
+
+    for (const auto &[k, v] : this->dataPtr->engineParams)
+    {
+      if (!v.empty())
+        params[k] = v;
+    }
+    if (params.find("role") == params.end() && this->dataPtr->enableSensors)
+    {
+      params["role"] = "authoritative";
+    }
+  }
+  else
+  {
+    params = buildStandardParams();
+    for (const auto &[k, v] : this->dataPtr->engineParams)
+      params[k] = v;
+  }
 
   this->dataPtr->engine = rendering::engine(this->dataPtr->engineName, params);
   if (!this->dataPtr->engine)
   {
     gzerr << "Engine [" << this->dataPtr->engineName << "] is not supported. "
            << "Loading OGRE2 instead." << std::endl;
-    this->dataPtr->engine = rendering::engine("ogre2", params);
+    this->dataPtr->engine = rendering::engine("ogre2", buildStandardParams());
   }
 
   // Scene
@@ -2674,6 +2970,7 @@ void RenderUtil::Init()
   }
 
   this->dataPtr->sceneManager.SetScene(this->dataPtr->scene);
+  this->dataPtr->AttachRemoteScene(this->dataPtr->scene);
   if (this->dataPtr->enableSensors)
     this->dataPtr->markerManager.SetTopic("/sensors/marker");
   this->dataPtr->markerManager.Init(this->dataPtr->scene);
@@ -2685,6 +2982,15 @@ void RenderUtil::Destroy()
   if (!this->dataPtr->engine || !this->dataPtr->scene)
     return;
   this->dataPtr->wireBoxes.clear();
+  this->dataPtr->remoteScene.reset();
+  this->dataPtr->mirroredEntities.clear();
+  {
+    std::lock_guard<std::mutex> lock(this->dataPtr->updateMutex);
+    this->dataPtr->expectedWorldEntities.clear();
+    this->dataPtr->guiOwnedEntities.clear();
+    this->dataPtr->sceneMetaDirty = false;
+  }
+  this->dataPtr->sceneMetaSynced = false;
   this->dataPtr->sceneManager.Clear();
   this->dataPtr->markerManager.Clear();
   this->dataPtr->engine->DestroyScene(this->dataPtr->scene);
@@ -2753,6 +3059,292 @@ std::string RenderUtil::EngineName() const
 }
 
 /////////////////////////////////////////////////
+void RenderUtil::SetEngineParams(
+    const std::map<std::string, std::string> &_params)
+{
+  this->dataPtr->engineParams = _params;
+}
+
+/////////////////////////////////////////////////
+const std::map<std::string, std::string> &RenderUtil::EngineParams() const
+{
+  return this->dataPtr->engineParams;
+}
+
+/////////////////////////////////////////////////
+void RenderUtil::SetOverlayClient(bool _enable)
+{
+  {
+    std::lock_guard<std::mutex> lock(this->dataPtr->updateMutex);
+    this->dataPtr->overlayClientExplicit = true;
+    this->dataPtr->overlayClient = _enable;
+    if (_enable)
+      this->dataPtr->sceneMetaDirty = true;
+  }
+  if (_enable && this->dataPtr->remoteScene)
+  {
+    this->dataPtr->SyncRemoteSceneMeta(true);
+  }
+}
+
+/////////////////////////////////////////////////
+bool RenderUtil::OverlayClient() const
+{
+  return this->dataPtr->overlayClient;
+}
+
+/////////////////////////////////////////////////
+bool RenderUtil::SyncRemoteSceneMeta(bool _force)
+{
+  return this->dataPtr->SyncRemoteSceneMeta(_force);
+}
+
+/////////////////////////////////////////////////
+void RenderUtilPrivate::AttachRemoteScene(const rendering::ScenePtr &_scene)
+{
+  this->remoteScene.reset();
+  this->mirroredEntities.clear();
+  this->sceneMetaSynced = false;
+  this->lastSyncedWorldEpoch = 0;
+
+  if (!_scene)
+  {
+    std::lock_guard<std::mutex> lock(this->updateMutex);
+    if (!this->overlayClientExplicit)
+      this->overlayClient = false;
+    this->sceneMetaDirty = false;
+    return;
+  }
+
+  auto *eng = _scene->Engine();
+  if (eng && eng->GraphicsAPI() == rendering::GraphicsAPI::REMOTE)
+  {
+    this->remoteScene =
+        std::dynamic_pointer_cast<rendering::remote::RemoteSceneInterface>(
+            _scene);
+  }
+
+  bool enableOverlay = false;
+  {
+    std::lock_guard<std::mutex> lock(this->updateMutex);
+    if (!this->overlayClientExplicit)
+      this->overlayClient = this->DetectOverlayClientMode();
+    enableOverlay = this->overlayClient;
+    if (enableOverlay)
+      this->sceneMetaDirty = true;
+  }
+
+  if (enableOverlay && this->remoteScene)
+  {
+    gzmsg << "[RenderUtil] Attaching in overlay_client mode (client_id="
+          << this->remoteScene->RemoteClientId()
+          << ", namespace=" << this->remoteScene->NamespacePrefix()
+          << ", authoritative_present="
+          << (this->remoteScene->AuthoritativePresent() ? "true" : "false")
+          << ")" << std::endl;
+    this->SyncRemoteSceneMeta(true);
+  }
+}
+
+/////////////////////////////////////////////////
+bool RenderUtilPrivate::DetectOverlayClientMode() const
+{
+  if (!this->remoteScene)
+    return false;
+
+  // Never run a server sensor RenderUtil in overlay_client mode.
+  if (this->enableSensors)
+    return false;
+
+  if (const char *envRole = std::getenv("GZ_RENDERING_REMOTE_ROLE"))
+  {
+    std::string roleStr(envRole);
+    std::transform(roleStr.begin(), roleStr.end(), roleStr.begin(),
+                   [](unsigned char c)
+                   {
+                     return static_cast<char>(std::tolower(c));
+                   });
+    if (roleStr == "overlay_client")
+      return true;
+    if (roleStr == "standalone" || roleStr == "authoritative")
+      return false;
+    if (roleStr == "auto")
+    {
+      return this->remoteScene->IsOverlayClient() ||
+          this->remoteScene->AuthoritativePresent();
+    }
+  }
+
+  if (this->remoteScene->IsOverlayClient())
+    return true;
+
+  const std::string role = this->remoteScene->Role();
+  if (role == "standalone" || role == "authoritative")
+    return false;
+
+  return this->remoteScene->AuthoritativePresent();
+}
+
+/////////////////////////////////////////////////
+bool RenderUtilPrivate::HasUnresolvedMirroredEntities(
+    const std::unordered_set<Entity> &_expected) const
+{
+  for (const Entity &ent : _expected)
+  {
+    if (this->mirroredEntities.find(ent) == this->mirroredEntities.end())
+      return true;
+  }
+  return false;
+}
+
+/////////////////////////////////////////////////
+bool RenderUtilPrivate::SyncRemoteSceneMeta(bool _force)
+{
+  if (!this->overlayClient || !this->remoteScene || !this->scene)
+    return false;
+
+  bool dirty = false;
+  std::unordered_set<Entity> expected;
+  {
+    std::lock_guard<std::mutex> lock(this->updateMutex);
+    dirty = this->sceneMetaDirty;
+    if (!_force && !dirty)
+      expected = this->expectedWorldEntities;
+  }
+
+  const auto now = std::chrono::steady_clock::now();
+  if (!_force && this->sceneMetaSynced && !dirty)
+  {
+    const uint64_t currentEpoch = this->remoteScene->RemoteWorldEpoch();
+    if (currentEpoch == this->lastSyncedWorldEpoch &&
+        !this->HasUnresolvedMirroredEntities(expected))
+    {
+      return true;
+    }
+    if (now - this->lastSceneMetaSyncTime < std::chrono::milliseconds(100))
+      return false;
+  }
+
+  this->lastSceneMetaSyncTime = now;
+  std::vector<rendering::remote::RemoteEntityMeta> entries;
+  if (!this->remoteScene->SyncSceneMeta(entries))
+    return false;
+
+  this->sceneMetaSynced = true;
+  {
+    std::lock_guard<std::mutex> lock(this->updateMutex);
+    this->sceneMetaDirty = false;
+  }
+  this->lastSyncedWorldEpoch = this->remoteScene->RemoteWorldEpoch();
+
+  std::unordered_set<Entity> seenEntities;
+  seenEntities.reserve(entries.size());
+
+  // Build an entity_id -> local VisualPtr index once from scene visuals that
+  // RemoteScene::SyncSceneMeta() populated with "gazebo-entity" user data.
+  std::unordered_map<uint64_t, rendering::VisualPtr> localVisualsByEntity;
+  const unsigned int visCount = this->scene->VisualCount();
+  localVisualsByEntity.reserve(visCount);
+  for (unsigned int i = 0; i < visCount; ++i)
+  {
+    auto v = this->scene->VisualByIndex(i);
+    if (!v || v->HasUserData("gui-only"))
+      continue;
+    if (v->HasUserData("gazebo-entity") &&
+        std::holds_alternative<uint64_t>(v->UserData("gazebo-entity")))
+    {
+      const uint64_t eid = std::get<uint64_t>(v->UserData("gazebo-entity"));
+      if (eid != 0)
+        localVisualsByEntity[eid] = v;
+    }
+  }
+
+  for (const auto &meta : entries)
+  {
+    if (meta.entity_id == 0)
+      continue;
+
+    const Entity entityId = static_cast<Entity>(meta.entity_id);
+    seenEntities.insert(entityId);
+
+    if (meta.is_visual)
+    {
+      rendering::VisualPtr vis;
+      auto byEntIt = localVisualsByEntity.find(meta.entity_id);
+      if (byEntIt != localVisualsByEntity.end())
+      {
+        vis = byEntIt->second;
+      }
+      if (!vis)
+      {
+        const std::string localName = meta.name.empty()
+            ? ("mirror_" + std::to_string(meta.visual_id))
+            : meta.name;
+        vis = this->scene->VisualByName(localName);
+        if (vis && vis->HasUserData("gui-only"))
+          vis.reset();
+        if (!vis)
+        {
+          vis = std::dynamic_pointer_cast<rendering::Visual>(
+              this->scene->NodeByName(localName));
+          if (vis && vis->HasUserData("gui-only"))
+            vis.reset();
+        }
+      }
+
+      if (vis)
+      {
+        if (!vis->HasUserData("gazebo-entity"))
+          vis->SetUserData("gazebo-entity", static_cast<uint64_t>(entityId));
+        if (!vis->HasUserData("pause-update"))
+          vis->SetUserData("pause-update", static_cast<int>(0));
+
+        this->sceneManager.RegisterMirroredVisual(entityId, vis);
+        this->mirroredEntities.insert(entityId);
+      }
+    }
+    else if (meta.is_light)
+    {
+      rendering::LightPtr light;
+      if (!meta.name.empty())
+      {
+        light = this->scene->LightByName(meta.name);
+      }
+      if (!light && meta.visual_id != 0 &&
+          meta.visual_id <= std::numeric_limits<unsigned int>::max())
+      {
+        light = this->scene->LightById(
+            static_cast<unsigned int>(meta.visual_id));
+      }
+      if (light)
+      {
+        if (!light->HasUserData("gazebo-entity"))
+          light->SetUserData("gazebo-entity", static_cast<uint64_t>(entityId));
+
+        this->sceneManager.RegisterMirroredLight(entityId, light);
+        this->mirroredEntities.insert(entityId);
+      }
+    }
+  }
+
+  for (auto it = this->mirroredEntities.begin();
+       it != this->mirroredEntities.end(); )
+  {
+    if (seenEntities.find(*it) == seenEntities.end())
+    {
+      this->sceneManager.UnregisterMirroredEntity(*it);
+      it = this->mirroredEntities.erase(it);
+    }
+    else
+    {
+      ++it;
+    }
+  }
+
+  return true;
+}
+
+/////////////////////////////////////////////////
 void RenderUtil::SetApiBackend(const std::string &_apiBackend)
 {
   this->dataPtr->apiBackend = _apiBackend;
@@ -2776,6 +3368,7 @@ void RenderUtil::SetScene(const rendering::ScenePtr &_scene)
   this->dataPtr->scene = _scene;
   this->dataPtr->sceneManager.SetScene(_scene);
   this->dataPtr->engine = _scene == nullptr ? nullptr : _scene->Engine();
+  this->dataPtr->AttachRemoteScene(_scene);
 }
 
 /////////////////////////////////////////////////
@@ -2846,7 +3439,7 @@ void RenderUtil::SetSelectedEntity(const rendering::NodePtr &_node)
   auto vis = std::dynamic_pointer_cast<rendering::Visual>(_node);
   Entity entityId = kNullEntity;
 
-  if (vis)
+  if (vis && std::holds_alternative<uint64_t>(vis->UserData("gazebo-entity")))
     entityId = std::get<uint64_t>(vis->UserData("gazebo-entity"));
 
   if (entityId == kNullEntity)
@@ -2906,7 +3499,7 @@ void RenderUtilPrivate::HighlightNode(const rendering::NodePtr &_node)
     return;
   auto vis = std::dynamic_pointer_cast<rendering::Visual>(_node);
   Entity entityId = kNullEntity;
-  if (vis)
+  if (vis && std::holds_alternative<uint64_t>(vis->UserData("gazebo-entity")))
     entityId = std::get<uint64_t>(vis->UserData("gazebo-entity"));
   // If the entity is not found in the existing map, create a wire box
   auto wireBoxIt = this->wireBoxes.find(entityId);
@@ -2964,7 +3557,7 @@ void RenderUtilPrivate::LowlightNode(const rendering::NodePtr &_node)
     return;
   auto vis = std::dynamic_pointer_cast<rendering::Visual>(_node);
   Entity entityId = kNullEntity;
-  if (vis)
+  if (vis && std::holds_alternative<uint64_t>(vis->UserData("gazebo-entity")))
     entityId = std::get<uint64_t>(vis->UserData("gazebo-entity"));
   if (this->wireBoxes.find(entityId) != this->wireBoxes.end())
   {
@@ -3573,19 +4166,41 @@ void RenderUtil::ViewTransparent(const Entity &_entity)
       showTransparentInit = true;
     }
 
-    rendering::VisualPtr transparentVisual =
-        this->dataPtr->sceneManager.VisualById(visEntity);
-    if (transparentVisual == nullptr)
+    bool isGuiOwned = false;
+    if (this->dataPtr->overlayClient)
     {
-      gzerr << "Could not find visual for entity [" << visEntity
-             << "]" << std::endl;
-      continue;
+      std::lock_guard<std::mutex> lock(this->dataPtr->updateMutex);
+      isGuiOwned = this->dataPtr->guiOwnedEntities.find(visEntity) !=
+          this->dataPtr->guiOwnedEntities.end();
     }
+    if (this->dataPtr->overlayClient && this->dataPtr->remoteScene &&
+        !isGuiOwned)
+    {
+      this->dataPtr->viewingTransparent[visEntity] = showTransparent;
+      this->dataPtr->remoteScene->SetRemoteVisualFlags(
+          static_cast<uint64_t>(visEntity),
+          /*_byEntityId=*/true,
+          /*_setVisibilityMask=*/false, 0u,
+          /*_setDepthCheck=*/false, true,
+          /*_setWireframe=*/false, false,
+          /*_setTransparency=*/true, showTransparent ? 0.5f : 0.0f);
+    }
+    else
+    {
+      rendering::VisualPtr transparentVisual =
+          this->dataPtr->sceneManager.VisualById(visEntity);
+      if (transparentVisual == nullptr)
+      {
+        gzerr << "Could not find visual for entity [" << visEntity
+               << "]" << std::endl;
+        continue;
+      }
 
-    this->dataPtr->viewingTransparent[visEntity] = showTransparent;
+      this->dataPtr->viewingTransparent[visEntity] = showTransparent;
 
-    this->dataPtr->sceneManager.UpdateTransparency(transparentVisual,
-              showTransparent);
+      this->dataPtr->sceneManager.UpdateTransparency(transparentVisual,
+                showTransparent);
+    }
 
     if (showTransparent)
     {
@@ -3645,17 +4260,44 @@ void RenderUtil::ViewWireframes(const Entity &_entity)
       showWireframeInit = true;
     }
 
-    rendering::VisualPtr wireframeVisual =
-        this->dataPtr->sceneManager.VisualById(visEntity);
-    if (wireframeVisual == nullptr)
+    bool isGuiOwned = false;
+    if (this->dataPtr->overlayClient)
     {
-      gzerr << "Could not find visual for entity [" << visEntity
-             << "]" << std::endl;
-      continue;
+      std::lock_guard<std::mutex> lock(this->dataPtr->updateMutex);
+      isGuiOwned = this->dataPtr->guiOwnedEntities.find(visEntity) !=
+          this->dataPtr->guiOwnedEntities.end();
     }
+    if (this->dataPtr->overlayClient && this->dataPtr->remoteScene &&
+        !isGuiOwned)
+    {
+      this->dataPtr->viewingWireframes[visEntity] = showWireframe;
+      this->dataPtr->remoteScene->SetRemoteVisualFlags(
+          static_cast<uint64_t>(visEntity),
+          /*_byEntityId=*/true,
+          /*_setVisibilityMask=*/false, 0u,
+          /*_setDepthCheck=*/false, true,
+          /*_setWireframe=*/true, showWireframe,
+          /*_setTransparency=*/false, 0.0f);
+      if (auto wireframeVisual =
+              this->dataPtr->sceneManager.VisualById(visEntity))
+      {
+        wireframeVisual->SetWireframe(showWireframe);
+      }
+    }
+    else
+    {
+      rendering::VisualPtr wireframeVisual =
+          this->dataPtr->sceneManager.VisualById(visEntity);
+      if (wireframeVisual == nullptr)
+      {
+        gzerr << "Could not find visual for entity [" << visEntity
+               << "]" << std::endl;
+        continue;
+      }
 
-    this->dataPtr->viewingWireframes[visEntity] = showWireframe;
-    wireframeVisual->SetWireframe(showWireframe);
+      this->dataPtr->viewingWireframes[visEntity] = showWireframe;
+      wireframeVisual->SetWireframe(showWireframe);
+    }
 
     if (showWireframe)
     {
@@ -3739,15 +4381,21 @@ void RenderUtil::CreateVisualsForEntities(
     const EntityComponentManager &_ecm,
     const std::set<Entity> &_entities)
 {
+  if (_entities.empty())
+    return;
+
+  std::lock_guard<std::mutex> lock(this->dataPtr->updateMutex);
   for (auto const &ent : _entities)
   {
+    this->dataPtr->guiOwnedEntities.insert(ent);
     auto linkComp = _ecm.Component<components::Link>(ent);
     if (linkComp)
     {
       this->dataPtr->CreateLink(_ecm, ent,
           _ecm.Component<components::Name>(ent),
           _ecm.Component<components::Pose>(ent),
-          _ecm.Component<components::ParentEntity>(ent));
+          _ecm.Component<components::ParentEntity>(ent),
+          /*_isGuiOwned=*/true);
       continue;
     }
 
@@ -3761,7 +4409,8 @@ void RenderUtil::CreateVisualsForEntities(
           _ecm.Component<components::CastShadows>(ent),
           _ecm.Component<components::Transparency>(ent),
           _ecm.Component<components::VisibilityFlags>(ent),
-          _ecm.Component<components::ParentEntity>(ent));
+          _ecm.Component<components::ParentEntity>(ent),
+          /*_isGuiOwned=*/true);
       continue;
     }
     auto lightComp = _ecm.Component<components::Light>(ent);
@@ -3770,7 +4419,8 @@ void RenderUtil::CreateVisualsForEntities(
       this->dataPtr->CreateLight(_ecm, ent,
         _ecm.Component<components::Light>(ent),
         _ecm.Component<components::Name>(ent),
-        _ecm.Component<components::ParentEntity>(ent));
+        _ecm.Component<components::ParentEntity>(ent),
+        /*_isGuiOwned=*/true);
       continue;
     }
   }
@@ -3782,18 +4432,27 @@ void RenderUtilPrivate::CreateLink(
     const Entity &_entity,
     const components::Name *_name,
     const components::Pose *_pose,
-    const components::ParentEntity *_parent)
+    const components::ParentEntity *_parent,
+    bool _isGuiOwned)
 {
-   sdf::Link link;
-   link.SetName(_name->Data());
-   link.SetRawPose(_pose->Data());
-   this->newLinks.push_back(
-       std::make_tuple(_entity, link, _parent->Data()));
    // used for collisions
    this->modelToLinkEntities[_parent->Data()].push_back(_entity);
    // used for joints
    this->matchLinksWithEntities[_parent->Data()][_name->Data()] =
        _entity;
+
+   if (this->overlayClient && !_isGuiOwned)
+   {
+     this->expectedWorldEntities.insert(_entity);
+     this->sceneMetaDirty = true;
+     return;
+   }
+
+   sdf::Link link;
+   link.SetName(_name->Data());
+   link.SetRawPose(_pose->Data());
+   this->newLinks.push_back(
+       std::make_tuple(_entity, link, _parent->Data()));
 }
 
 /////////////////////////////////////////////////
@@ -3806,7 +4465,8 @@ void RenderUtilPrivate::CreateVisual(
     const components::CastShadows *_castShadows,
     const components::Transparency *_transparency,
     const components::VisibilityFlags *_visibilityFlags,
-    const components::ParentEntity *_parent)
+    const components::ParentEntity *_parent,
+    bool _isGuiOwned)
 {
   if (!_name || !_pose || !_parent)
   {
@@ -3821,6 +4481,15 @@ void RenderUtilPrivate::CreateVisual(
     gzwarn << "Visual entity [" << _entity
            << "] has no geometry component. Skipping visual creation."
            << std::endl;
+    return;
+  }
+
+  this->linkToVisualEntities[_parent->Data()].push_back(_entity);
+
+  if (this->overlayClient && !_isGuiOwned)
+  {
+    this->expectedWorldEntities.insert(_entity);
+    this->sceneMetaDirty = true;
     return;
   }
 
@@ -3888,8 +4557,6 @@ void RenderUtilPrivate::CreateVisual(
 
   this->newVisuals.push_back(
       std::make_tuple(_entity, visual, _parent->Data()));
-
-  this->linkToVisualEntities[_parent->Data()].push_back(_entity);
 }
 
 /////////////////////////////////////////////////
@@ -3898,8 +4565,16 @@ void RenderUtilPrivate::CreateLight(
     const Entity &_entity,
     const components::Light *_light,
     const components::Name *_name,
-    const components::ParentEntity *_parent)
+    const components::ParentEntity *_parent,
+    bool _isGuiOwned)
 {
+  if (this->overlayClient && !_isGuiOwned)
+  {
+    this->expectedWorldEntities.insert(_entity);
+    this->sceneMetaDirty = true;
+    return;
+  }
+
   this->newLights.push_back(std::make_tuple(_entity, _light->Data(),
       _name->Data(), _parent->Data()));
 }

@@ -20,6 +20,7 @@
 #include <memory>
 #include <queue>
 #include <unordered_map>
+#include <unordered_set>
 
 #include <sdf/Box.hh>
 #include <sdf/Capsule.hh>
@@ -120,6 +121,11 @@ class gz::sim::SceneManagerPrivate
 
   /// \brief Map of sensor entity in Gazebo to sensor pointers.
   public: std::unordered_map<Entity, rendering::SensorPtr> sensors;
+
+  /// \brief Set of externally-owned (mirrored) entities tracked in
+  /// overlay_client mode whose rendering nodes are owned by the authoritative
+  /// server and must not be destroyed by RemoveEntity().
+  public: std::unordered_set<Entity> mirroredEntities;
 
   /// \brief The map of the original transparency values for the nodes.
   public: std::map<std::string, double> originalTransparency;
@@ -1791,6 +1797,44 @@ bool SceneManager::HasEntity(Entity _id) const
 }
 
 /////////////////////////////////////////////////
+bool SceneManager::RegisterMirroredVisual(Entity _id,
+    const rendering::VisualPtr &_visual)
+{
+  if (!_visual)
+    return false;
+  this->dataPtr->visuals[_id] = _visual;
+  this->dataPtr->mirroredEntities.insert(_id);
+  return true;
+}
+
+/////////////////////////////////////////////////
+bool SceneManager::RegisterMirroredLight(Entity _id,
+    const rendering::LightPtr &_light)
+{
+  if (!_light)
+    return false;
+  this->dataPtr->lights[_id] = _light;
+  this->dataPtr->mirroredEntities.insert(_id);
+  return true;
+}
+
+/////////////////////////////////////////////////
+void SceneManager::UnregisterMirroredEntity(Entity _id)
+{
+  if (this->dataPtr->mirroredEntities.erase(_id) == 0)
+    return;
+  this->dataPtr->visuals.erase(_id);
+  this->dataPtr->lights.erase(_id);
+}
+
+/////////////////////////////////////////////////
+bool SceneManager::IsMirroredEntity(Entity _id) const
+{
+  return this->dataPtr->mirroredEntities.find(_id) !=
+      this->dataPtr->mirroredEntities.end();
+}
+
+/////////////////////////////////////////////////
 rendering::NodePtr SceneManager::NodeById(Entity _id) const
 {
   auto vIt = this->dataPtr->visuals.find(_id);
@@ -2012,6 +2056,15 @@ void SceneManager::RemoveEntity(Entity _id)
 {
   if (!this->dataPtr->scene)
     return;
+
+  // Never destroy server-owned mirrored nodes from an overlay client; only
+  // unregister them from our local lookup maps.
+  if (this->dataPtr->mirroredEntities.find(_id) !=
+      this->dataPtr->mirroredEntities.end())
+  {
+    this->UnregisterMirroredEntity(_id);
+    return;
+  }
 
   {
     auto it = this->dataPtr->actors.find(_id);
@@ -2561,6 +2614,7 @@ void SceneManager::Clear()
   this->dataPtr->particleEmitters.clear();
   this->dataPtr->projectors.clear();
   this->dataPtr->sensors.clear();
+  this->dataPtr->mirroredEntities.clear();
   this->dataPtr->scene.reset();
   this->dataPtr->originalTransparency.clear();
   this->dataPtr->originalDepthWrite.clear();

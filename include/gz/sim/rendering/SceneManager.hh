@@ -292,6 +292,35 @@ inline namespace GZ_SIM_VERSION_NAMESPACE {
     /// \return true if exists, false otherwise
     public: bool HasEntity(Entity _id) const;
 
+    /// \brief Register an externally-owned (mirrored) visual in the entity map
+    /// without creating a duplicate visual in the rendering scene.
+    /// Used in dual-authority overlay_client mode.
+    /// \param[in] _id Unique entity id
+    /// \param[in] _visual Mirrored rendering visual
+    /// \return True if registered
+    public: bool RegisterMirroredVisual(Entity _id,
+        const rendering::VisualPtr &_visual);
+
+    /// \brief Register an externally-owned (mirrored) light in the entity map
+    /// without creating a duplicate light in the rendering scene.
+    /// Used in dual-authority overlay_client mode.
+    /// \param[in] _id Unique entity id
+    /// \param[in] _light Mirrored rendering light
+    /// \return True if registered
+    public: bool RegisterMirroredLight(Entity _id,
+        const rendering::LightPtr &_light);
+
+    /// \brief Remove an externally-owned (mirrored) entity from internal maps
+    /// without destroying the underlying rendering node in the scene.
+    /// \param[in] _id Unique entity id
+    public: void UnregisterMirroredEntity(Entity _id);
+
+    /// \brief Check if an entity is tracked as an externally-owned (mirrored)
+    /// entity.
+    /// \param[in] _id Unique entity id
+    /// \return True if the entity is mirrored
+    public: bool IsMirroredEntity(Entity _id) const;
+
     /// \brief Get a rendering node given an entity id
     /// \param[in] _id Entity's unique id
     /// \return Pointer to requested entity's node

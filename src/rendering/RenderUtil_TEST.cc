@@ -1,0 +1,373 @@
+/*
+ * Copyright (C) 2026 Open Source Robotics Foundation
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ */
+
+#include <gtest/gtest.h>
+
+#include <chrono>
+#include <cstdlib>
+#include <map>
+#include <string>
+
+#include <sdf/Box.hh>
+#include <sdf/Collision.hh>
+#include <sdf/Geometry.hh>
+#include <sdf/Light.hh>
+#include <sdf/Scene.hh>
+
+#include <gz/math/Inertial.hh>
+#include <gz/math/Pose3.hh>
+#include <gz/math/Vector3.hh>
+
+#include <gz/rendering/GraphicsAPI.hh>
+#include <gz/rendering/Grid.hh>
+#include <gz/rendering/RenderEngine.hh>
+#include <gz/rendering/RenderingIface.hh>
+#include <gz/rendering/Scene.hh>
+#include <gz/rendering/Visual.hh>
+#include <gz/rendering/remote/RemoteViewportInterface.hh>
+
+#include "gz/sim/EntityComponentManager.hh"
+#include "gz/sim/Types.hh"
+#include "gz/sim/components/CastShadows.hh"
+#include "gz/sim/components/Collision.hh"
+#include "gz/sim/components/Geometry.hh"
+#include "gz/sim/components/Inertial.hh"
+#include "gz/sim/components/Light.hh"
+#include "gz/sim/components/Link.hh"
+#include "gz/sim/components/Model.hh"
+#include "gz/sim/components/Name.hh"
+#include "gz/sim/components/ParentEntity.hh"
+#include "gz/sim/components/Pose.hh"
+#include "gz/sim/components/Scene.hh"
+#include "gz/sim/components/Transparency.hh"
+#include "gz/sim/components/Visibility.hh"
+#include "gz/sim/components/Visual.hh"
+#include "gz/sim/components/World.hh"
+#include "gz/sim/rendering/RenderUtil.hh"
+#include "gz/sim/rendering/SceneManager.hh"
+
+using namespace gz;
+using namespace gz::sim;
+
+namespace
+{
+struct TestWorldEntities
+{
+  Entity world{kNullEntity};
+  Entity model{kNullEntity};
+  Entity link{kNullEntity};
+  Entity visual{kNullEntity};
+  Entity collision{kNullEntity};
+  Entity light{kNullEntity};
+};
+
+TestWorldEntities PopulateTestWorld(EntityComponentManager &_ecm)
+{
+  TestWorldEntities ids;
+  ids.world = _ecm.CreateEntity();
+  _ecm.CreateComponent(ids.world, components::World());
+  _ecm.CreateComponent(ids.world, components::Name("test_world"));
+  sdf::Scene sceneSdf;
+  sceneSdf.SetGrid(true);
+  _ecm.CreateComponent(ids.world, components::Scene(sceneSdf));
+
+  ids.model = _ecm.CreateEntity();
+  _ecm.CreateComponent(ids.model, components::Model());
+  _ecm.CreateComponent(ids.model, components::Name("box_model"));
+  _ecm.CreateComponent(ids.model, components::Pose(math::Pose3d(1, 2, 3, 0, 0, 0)));
+  _ecm.CreateComponent(ids.model, components::ParentEntity(ids.world));
+
+  ids.link = _ecm.CreateEntity();
+  _ecm.CreateComponent(ids.link, components::Link());
+  _ecm.CreateComponent(ids.link, components::Name("box_link"));
+  _ecm.CreateComponent(ids.link, components::Pose(math::Pose3d::Zero));
+  _ecm.CreateComponent(ids.link, components::ParentEntity(ids.model));
+  math::Inertiald inertial;
+  inertial.SetMassMatrix(math::MassMatrix3d(1.0, {0.1, 0.1, 0.1}, {0, 0, 0}));
+  _ecm.CreateComponent(ids.link, components::Inertial(inertial));
+
+  sdf::Geometry geom;
+  geom.SetType(sdf::GeometryType::BOX);
+  sdf::Box box;
+  box.SetSize(math::Vector3d(1.0, 1.0, 1.0));
+  geom.SetBoxShape(box);
+
+  ids.visual = _ecm.CreateEntity();
+  _ecm.CreateComponent(ids.visual, components::Visual());
+  _ecm.CreateComponent(ids.visual, components::Name("box_visual"));
+  _ecm.CreateComponent(ids.visual, components::Pose(math::Pose3d::Zero));
+  _ecm.CreateComponent(ids.visual, components::Geometry(geom));
+  _ecm.CreateComponent(ids.visual, components::CastShadows(true));
+  _ecm.CreateComponent(ids.visual, components::Transparency(0.0f));
+  _ecm.CreateComponent(ids.visual, components::VisibilityFlags(0xFFFFFFFFu));
+  _ecm.CreateComponent(ids.visual, components::ParentEntity(ids.link));
+
+  sdf::Collision colSdf;
+  colSdf.SetName("box_collision");
+  colSdf.SetGeom(geom);
+  ids.collision = _ecm.CreateEntity();
+  _ecm.CreateComponent(ids.collision, components::Collision());
+  _ecm.CreateComponent(ids.collision, components::Name("box_collision"));
+  _ecm.CreateComponent(ids.collision, components::Pose(math::Pose3d::Zero));
+  _ecm.CreateComponent(ids.collision, components::Geometry(geom));
+  _ecm.CreateComponent(ids.collision, components::CollisionElement(colSdf));
+  _ecm.CreateComponent(ids.collision, components::ParentEntity(ids.link));
+
+  sdf::Light lightSdf;
+  lightSdf.SetName("sun");
+  lightSdf.SetType(sdf::LightType::DIRECTIONAL);
+  ids.light = _ecm.CreateEntity();
+  _ecm.CreateComponent(ids.light, components::Light(lightSdf));
+  _ecm.CreateComponent(ids.light, components::Name("sun"));
+  _ecm.CreateComponent(ids.light, components::Pose(math::Pose3d::Zero));
+  _ecm.CreateComponent(ids.light, components::ParentEntity(ids.world));
+
+  return ids;
+}
+}  // namespace
+
+/////////////////////////////////////////////////
+TEST(RenderUtilTest, EngineParamsAndOverlayAccessors)
+{
+  RenderUtil renderUtil;
+  EXPECT_FALSE(renderUtil.OverlayClient());
+  EXPECT_TRUE(renderUtil.EngineParams().empty());
+
+  std::map<std::string, std::string> params{
+      {"endpoint", "tcp/127.0.0.1:17447"},
+      {"session", "unit_test_sess"},
+      {"role", "authoritative"}};
+  renderUtil.SetEngineParams(params);
+  EXPECT_EQ(params, renderUtil.EngineParams());
+
+  renderUtil.SetOverlayClient(true);
+  EXPECT_TRUE(renderUtil.OverlayClient());
+  renderUtil.SetOverlayClient(false);
+  EXPECT_FALSE(renderUtil.OverlayClient());
+}
+
+/////////////////////////////////////////////////
+TEST(RenderUtilTest, SceneManagerMirroredVisualLifecycle)
+{
+  rendering::unloadEngine("remote");
+  std::map<std::string, std::string> params{
+      {"offline", "true"},
+      {"role", "overlay_client"}};
+  auto *engine = rendering::engine("remote", params);
+  ASSERT_NE(nullptr, engine);
+  EXPECT_EQ(rendering::GraphicsAPI::REMOTE, engine->GraphicsAPI());
+
+  auto scene = engine->CreateScene("mirror_lifecycle_scene");
+  ASSERT_NE(nullptr, scene);
+
+  SceneManager sm;
+  sm.SetScene(scene);
+  sm.SetWorldId(1);
+
+  auto serverLinkVis = scene->CreateVisual("server_link");
+  ASSERT_NE(nullptr, serverLinkVis);
+  scene->RootVisual()->AddChild(serverLinkVis);
+
+  const Entity linkId = 42;
+  const Entity colId = 43;
+  EXPECT_TRUE(sm.RegisterMirroredVisual(linkId, serverLinkVis));
+  EXPECT_TRUE(sm.HasEntity(linkId));
+  EXPECT_TRUE(sm.IsMirroredEntity(linkId));
+  EXPECT_EQ(serverLinkVis, sm.VisualById(linkId));
+  EXPECT_EQ(serverLinkVis, sm.NodeById(linkId));
+
+  // GUI-owned collision visual attaches to the mirrored parent visual.
+  sdf::Geometry geom;
+  geom.SetType(sdf::GeometryType::BOX);
+  sdf::Box box;
+  box.SetSize(math::Vector3d(1, 1, 1));
+  geom.SetBoxShape(box);
+  sdf::Collision colSdf;
+  colSdf.SetName("box_col");
+  colSdf.SetGeom(geom);
+
+  auto colVis = sm.CreateCollision(colId, colSdf, linkId);
+  ASSERT_NE(nullptr, colVis);
+  EXPECT_TRUE(sm.HasEntity(colId));
+  EXPECT_FALSE(sm.IsMirroredEntity(colId));
+  EXPECT_TRUE(colVis->HasUserData("gui-only"));
+  EXPECT_EQ(serverLinkVis, colVis->Parent());
+  const std::string colName = colVis->Name();
+
+  // Removing a mirrored entity unregisters it WITHOUT destroying the server's
+  // visual in the scene.
+  sm.RemoveEntity(linkId);
+  EXPECT_FALSE(sm.HasEntity(linkId));
+  EXPECT_FALSE(sm.IsMirroredEntity(linkId));
+  EXPECT_EQ(serverLinkVis, scene->VisualByName("server_link"));
+
+  // Removing a GUI-owned collision visual destroys it from the scene.
+  sm.RemoveEntity(colId);
+  EXPECT_FALSE(sm.HasEntity(colId));
+  EXPECT_EQ(nullptr, scene->VisualByName(colName));
+
+  sm.Clear();
+  engine->DestroyScene(scene);
+  rendering::unloadEngine("remote");
+}
+
+/////////////////////////////////////////////////
+TEST(RenderUtilTest, OverlayClientSkipsWorldAndRunsGuiOverlays)
+{
+  rendering::unloadEngine("remote");
+  std::map<std::string, std::string> params{
+      {"offline", "true"},
+      {"role", "overlay_client"}};
+  auto *engine = rendering::engine("remote", params);
+  ASSERT_NE(nullptr, engine);
+
+  auto scene = engine->CreateScene("overlay_client_scene");
+  ASSERT_NE(nullptr, scene);
+  auto remoteScene =
+      std::dynamic_pointer_cast<rendering::remote::RemoteSceneInterface>(scene);
+  ASSERT_NE(nullptr, remoteScene);
+  EXPECT_TRUE(remoteScene->IsOverlayClient());
+
+  EntityComponentManager ecm;
+  const auto ids = PopulateTestWorld(ecm);
+  UpdateInfo info;
+  info.iterations = 1;
+  info.simTime = std::chrono::milliseconds(16);
+
+  RenderUtil renderUtil;
+  // Intentionally call UpdateFromECM BEFORE SetScene (matching GzSceneManager
+  // startup order) to verify queued server entities are still skipped.
+  renderUtil.UpdateFromECM(info, ecm);
+  renderUtil.SetScene(scene);
+  EXPECT_TRUE(renderUtil.OverlayClient());
+
+  renderUtil.Update();
+
+  // World light and world model/link/visual must NOT be duplicated.
+  EXPECT_EQ(0u, scene->LightCount());
+  EXPECT_EQ(nullptr, scene->VisualByName("box_model"));
+  EXPECT_EQ(nullptr, scene->VisualByName("box_model::box_link"));
+  EXPECT_EQ(nullptr, scene->VisualByName("box_model::box_link::box_visual"));
+
+  // Grid (GUI-only) MUST still be created.
+  bool foundGrid = false;
+  for (unsigned int i = 0; i < scene->VisualCount(); ++i)
+  {
+    auto v = scene->VisualByIndex(i);
+    for (unsigned int g = 0; v && g < v->GeometryCount(); ++g)
+    {
+      if (std::dynamic_pointer_cast<rendering::Grid>(v->GeometryByIndex(g)))
+        foundGrid = true;
+    }
+  }
+  EXPECT_TRUE(foundGrid);
+
+  // Simulate mirrored server visuals bound in SceneManager (as SyncSceneMeta
+  // does when connected to a live renderer).
+  auto mirroredLink = scene->CreateVisual("box_model::box_link");
+  auto mirroredVis = scene->CreateVisual("box_model::box_link::box_visual");
+  mirroredLink->SetLocalPose(math::Pose3d(1, 2, 3, 0, 0, 0));
+  mirroredLink->SetUserData("gazebo-entity", static_cast<uint64_t>(ids.link));
+  mirroredLink->SetUserData("pause-update", static_cast<int>(0));
+  mirroredVis->SetUserData("gazebo-entity", static_cast<uint64_t>(ids.visual));
+  mirroredVis->SetUserData("pause-update", static_cast<int>(0));
+  scene->RootVisual()->AddChild(mirroredLink);
+  mirroredLink->AddChild(mirroredVis);
+  ASSERT_TRUE(renderUtil.SceneManager().RegisterMirroredVisual(
+      ids.link, mirroredLink));
+  ASSERT_TRUE(renderUtil.SceneManager().RegisterMirroredVisual(
+      ids.visual, mirroredVis));
+
+  // Pose updates in ECM must NOT overwrite server-owned mirrored poses.
+  ecm.Component<components::Pose>(ids.link)->Data() =
+      math::Pose3d(9, 8, 7, 0, 0, 0);
+  info.iterations = 2;
+  renderUtil.UpdateFromECM(info, ecm);
+  renderUtil.Update();
+  EXPECT_EQ(math::Pose3d(1, 2, 3, 0, 0, 0), mirroredLink->LocalPose());
+
+  // GUI-only overlays (collision, wireframe, transparency, inertia, COM) must
+  // all execute cleanly against the mirrored entities.
+  renderUtil.ViewCollisions(ids.model);
+  renderUtil.ViewWireframes(ids.model);
+  renderUtil.ViewTransparent(ids.model);
+  renderUtil.ViewInertia(ids.model);
+  renderUtil.ViewCOM(ids.model);
+  info.iterations = 3;
+  renderUtil.UpdateFromECM(info, ecm);
+  renderUtil.Update();
+
+  EXPECT_NE(nullptr, renderUtil.SceneManager().VisualById(ids.collision));
+  EXPECT_TRUE(mirroredVis->Wireframe());
+
+  // Toggle transparency & wireframe off cleanly.
+  renderUtil.ViewTransparent(ids.model);
+  renderUtil.ViewWireframes(ids.model);
+  EXPECT_FALSE(mirroredVis->Wireframe());
+
+  // Selection highlight / deselect works on mirrored visual.
+  renderUtil.SetSelectedEntity(mirroredVis);
+  EXPECT_EQ(1u, renderUtil.SelectedEntities().size());
+  EXPECT_EQ(ids.visual, renderUtil.SelectedEntities().front());
+  renderUtil.DeselectAllEntities();
+  EXPECT_TRUE(renderUtil.SelectedEntities().empty());
+
+  engine->DestroyScene(scene);
+  rendering::unloadEngine("remote");
+}
+
+/////////////////////////////////////////////////
+TEST(RenderUtilTest, StandaloneModePreservesFullSceneCreation)
+{
+  rendering::unloadEngine("remote");
+  std::map<std::string, std::string> params{
+      {"offline", "true"},
+      {"role", "standalone"}};
+  auto *engine = rendering::engine("remote", params);
+  ASSERT_NE(nullptr, engine);
+
+  auto scene = engine->CreateScene("standalone_scene");
+  ASSERT_NE(nullptr, scene);
+  auto remoteScene =
+      std::dynamic_pointer_cast<rendering::remote::RemoteSceneInterface>(scene);
+  ASSERT_NE(nullptr, remoteScene);
+  EXPECT_FALSE(remoteScene->IsOverlayClient());
+  EXPECT_EQ("standalone", remoteScene->Role());
+
+  EntityComponentManager ecm;
+  const auto ids = PopulateTestWorld(ecm);
+  UpdateInfo info;
+  info.iterations = 1;
+  info.simTime = std::chrono::milliseconds(16);
+
+  RenderUtil renderUtil;
+  renderUtil.SetScene(scene);
+  EXPECT_FALSE(renderUtil.OverlayClient());
+
+  renderUtil.UpdateFromECM(info, ecm);
+  renderUtil.Update();
+
+  // In standalone mode, existing creation behavior is preserved 100%.
+  EXPECT_EQ(1u, scene->LightCount());
+  EXPECT_NE(nullptr, renderUtil.SceneManager().VisualById(ids.model));
+  EXPECT_NE(nullptr, renderUtil.SceneManager().VisualById(ids.link));
+  EXPECT_NE(nullptr, renderUtil.SceneManager().VisualById(ids.visual));
+  EXPECT_NE(nullptr, renderUtil.SceneManager().NodeById(ids.light));
+
+  engine->DestroyScene(scene);
+  rendering::unloadEngine("remote");
+}

@@ -40,7 +40,19 @@ namespace systems
   ///
   /// ## System Parameters
   ///
-  /// - `<render_engine>`: Name of the render engine, such as "ogre" or "ogre2".
+  /// - `<render_engine>`: Name of the render engine, such as "ogre", "ogre2",
+  /// or "remote".
+  /// - `<remote_endpoint>` / `<endpoint>`: Optional Zenoh endpoint when using
+  /// `<render_engine>remote</render_engine>` (falls back to
+  /// `GZ_RENDERING_REMOTE_ENDPOINT`).
+  /// - `<remote_session>` / `<session>`: Optional remote session name (falls
+  /// back to `GZ_RENDERING_REMOTE_SESSION`).
+  /// - `<remote_role>` / `<role>`: Optional remote client role (defaults to
+  /// `"authoritative"` on the server; falls back to
+  /// `GZ_RENDERING_REMOTE_ROLE`).
+  /// - `<auto_spawn>` / `<renderer_bin>` / `<frame_transport>`: Optional remote
+  /// engine launch and transport parameters (fall back to
+  /// `GZ_RENDERING_REMOTE_*`).
   /// - `<background_color>`: Color used for the scene's background. This
   /// will override the background color specified in a world's SDF `<scene>`
   /// element. This background color is used by sensors, not the GUI.

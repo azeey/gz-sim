@@ -217,6 +217,24 @@ class ExternalRendererSystemPrivate
   std::condition_variable sensorCv;
   std::unordered_map<Entity, std::unique_ptr<SensorEntry>> sensors;
   ext_render::PacketBuilder trigBuilder;
+  double lastTriggerSimTimeSec{-1.0};
+
+  static void AdvanceNextTrigger(SensorEntry &entry, double simTimeSec)
+  {
+    if (entry.nextTriggerSimTime < 0.0)
+    {
+      entry.nextTriggerSimTime = simTimeSec + entry.periodSec;
+      return;
+    }
+    entry.nextTriggerSimTime += entry.periodSec;
+    // Clamp catch-up cleanly if far behind (e.g. subscriber reconnected after
+    // being idle or an async frame stalled) so we never burst-fire on
+    // consecutive physics steps.
+    if (entry.nextTriggerSimTime <= simTimeSec + 1e-6)
+    {
+      entry.nextTriggerSimTime = simTimeSec + entry.periodSec;
+    }
+  }
 
   struct RectLightConfig
   {
@@ -1514,6 +1532,16 @@ class ExternalRendererSystemPrivate
 
     {
       std::lock_guard<std::mutex> lk(sensorMtx);
+      if (lastTriggerSimTimeSec >= 0.0 && simTimeSec + 1e-6 < lastTriggerSimTimeSec)
+      {
+        // Simulation time moved backwards (e.g. world reset); re-anchor schedules.
+        for (auto &[_, entryPtr] : sensors)
+        {
+          entryPtr->nextTriggerSimTime = -1.0;
+        }
+      }
+      lastTriggerSimTimeSec = simTimeSec;
+
       for (auto &[entity, entryPtr] : sensors)
       {
         SensorEntry &entry = *entryPtr;
@@ -1537,7 +1565,7 @@ class ExternalRendererSystemPrivate
             {
               SetStamp(entry.infoMsg.mutable_header(), simTimeSec);
               entry.infoPub.Publish(entry.infoMsg);
-              entry.nextTriggerSimTime = simTimeSec + entry.periodSec;
+              AdvanceNextTrigger(entry, simTimeSec);
             }
             continue;
           }
@@ -1571,7 +1599,7 @@ class ExternalRendererSystemPrivate
         entry.inFlightSeq = seq;
         entry.lastTriggerPose = wp;
         entry.triggerWallTime = std::chrono::steady_clock::now();
-        entry.nextTriggerSimTime = simTimeSec + entry.periodSec;
+        AdvanceNextTrigger(entry, simTimeSec);
 
         ext_render::SensorTriggerWire trig{};
         trig.entity_id = static_cast<uint64_t>(entity);

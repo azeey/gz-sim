@@ -19,10 +19,13 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
+#include <map>
 #include <set>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <vector>
 
 #include <gz/common/Profiler.hh>
 #include <gz/plugin/Register.hh>
@@ -31,8 +34,10 @@
 
 #include <gz/math/Helpers.hh>
 
+#include <gz/rendering/GraphicsAPI.hh>
 #include <gz/rendering/RenderEngine.hh>
 #include <gz/rendering/Scene.hh>
+#include <gz/rendering/remote/RemoteViewportInterface.hh>
 #include <gz/sensors/BoundingBoxCameraSensor.hh>
 #include <gz/sensors/CameraSensor.hh>
 #include <gz/sensors/DepthCameraSensor.hh>
@@ -149,6 +154,19 @@ class gz::sim::systems::SensorsPrivate
   /// \brief rendering scene to be managed by the scene manager and used to
   /// generate sensor data
   public: rendering::ScenePtr scene;
+
+  /// \brief Optional RemoteSceneInterface when using `<render_engine>remote`
+  public: rendering::remote::RemoteSceneInterfacePtr remoteScene;
+
+  /// \brief True when a periodic authoritative world-delta flush is requested
+  /// (so attached overlay_client GUIs stay in sync even between sensor ticks)
+  public: std::atomic<bool> remoteWorldFlushPending { false };
+
+  /// \brief True once initial authoritative world deltas have been flushed
+  public: std::atomic<bool> remoteInitialWorldFlushed { false };
+
+  /// \brief Wall-clock time (steady_clock ns) of the last remote world delta flush
+  public: std::atomic<int64_t> lastRemoteWorldFlushNs { 0 };
 
   /// \brief Pointer to GlobalIlluminationVct
   public: rendering::GlobalIlluminationVctPtr giVct;
@@ -357,10 +375,26 @@ void SensorsPrivate::WaitForInit()
       this->renderUtil.Init();
 #else
       // On macOS the render engine must be initialised on the main thread.
-      // See Sensors::Update.
+      // See Sensors::Update. For the remote engine (Zenoh-only client, no
+      // Cocoa/Metal UI calls), also allow initialization here if needed.
+      if (!this->renderUtil.Scene() &&
+          this->renderUtil.EngineName() == "remote")
+      {
+        this->renderUtil.Init();
+      }
 #endif
       this->scene = this->renderUtil.Scene();
-      this->scene->SetCameraPassCountPerGpuFlush(6u);
+      if (this->scene)
+      {
+        this->scene->SetCameraPassCountPerGpuFlush(6u);
+        if (this->scene->Engine() &&
+            this->scene->Engine()->GraphicsAPI() ==
+                rendering::GraphicsAPI::REMOTE)
+        {
+          this->remoteScene = std::dynamic_pointer_cast<
+              rendering::remote::RemoteSceneInterface>(this->scene);
+        }
+      }
 
       if (this->giVctParameters.enabled)
       {
@@ -481,20 +515,53 @@ void SensorsPrivate::RunOnce()
       }
 
       this->scene->PreRender();
+      if (this->remoteScene)
+      {
+        this->lastRemoteWorldFlushNs.store(
+            std::chrono::steady_clock::now().time_since_epoch().count(),
+            std::memory_order_relaxed);
+        this->remoteInitialWorldFlushed = true;
+        this->remoteWorldFlushPending = false;
+      }
     }
 
     // disable sensors that have no subscribers to prevent doing unnecessary
-    // work
+    // work, and collect due sensors for batched remote execution
     std::unordered_set<sensors::RenderingSensor *> tmpDisabledSensors;
+    std::vector<std::string> dueRemoteSensors;
     this->sensorsMutex.lock();
     for (auto id : this->sensorIds)
     {
       sensors::Sensor *s = this->sensorManager.Sensor(id);
       auto rs = dynamic_cast<sensors::RenderingSensor *>(s);
+      if (!rs)
+        continue;
       if (rs->IsActive() && !rs->HasConnections())
       {
         rs->SetActive(false);
         tmpDisabledSensors.insert(rs);
+        continue;
+      }
+      if (this->remoteScene)
+      {
+        bool isDue = false;
+        if (rs->IsTriggered())
+        {
+          isDue = rs->HasPendingTrigger();
+        }
+        else if (rs->IsActive())
+        {
+          isDue = (rs->UpdateRate() <= 0.0) ||
+              (this->updateTimeApplied >= rs->NextDataUpdateTime());
+        }
+        if (isDue)
+        {
+          dueRemoteSensors.push_back(rs->Name());
+          // SegmentationCameraSensor may also own a companion RGB camera
+          const std::string companionRgb = rs->Name() + "_rgbCamera";
+          if (this->scene->SensorByName(companionRgb))
+            dueRemoteSensors.push_back(companionRgb);
+        }
       }
     }
     this->sensorsMutex.unlock();
@@ -504,6 +571,16 @@ void SensorsPrivate::RunOnce()
     std::unique_lock<std::mutex> timeLock(this->renderMutex);
     if (this->updateTimeApplied <= this->updateTime)
     {
+      // Execute all due remote sensors in ONE batched SensorBatchTrigger RPC
+      // so stock gz-sensors RunOnce() consumes cached frames with zero extra
+      // round trips.
+      if (this->remoteScene && !dueRemoteSensors.empty())
+      {
+        GZ_PROFILE("RemoteExecuteSensorBatch");
+        this->remoteScene->ExecuteSensorBatch(
+            this->updateTimeApplied, dueRemoteSensors);
+      }
+
       // publish data
       GZ_PROFILE("RunOnce");
       this->sensorManager.RunOnce(this->updateTimeApplied);
@@ -528,6 +605,16 @@ void SensorsPrivate::RunOnce()
 
     std::unique_lock<std::mutex> lk(this->sensorsMutex);
     this->activeSensors.clear();
+  }
+  else if (this->remoteWorldFlushPending.exchange(false) && this->remoteScene)
+  {
+    GZ_PROFILE("RemoteWorldDeltaFlush");
+    this->scene->SetTime(this->updateTimeApplied);
+    this->scene->PreRender();
+    this->lastRemoteWorldFlushNs.store(
+        std::chrono::steady_clock::now().time_since_epoch().count(),
+        std::memory_order_relaxed);
+    this->remoteInitialWorldFlushed = true;
   }
 
   this->forceUpdate = false;
@@ -560,6 +647,7 @@ void SensorsPrivate::RenderThread()
     this->sensorManager.Remove(id);
 
   this->giVct.reset();
+  this->remoteScene.reset();
   this->scene.reset();
   this->renderUtil.Destroy();
   gzdbg << "SensorsPrivate::RenderThread stopped" << std::endl;
@@ -724,11 +812,18 @@ void Sensors::Configure(const Entity &/*_id*/,
 
   // Get the background color, if specified.
   if (_sdf->HasElement("background_color"))
+  {
     this->dataPtr->backgroundColor = _sdf->Get<math::Color>("background_color");
+    this->dataPtr->renderUtil.SetBackgroundColor(
+        *this->dataPtr->backgroundColor);
+  }
 
   // Get the ambient light, if specified.
   if (_sdf->HasElement("ambient_light"))
+  {
     this->dataPtr->ambientLight = _sdf->Get<math::Color>("ambient_light");
+    this->dataPtr->renderUtil.SetAmbientLight(*this->dataPtr->ambientLight);
+  }
 
   // Get the global illumination technique and its parameters, if specified
   if (_sdf->HasElement("global_illumination"))
@@ -868,6 +963,54 @@ void Sensors::Configure(const Entity &/*_id*/,
     }
   }
 
+  // Configure remote render engine parameters when <render_engine>remote
+  // (or --render-engine remote) is selected.
+  if (this->dataPtr->renderUtil.EngineName() == "remote")
+  {
+    std::map<std::string, std::string> remoteParams;
+    auto readRemoteParam = [&](const char *_envName,
+                               const char *_sdfKeyPrimary,
+                               const char *_sdfKeyAlt,
+                               const std::string &_paramKey)
+    {
+      std::string value;
+      if (const char *envVal = std::getenv(_envName))
+      {
+        if (*envVal != '\0')
+          value = envVal;
+      }
+      if (_sdf)
+      {
+        if (_sdfKeyPrimary && _sdf->HasElement(_sdfKeyPrimary))
+          value = _sdf->Get<std::string>(_sdfKeyPrimary);
+        else if (_sdfKeyAlt && _sdf->HasElement(_sdfKeyAlt))
+          value = _sdf->Get<std::string>(_sdfKeyAlt);
+      }
+      if (!value.empty())
+        remoteParams[_paramKey] = value;
+    };
+
+    readRemoteParam("GZ_RENDERING_REMOTE_ENDPOINT",
+        "remote_endpoint", "endpoint", "endpoint");
+    readRemoteParam("GZ_RENDERING_REMOTE_SESSION",
+        "remote_session", "session", "session");
+    readRemoteParam("GZ_RENDERING_REMOTE_ROLE",
+        "remote_role", "role", "role");
+    readRemoteParam("GZ_RENDERING_REMOTE_TRANSPORT",
+        "frame_transport", nullptr, "frame_transport");
+    readRemoteParam("GZ_RENDERING_REMOTE_FRAME_TRANSPORT",
+        "frame_transport", nullptr, "frame_transport");
+    readRemoteParam("GZ_RENDERING_REMOTE_AUTO_SPAWN",
+        "auto_spawn", nullptr, "auto_spawn");
+    readRemoteParam("GZ_RENDERING_REMOTE_RENDERER_BIN",
+        "renderer_bin", nullptr, "renderer_bin");
+
+    if (remoteParams.find("role") == remoteParams.end())
+      remoteParams["role"] = "authoritative";
+
+    this->dataPtr->renderUtil.SetEngineParams(remoteParams);
+  }
+
   this->dataPtr->eventManager = &_eventMgr;
 
   this->dataPtr->stopConn = this->dataPtr->eventManager->Connect<events::Stop>(
@@ -924,7 +1067,8 @@ void Sensors::Update(const UpdateInfo &_info,
 #ifdef __APPLE__
   // On macOS the render engine must be initialised on the main thread.
   if (!this->dataPtr->initialized &&
-      (_ecm.HasComponentType(components::BoundingBoxCamera::typeId) ||
+      (this->dataPtr->renderUtil.EngineName() == "remote" ||
+       _ecm.HasComponentType(components::BoundingBoxCamera::typeId) ||
        _ecm.HasComponentType(components::Camera::typeId) ||
        _ecm.HasComponentType(components::DepthCamera::typeId) ||
        _ecm.HasComponentType(components::GpuLidar::typeId) ||
@@ -954,6 +1098,7 @@ void Sensors::PostUpdate(const UpdateInfo &_info,
   {
     if (!this->dataPtr->initialized &&
         (this->dataPtr->forceUpdate ||
+         this->dataPtr->renderUtil.EngineName() == "remote" ||
          _ecm.HasComponentType(components::BoundingBoxCamera::typeId) ||
          _ecm.HasComponentType(components::Camera::typeId) ||
          _ecm.HasComponentType(components::DepthCamera::typeId) ||
@@ -1064,6 +1209,36 @@ void Sensors::PostUpdate(const UpdateInfo &_info,
         std::unique_lock<std::mutex> cvLock(this->dataPtr->renderMutex);
         this->dataPtr->updateAvailable = true;
         this->dataPtr->renderCv.notify_one();
+      }
+    }
+    else if (this->dataPtr->remoteScene &&
+             !this->dataPtr->remoteScene->IsOverlayClient() &&
+             !this->dataPtr->updateAvailable)
+    {
+      // Authoritative remote server: periodically flush world/* deltas (~60 Hz)
+      // so attached overlay_client GUIs see live scene creates & poses even
+      // between sensor ticks or when no sensors are subscribed.
+      const int64_t nowNs =
+          std::chrono::steady_clock::now().time_since_epoch().count();
+      const int64_t lastNs =
+          this->dataPtr->lastRemoteWorldFlushNs.load(std::memory_order_relaxed);
+      constexpr int64_t kFlushIntervalNs = 16000000;  // 16 ms (~60 Hz)
+      if (!this->dataPtr->remoteInitialWorldFlushed ||
+          (nowNs - lastNs >= kFlushIntervalNs))
+      {
+        {
+          std::unique_lock<std::mutex> timeLock(this->dataPtr->renderUtilMutex);
+          this->dataPtr->updateTimeToApply = this->dataPtr->updateTime;
+        }
+        {
+          std::unique_lock<std::mutex> cvLock(this->dataPtr->renderMutex);
+          if (!this->dataPtr->updateAvailable)
+          {
+            this->dataPtr->remoteWorldFlushPending = true;
+            this->dataPtr->updateAvailable = true;
+            this->dataPtr->renderCv.notify_one();
+          }
+        }
       }
     }
   }

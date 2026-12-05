@@ -15,11 +15,15 @@
  *
 */
 
+#include <algorithm>
+#include <cctype>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 
 #include <QQmlProperty>
+#include <tinyxml2.h>
 
 #include "../../GuiRunner.hh"
 #include "GzSceneManager.hh"
@@ -31,6 +35,8 @@
 #include <gz/gui/GuiEvents.hh>
 #include <gz/gui/MainWindow.hh>
 #include <gz/plugin/Register.hh>
+#include <gz/rendering/GraphicsAPI.hh>
+#include <gz/rendering/RenderEngine.hh>
 #include <gz/rendering/RenderingIface.hh>
 #include <gz/rendering/Scene.hh>
 
@@ -77,6 +83,11 @@ inline namespace GZ_SIM_VERSION_NAMESPACE {
 
     /// \brief Whether the plugin was correctly initialized
     public: bool initialized{false};
+
+    /// \brief Optional explicit overlay_client override from GUI XML config
+    /// (`<overlay_client>` or `<remote_role>`). Only applied when attached to a
+    /// `GraphicsAPI::REMOTE` engine.
+    public: std::optional<bool> overlayClientOverride;
   };
 }
 }
@@ -95,7 +106,7 @@ GzSceneManager::GzSceneManager()
 GzSceneManager::~GzSceneManager() = default;
 
 /////////////////////////////////////////////////
-void GzSceneManager::LoadConfig(const tinyxml2::XMLElement *)
+void GzSceneManager::LoadConfig(const tinyxml2::XMLElement *_pluginElem)
 {
   if (this->title.empty())
     this->title = "Scene Manager";
@@ -110,6 +121,34 @@ void GzSceneManager::LoadConfig(const tinyxml2::XMLElement *)
     return;
   }
   done = true;
+
+  if (_pluginElem)
+  {
+    if (auto elem = _pluginElem->FirstChildElement("overlay_client"))
+    {
+      bool val = false;
+      if (elem->QueryBoolText(&val) == tinyxml2::XML_SUCCESS)
+      {
+        this->dataPtr->overlayClientOverride = val;
+      }
+    }
+    if (auto elem = _pluginElem->FirstChildElement("remote_role"))
+    {
+      if (elem->GetText())
+      {
+        std::string role = elem->GetText();
+        std::transform(role.begin(), role.end(), role.begin(),
+                       [](unsigned char c)
+                       {
+                         return static_cast<char>(std::tolower(c));
+                       });
+        if (role == "overlay_client")
+          this->dataPtr->overlayClientOverride = true;
+        else if (role == "standalone" || role == "authoritative")
+          this->dataPtr->overlayClientOverride = false;
+      }
+    }
+  }
 
   gz::gui::App()->findChild<
       gz::gui::MainWindow *>()->installEventFilter(this);
@@ -242,6 +281,13 @@ void GzSceneManagerPrivate::OnRender()
     if (nullptr == this->scene)
       return;
 
+    const bool isRemoteEngine = this->scene->Engine() &&
+        this->scene->Engine()->GraphicsAPI() == rendering::GraphicsAPI::REMOTE;
+    if (isRemoteEngine && this->overlayClientOverride.has_value())
+    {
+      this->renderUtil.SetOverlayClient(*this->overlayClientOverride);
+    }
+
     this->renderUtil.SetScene(this->scene);
 
     auto runners = gz::gui::App()->findChildren<GuiRunner *>();
@@ -252,6 +298,13 @@ void GzSceneManagerPrivate::OnRender()
     else
     {
       this->renderUtil.SetEventManager(&runners[0]->GuiEventManager());
+    }
+
+    if (this->renderUtil.OverlayClient())
+    {
+      gzmsg << "[GzSceneManager] Running in dual-authority overlay_client mode "
+            << "(server-owned world/* entities mirrored via SceneMeta)."
+            << std::endl;
     }
   }
 

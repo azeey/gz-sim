@@ -28,4 +28,15 @@ target_link_libraries(${rendering_target}
 
 install(TARGETS ${rendering_target} DESTINATION ${GZ_LIB_INSTALL_DIR})
 
+gz_build_tests(TYPE UNIT
+  SOURCES
+    RenderUtil_TEST.cc
+  LIB_DEPS
+    ${rendering_target}
+    gz-rendering::gz-rendering
+  ENVIRONMENT
+    GZ_SIM_INSTALL_PREFIX=${CMAKE_INSTALL_PREFIX}
+    GZ_IP=127.0.0.1
+)
+
 set(rendering_target ${rendering_target} PARENT_SCOPE)
