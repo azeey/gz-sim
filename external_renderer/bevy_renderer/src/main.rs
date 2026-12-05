@@ -86,6 +86,8 @@ struct CliArgs {
     client_timeout_sec: f64,
     /// Pre-create a default SHM viewport at startup in Protocol v2 mode (`--enable-default-viewport`).
     enable_default_viewport: bool,
+    /// Optional static LTC rectangular area lights (`--rect-light x,y,z,r,p,y,w,h,R,G,B,intensity,range`).
+    rect_lights: Vec<remote_v2::V2RectLightSpec>,
 }
 
 /// Parse an on/off style switch; anything unrecognized keeps `default`.
@@ -177,6 +179,7 @@ fn parse_args() -> CliArgs {
         max_frames: 0,
         client_timeout_sec: 30.0,
         enable_default_viewport: false,
+        rect_lights: Vec::new(),
     };
 
     let argv: Vec<String> = std::env::args().collect();
@@ -259,16 +262,32 @@ fn parse_args() -> CliArgs {
                 args.exit_after_screenshot = true;
                 i += 1;
             }
-            "--camera-pose" if i + 6 < argv.len() => {
-                let mut v = [0.0f32; 6];
-                for k in 0..6 {
-                    v[k] = argv[i + 1 + k].parse().unwrap_or(0.0);
+            "--camera-pose" if i + 1 < argv.len() => {
+                // Support either a single quoted "x y z r p y" arg or 6 separate float args
+                let split: Vec<f32> = argv[i + 1]
+                    .split(|c: char| c.is_whitespace() || c == ',')
+                    .filter(|s| !s.is_empty())
+                    .filter_map(|s| s.parse::<f32>().ok())
+                    .collect();
+                if split.len() == 6 {
+                    args.camera_pose_override = Some([
+                        split[0], split[1], split[2], split[3], split[4], split[5],
+                    ]);
+                    i += 2;
+                } else if i + 6 < argv.len() {
+                    let mut v = [0.0f32; 6];
+                    for k in 0..6 {
+                        v[k] = argv[i + 1 + k].parse().unwrap_or(0.0);
+                    }
+                    args.camera_pose_override = Some(v);
+                    i += 7;
+                } else {
+                    i += 2;
                 }
-                args.camera_pose_override = Some(v);
-                i += 7;
             }
-            "--camera-hfov" if i + 1 < argv.len() => {
-                args.camera_hfov = argv[i + 1].parse().unwrap_or(1.0472);
+            "--camera-hfov" | "--hfov" if i + 1 < argv.len() => {
+                let raw: f32 = argv[i + 1].parse().unwrap_or(1.0472);
+                args.camera_hfov = if raw > 3.15 { raw.to_radians() } else { raw };
                 i += 2;
             }
             "--exposure-ev" if i + 1 < argv.len() => {
@@ -332,6 +351,25 @@ fn parse_args() -> CliArgs {
             "--enable-default-viewport" | "--default-viewport" => {
                 args.enable_default_viewport = true;
                 i += 1;
+            }
+            "--rect-light" if i + 1 < argv.len() => {
+                // Format: x,y,z,roll,pitch,yaw,width,height,r,g,b,intensity,range
+                let nums: Vec<f32> = argv[i + 1]
+                    .split(|c: char| c == ',' || c.is_whitespace())
+                    .filter(|s| !s.is_empty())
+                    .filter_map(|s| s.parse::<f32>().ok())
+                    .collect();
+                if nums.len() >= 13 {
+                    args.rect_lights.push(remote_v2::V2RectLightSpec {
+                        pose: [nums[0], nums[1], nums[2], nums[3], nums[4], nums[5]],
+                        width: nums[6],
+                        height: nums[7],
+                        color: [nums[8], nums[9], nums[10]],
+                        intensity: nums[11],
+                        range: nums[12],
+                    });
+                }
+                i += 2;
             }
             _ => {
                 i += 1;
@@ -515,6 +553,9 @@ fn run_protocol_v2(args: CliArgs) {
     quality.flags = args.quality_flags;
     quality.env_map_override = args.env_map_override.clone();
     quality.ibl_intensity_override = args.ibl_intensity_override;
+    if let Some(inten) = args.ibl_intensity_override {
+        quality.env_map_intensity = inten;
+    }
     if let Some(ev) = args.exposure_ev {
         quality.exposure_ev = ev;
     }
@@ -572,6 +613,7 @@ fn run_protocol_v2(args: CliArgs) {
         camera_hfov: args.camera_hfov,
         max_frames: args.max_frames,
         verbose: args.verbose,
+        rect_lights: args.rect_lights.clone(),
     };
 
     let mut app = App::new();
@@ -695,6 +737,9 @@ fn main() {
     quality.flags = args.quality_flags;
     quality.env_map_override = args.env_map_override.clone();
     quality.ibl_intensity_override = args.ibl_intensity_override;
+    if let Some(inten) = args.ibl_intensity_override {
+        quality.env_map_intensity = inten;
+    }
     if let Some(ev) = args.exposure_ev {
         quality.exposure_ev = ev;
     }

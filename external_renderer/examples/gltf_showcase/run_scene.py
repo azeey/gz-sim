@@ -5,11 +5,13 @@ Usage:
   ./run_scene.py <scene> [engine] [--dry-run] [-- extra gz sim args...]
 
 Examples:
-  ./run_scene.py helmet bevy         # DamagedHelmet in Bevy
-  ./run_scene.py chess bevy          # ABeautifulGame in Bevy
-  ./run_scene.py splash bevy         # Blender 4.1 Splash (Lynxsdesign) in Bevy
-  ./run_scene.py toy_car ogre2       # ToyCar in Ogre2
-  ./run_scene.py camera blender-gz   # AntiqueCamera in Gazebo via Blender Cycles
+  ./run_scene.py helmet remote-bevy   # DamagedHelmet in Bevy via gz-rendering-remote (Wire v2 + SHM)
+  ./run_scene.py splash remote-bevy   # Blender 4.1 Splash in Bevy via gz-rendering-remote (Wire v2 + SHM)
+  ./run_scene.py helmet remote-ogre2  # DamagedHelmet in Ogre2 via gz-rendering-remote (Wire v2 + SHM)
+  ./run_scene.py helmet bevy          # DamagedHelmet in Bevy (legacy Protocol v1 ExternalRendererGui)
+  ./run_scene.py chess bevy           # ABeautifulGame in Bevy
+  ./run_scene.py toy_car ogre2        # ToyCar in Ogre2
+  ./run_scene.py camera blender-gz    # AntiqueCamera in Gazebo via Blender Cycles
 """
 from __future__ import annotations
 
@@ -28,12 +30,24 @@ SCENES_JSON = ROOT / "scenes" / "scenes.json"
 EXT_DIR = ROOT.parent.parent
 WS_ROOT = Path(os.environ.get("GZ_WS_ROOT", str(EXT_DIR.parent.parent.parent)))
 BEVY_BIN = EXT_DIR / "bevy_renderer" / "target" / "release" / "gz_bevy_renderer"
+REMOTE_OGRE2_BIN = EXT_DIR / "build" / "gz_remote_ogre2_server"
 BLENDER_EXT_BIN = EXT_DIR / "blender_renderer" / "gz_blender_renderer"
 GZ_RUBY = WS_ROOT / ".pixi" / "envs" / "default" / "bin" / "ruby"
 GZ_BIN = WS_ROOT / "install" / "bin" / "gz"
 DEFAULT_GUI_CFG = WS_ROOT / "install" / "share" / "gz" / "gz-sim" / "gui" / "gui.config"
 BEVY_GUI_CFG = EXT_DIR / "config" / "bevy_gui.config"
 BEVY_SERVER_CFG = EXT_DIR / "config" / "bevy_server.config"
+
+
+def find_default_gui_cfg() -> Path:
+    for cand in (
+        DEFAULT_GUI_CFG,
+        WS_ROOT / "src" / "gz-sim" / "src" / "gui" / "gui.config",
+        WS_ROOT / "install" / "share" / "gz" / "gz-sim11" / "gui" / "gui.config",
+    ):
+        if cand.exists():
+            return cand
+    return DEFAULT_GUI_CFG
 
 
 def resolve_rel(p: str) -> str:
@@ -80,12 +94,25 @@ def resolve_scene(manifest: list[dict], query: str) -> dict:
     raise SystemExit(f"Unknown scene '{query}'. Available: {ids}")
 
 
+def normalize_engine(engine: str) -> str:
+    aliases = {
+        "bevy-remote": "remote-bevy",
+        "bevy-v2": "remote-bevy",
+        "ogre2-remote": "remote-ogre2",
+    }
+    return aliases.get(engine, engine)
+
+
 def strip_sensors_plugin(xml: str) -> str:
     return re.sub(
         r'\s*<plugin\s+filename="gz-sim-sensors-system"[\s\S]*?</plugin>',
         "",
         xml,
     )
+
+
+def strip_gui_block(xml: str) -> str:
+    return re.sub(r"\s*<gui\b[^>]*>[\s\S]*?</gui>", "", xml)
 
 
 def prepare_bevy(sc: dict, tmp_dir: Path, port: int) -> tuple[Path, Path, dict[str, str], list[str]]:
@@ -148,6 +175,84 @@ def prepare_bevy(sc: dict, tmp_dir: Path, port: int) -> tuple[Path, Path, dict[s
     return sdf_out, gui_out, env, gz_args
 
 
+def prepare_remote(
+    sc: dict, backend: str, tmp_dir: Path, port: int
+) -> tuple[Path, Path, dict[str, str], list[str], list[str]]:
+    sid = sc["id"]
+    session = f"gltf_remote_{backend}_{sid}"
+    endpoint = f"tcp/127.0.0.1:{port}"
+
+    xml = strip_gui_block(Path(sc["sdf"]).read_text(encoding="utf-8"))
+    xml = re.sub(
+        r"<render_engine>[^<]+</render_engine>",
+        "<render_engine>remote</render_engine>",
+        xml,
+    )
+    sdf_out = tmp_dir / f"{sid}_remote_{backend}.sdf"
+    sdf_out.write_text(xml, encoding="utf-8")
+
+    hfov_val = float(sc["hfov"])
+    hfov_deg = math.degrees(hfov_val) if hfov_val <= 3.2 else hfov_val
+    gui_xml = find_default_gui_cfg().read_text(encoding="utf-8")
+    gui_xml = gui_xml.replace("<width>1000</width>", "<width>1280</width>", 1)
+    gui_xml = gui_xml.replace("<height>845</height>", "<height>780</height>", 1)
+    gui_role = os.environ.get("GZ_RENDERING_REMOTE_ROLE", "auto")
+    remote_tags = (
+        "<engine>remote</engine>\n"
+        f"  <remote_endpoint>{endpoint}</remote_endpoint>\n"
+        f"  <remote_session>{session}</remote_session>\n"
+        f"  <remote_role>{gui_role}</remote_role>\n"
+        "  <frame_transport>shm</frame_transport>"
+    )
+    gui_xml = re.sub(r"<engine>[^<]*</engine>", remote_tags, gui_xml, count=1)
+    gui_xml = re.sub(
+        r"<camera_pose>[^<]+</camera_pose>",
+        (
+            f"<camera_pose>{sc['camera_pose']}</camera_pose>\n"
+            f"  <horizontal_fov>{hfov_deg:.2f}</horizontal_fov>\n"
+            "  <camera_clip><near>0.05</near><far>200</far></camera_clip>"
+        ),
+        gui_xml,
+        count=1,
+    )
+    gui_out = tmp_dir / f"{sid}_remote_{backend}_gui.config"
+    gui_out.write_text(gui_xml, encoding="utf-8")
+
+    if backend == "bevy":
+        server_cmd = [
+            str(BEVY_BIN),
+            "--protocol", "v2",
+            "--session", session,
+            "--endpoint", endpoint,
+            "--preset", "ssao",
+            "--gi", str(sc.get("bevy_gi", "on")),
+            "--bloom", str(sc.get("bevy_bloom", "off")),
+            "--exposure-ev", str(sc.get("bevy_exposure_ev", 9.7)),
+        ]
+        if sc.get("hdr"):
+            server_cmd += ["--env-map", str(sc["hdr"])]
+        if sc.get("bevy_env_intensity") is not None:
+            server_cmd += ["--ibl-intensity", str(sc["bevy_env_intensity"])]
+        if sc.get("bevy_tonemap_lut"):
+            server_cmd += ["--tonemap-lut", str(sc["bevy_tonemap_lut"])]
+    else:
+        server_cmd = [
+            str(REMOTE_OGRE2_BIN),
+            "--session", session,
+            "--endpoint", endpoint,
+        ]
+
+    # Do NOT export GZ_RENDERING_REMOTE_ROLE globally: gz-sim Sensors must
+    # default to "authoritative", while MinimalScene gets <remote_role> via gui.config.
+    env = {
+        "GZ_RENDERING_REMOTE_SESSION": session,
+        "GZ_RENDERING_REMOTE_ENDPOINT": endpoint,
+        "GZ_RENDERING_REMOTE_TRANSPORT": "shm",
+    }
+    gz_args = ["sim", "-r", "--render-engine", "remote", "--gui-config", str(gui_out), str(sdf_out)]
+    return sdf_out, gui_out, env, gz_args, server_cmd
+
+
 def prepare_blender_gz(sc: dict, tmp_dir: Path, port: int) -> tuple[Path, Path, dict[str, str], list[str]]:
     sid = sc["id"]
     session = f"gltf_showcase_blender_{sid}"
@@ -205,7 +310,7 @@ def prepare_ogre2(sc: dict, tmp_dir: Path) -> tuple[Path, Path, dict[str, str], 
     sdf_out.write_text(Path(sc["sdf"]).read_text(encoding="utf-8"), encoding="utf-8")
 
     hfov_deg = math.degrees(float(sc["hfov"]))
-    gui_xml = DEFAULT_GUI_CFG.read_text(encoding="utf-8")
+    gui_xml = find_default_gui_cfg().read_text(encoding="utf-8")
     gui_xml = gui_xml.replace("<width>1000</width>", "<width>1280</width>", 1)
     gui_xml = gui_xml.replace("<height>845</height>", "<height>780</height>", 1)
     gui_xml = re.sub(
@@ -235,13 +340,19 @@ def main() -> None:
         "engine",
         nargs="?",
         default="bevy",
-        choices=["bevy", "ogre2", "blender-gz"],
-        help="Renderer engine (default: bevy)",
+        choices=[
+            "bevy",
+            "remote-bevy", "bevy-remote", "bevy-v2",
+            "remote-ogre2", "ogre2-remote",
+            "ogre2", "blender-gz",
+        ],
+        help="Renderer engine (default: bevy; use remote-bevy or remote-ogre2 for gz-rendering-remote v2)",
     )
     ap.add_argument("--port", type=int, default=17447, help="Zenoh endpoint port (default: 17447)")
     ap.add_argument("--dry-run", action="store_true", help="Print the shell command without running it")
     args, extra = ap.parse_known_args()
 
+    engine = normalize_engine(args.engine)
     manifest = json.loads(SCENES_JSON.read_text(encoding="utf-8"))
     sc = resolve_scene_paths(resolve_scene(manifest, args.scene))
 
@@ -250,9 +361,14 @@ def main() -> None:
 
     with tempfile.TemporaryDirectory(prefix=f"gz_gltf_{sc['id']}_") as td:
         tmp_dir = Path(td)
-        if args.engine == "bevy":
+        server_cmd: list[str] | None = None
+        if engine == "bevy":
             _sdf, _gui, extra_env, gz_args = prepare_bevy(sc, tmp_dir, args.port)
-        elif args.engine == "blender-gz":
+        elif engine == "remote-bevy":
+            _sdf, _gui, extra_env, gz_args, server_cmd = prepare_remote(sc, "bevy", tmp_dir, args.port)
+        elif engine == "remote-ogre2":
+            _sdf, _gui, extra_env, gz_args, server_cmd = prepare_remote(sc, "ogre2", tmp_dir, args.port)
+        elif engine == "blender-gz":
             _sdf, _gui, extra_env, gz_args = prepare_blender_gz(sc, tmp_dir, args.port)
         else:
             _sdf, _gui, extra_env, gz_args = prepare_ogre2(sc, tmp_dir)
@@ -273,15 +389,45 @@ def main() -> None:
 
         gz_cmd = [str(GZ_RUBY), str(GZ_BIN)] if GZ_RUBY.exists() and GZ_BIN.exists() else ["gz"]
         cmd_parts = [*gz_cmd, *gz_args, *extra]
-        lines.append("exec " + " ".join(shlex.quote(p) for p in cmd_parts))
+
+        if server_cmd is not None:
+            extra_srv = shlex.split(os.environ.get("GZ_RENDERING_REMOTE_ARGS", ""))
+            srv_str = " ".join(shlex.quote(p) for p in [*server_cmd, *extra_srv])
+            lines += [
+                'SERVER_PID=""',
+                "cleanup() {",
+                '  if [ -n "${SERVER_PID}" ] && kill -0 "${SERVER_PID}" 2>/dev/null; then',
+                '    kill "${SERVER_PID}" 2>/dev/null || true',
+                '    wait "${SERVER_PID}" 2>/dev/null || true',
+                "  fi",
+                "}",
+                "trap cleanup EXIT INT TERM",
+                'if [ "${GZ_RENDERING_REMOTE_MANUAL:-0}" != "1" ]; then',
+                f"  if [ ! -x {shlex.quote(server_cmd[0])} ]; then",
+                f'    echo "Error: renderer binary not found: {server_cmd[0]}" >&2',
+                "    exit 1",
+                "  fi",
+                f"  {srv_str} &",
+                "  SERVER_PID=$!",
+                "  sleep 0.6",
+                '  if ! kill -0 "${SERVER_PID}" 2>/dev/null; then',
+                '    echo "Error: external renderer exited unexpectedly." >&2',
+                "    exit 1",
+                "  fi",
+                "fi",
+                " ".join(shlex.quote(p) for p in cmd_parts),
+            ]
+        else:
+            lines.append("exec " + " ".join(shlex.quote(p) for p in cmd_parts))
+
         shell_script = "\n".join(lines)
 
         if args.dry_run:
-            print(f"# Scene: {sc['id']} | Engine: {args.engine}")
+            print(f"# Scene: {sc['id']} | Engine: {engine}")
             print(shell_script)
             return
 
-        print(f"Launching {sc['id']} with {args.engine}...", flush=True)
+        print(f"Launching {sc['id']} with {engine}...", flush=True)
         subprocess.run(["/bin/zsh", "-c", shell_script], check=False)
 
 

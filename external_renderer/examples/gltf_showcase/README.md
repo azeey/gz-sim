@@ -1,6 +1,6 @@
 # glTF 2.0 Showcase Scenes
 
-Six self-contained glTF 2.0 / PBR showcase worlds for Gazebo (`gz-sim`) with **Bevy 0.20**, **Blender 5.0** (`blender-gz`), and **Ogre2**.
+Six self-contained glTF 2.0 / PBR showcase worlds for Gazebo (`gz-sim`) with **`remote-bevy`** / **`remote-ogre2`** (`gz-rendering-remote` Wire Protocol v2), **Bevy 0.20** (legacy v1), **Blender 5.0** (`blender-gz`), and **Ogre2**.
 
 ## Scenes
 
@@ -18,7 +18,14 @@ Six self-contained glTF 2.0 / PBR showcase worlds for Gazebo (`gz-sim`) with **B
 From `src/gz-sim/external_renderer/examples/gltf_showcase` (or via relative path from `external_renderer/`):
 
 ```bash
-# Launch any scene in Bevy 0.20 (default)
+# Launch via gz-rendering-remote Wire Protocol v2 (stock MinimalScene + Tier 1 SHM)
+# Aliases: bevy-remote, bevy-v2 -> remote-bevy; ogre2-remote -> remote-ogre2
+./run_scene.py helmet remote-bevy
+./run_scene.py chess remote-bevy
+./run_scene.py splash remote-bevy
+./run_scene.py helmet remote-ogre2
+
+# Launch any scene in legacy Protocol v1 Bevy 0.20 (default)
 ./run_scene.py helmet
 ./run_scene.py camera
 ./run_scene.py spheres
@@ -34,18 +41,24 @@ From `src/gz-sim/external_renderer/examples/gltf_showcase` (or via relative path
 ./run_scene.py helmet ogre2
 
 # Print the exact launch command without executing
-./run_scene.py splash bevy --dry-run
+./run_scene.py splash remote-bevy --dry-run
 ```
 
-You can also run any of the SDF worlds directly with `scripts/run_with_bevy.sh` or `scripts/run_with_blender.sh` from `src/gz-sim/external_renderer`:
+You can also run any of the SDF worlds directly with `scripts/run_with_remote_bevy.sh`, `scripts/run_with_remote_ogre2.sh`, `scripts/run_with_bevy.sh`, or `scripts/run_with_blender.sh` from `src/gz-sim/external_renderer`:
 
 ```bash
+# Wire Protocol v2 (gz-rendering-remote + Tier 1 SHM)
+./scripts/run_with_remote_bevy.sh examples/gltf_showcase/scenes/a_beautiful_game.sdf -r
+./scripts/run_with_remote_bevy.sh examples/gltf_showcase/scenes/blender_4_1_splash.sdf -r
+./scripts/run_with_remote_ogre2.sh examples/gltf_showcase/scenes/damaged_helmet.sdf -r
+
+# Legacy Protocol v1 (ExternalRendererGui)
 ./scripts/run_with_bevy.sh examples/gltf_showcase/scenes/a_beautiful_game.sdf -r
-./scripts/run_with_bevy.sh examples/gltf_showcase/scenes/blender_4_1_splash.sdf -r
 ./scripts/run_with_blender.sh --engine cycles examples/gltf_showcase/scenes/damaged_helmet.sdf -r
 ```
 
 ## Notes
 
 - All SDFs use portable relative `assets/...` URIs resolved via `GZ_SIM_RESOURCE_PATH`.
+- For `remote-bevy` / `remote-ogre2`, you can pass extra server flags via `GZ_RENDERING_REMOTE_ARGS="..."` (e.g. `GZ_RENDERING_REMOTE_ARGS="--quality medium --verbose"`), override the port with `--port <N>`, or run the server manually with `GZ_RENDERING_REMOTE_MANUAL=1`.
 - `blender_4_1_splash.glb` was exported from the official `blender-4.1-splash.blend` demo file with subdivision levels capped, ultra-dense furniture/plant meshes decimated while preserving instancing, and textures capped at 1024px JPEG so the scene loads quickly and stays compact in git (~44 MB).

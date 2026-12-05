@@ -48,8 +48,8 @@ use bevy::gltf::GltfAssetLabel;
 use bevy::image::{ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor};
 use bevy::light::{
     AtmosphereEnvironmentMapLight, DirectionalLight, EnvironmentMapLight,
-    GeneratedEnvironmentMapLight, NotShadowCaster, NotShadowReceiver, PointLight, RectLight,
-    ShadowFilteringMethod, Skybox, SpotLight,
+    GeneratedEnvironmentMapLight, LightProbe, NotShadowCaster, NotShadowReceiver, PointLight,
+    RectLight, ShadowFilteringMethod, Skybox, SpotLight,
 };
 use bevy::mesh::{Indices, PrimitiveTopology, VertexAttributeValues};
 use bevy::pbr::wireframe::{Wireframe, WireframeColor};
@@ -552,6 +552,18 @@ struct V2RayHitOut {
 // Configuration & Transport
 // ============================================================================
 
+/// Static rectangular LTC area light passed on CLI (e.g. extracted from legacy
+/// `warehouse_bevy.sdf` `<rect_light>` blocks by `run_with_remote_bevy.sh`).
+#[derive(Clone, Debug)]
+pub struct V2RectLightSpec {
+    pub pose: [f32; 6], // x, y, z, roll, pitch, yaw (Gazebo Z-up)
+    pub width: f32,
+    pub height: f32,
+    pub color: [f32; 3],
+    pub intensity: f32,
+    pub range: f32,
+}
+
 #[derive(Clone, Debug)]
 pub struct V2ServerConfig {
     pub session: String,
@@ -568,6 +580,7 @@ pub struct V2ServerConfig {
     pub camera_hfov: f32,
     pub max_frames: u64,
     pub verbose: bool,
+    pub rect_lights: Vec<V2RectLightSpec>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1432,7 +1445,10 @@ fn load_stl_mesh(path: &str) -> Option<Mesh> {
     let mut positions: Vec<[f32; 3]> = Vec::new();
     let mut normals: Vec<[f32; 3]> = Vec::new();
 
-    if data.len() == expected_bin_len && tri_count > 0 {
+    let is_binary_stl = tri_count > 0
+        && (data.len() == expected_bin_len
+            || (data.len() > expected_bin_len && !data.starts_with(b"solid ")));
+    if is_binary_stl {
         positions.reserve(tri_count * 3);
         normals.reserve(tri_count * 3);
         let mut off = 84usize;
@@ -1500,6 +1516,296 @@ fn load_stl_mesh(path: &str) -> Option<Mesh> {
     );
     mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
     mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
+    Some(mesh)
+}
+
+/// Lightweight pure-Rust COLLADA (`.dae`) mesh loader supporting standard Gazebo assets
+/// (`<source>/<float_array>`, `<triangles>`/`<polylist>`, `<unit meter=...>`, and `<up_axis>`).
+fn load_dae_mesh(path: &str) -> Option<Mesh> {
+    let text = fs::read_to_string(path).ok()?;
+
+    fn extract_attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+        let pat = format!("{name}=\"");
+        if let Some(i) = tag.find(&pat) {
+            let rest = &tag[i + pat.len()..];
+            if let Some(end) = rest.find('"') {
+                return Some(&rest[..end]);
+            }
+        }
+        let pat2 = format!("{name}='");
+        if let Some(i) = tag.find(&pat2) {
+            let rest = &tag[i + pat2.len()..];
+            if let Some(end) = rest.find('\'') {
+                return Some(&rest[..end]);
+            }
+        }
+        None
+    }
+
+    fn tag_blocks<'a>(hay: &'a str, tag: &str) -> Vec<(&'a str, &'a str)> {
+        let open_pat = format!("<{tag}");
+        let close_pat = format!("</{tag}>");
+        let mut out = Vec::new();
+        let mut pos = 0;
+        while let Some(rel) = hay[pos..].find(&open_pat) {
+            let start = pos + rel;
+            let after_name = start + open_pat.len();
+            if let Some(ch) = hay[after_name..].chars().next() {
+                if !ch.is_whitespace() && ch != '>' && ch != '/' {
+                    pos = after_name;
+                    continue;
+                }
+            }
+            let Some(gt) = hay[start..].find('>') else { break };
+            let open_tag = &hay[start..start + gt + 1];
+            if open_tag.ends_with("/>") {
+                pos = start + gt + 1;
+                continue;
+            }
+            let body_start = start + gt + 1;
+            let Some(cend) = hay[body_start..].find(&close_pat) else {
+                break;
+            };
+            out.push((open_tag, &hay[body_start..body_start + cend]));
+            pos = body_start + cend + close_pat.len();
+        }
+        out
+    }
+
+    // Parse unit meter scale & up_axis
+    let mut unit_scale = 1.0f32;
+    if let Some(ui) = text.find("<unit") {
+        if let Some(gt) = text[ui..].find('>') {
+            if let Some(m) = extract_attr(&text[ui..ui + gt + 1], "meter") {
+                if let Ok(v) = m.parse::<f32>() {
+                    if v > 1e-6 {
+                        unit_scale = v;
+                    }
+                }
+            }
+        }
+    }
+    let y_up = tag_blocks(&text, "up_axis")
+        .first()
+        .is_some_and(|(_, b)| b.trim().eq_ignore_ascii_case("Y_UP"));
+    let xform_pt = |p: [f32; 3]| -> [f32; 3] {
+        let s = [p[0] * unit_scale, p[1] * unit_scale, p[2] * unit_scale];
+        if y_up {
+            // COLLADA Y_UP -> Gazebo Z_UP (+90 deg around X)
+            [s[0], -s[2], s[1]]
+        } else {
+            s
+        }
+    };
+    let xform_n = |n: [f32; 3]| -> [f32; 3] {
+        let v = if y_up {
+            Vec3::new(n[0], -n[2], n[1])
+        } else {
+            Vec3::from_array(n)
+        };
+        v.normalize_or(Vec3::Z).to_array()
+    };
+
+    let mut out_pos: Vec<[f32; 3]> = Vec::new();
+    let mut out_norm: Vec<[f32; 3]> = Vec::new();
+    let mut out_uv: Vec<[f32; 2]> = Vec::new();
+    let mut has_any_norm = false;
+    let mut has_any_uv = false;
+
+    for (_, mesh_body) in tag_blocks(&text, "mesh") {
+        let mut sources: HashMap<String, Vec<f32>> = HashMap::new();
+        for (src_tag, src_body) in tag_blocks(mesh_body, "source") {
+            let Some(id) = extract_attr(src_tag, "id") else {
+                continue;
+            };
+            if let Some((_, fa_body)) = tag_blocks(src_body, "float_array").first() {
+                let vals: Vec<f32> = fa_body
+                    .split_whitespace()
+                    .filter_map(|s| s.parse::<f32>().ok())
+                    .collect();
+                sources.insert(id.to_string(), vals);
+            }
+        }
+        let mut vertices_map: HashMap<String, String> = HashMap::new();
+        for (v_tag, v_body) in tag_blocks(mesh_body, "vertices") {
+            let Some(vid) = extract_attr(v_tag, "id") else {
+                continue;
+            };
+            let mut cursor = 0usize;
+            while let Some(rel) = v_body[cursor..].find("<input") {
+                let s = cursor + rel;
+                let Some(gt) = v_body[s..].find('>') else { break };
+                let tag = &v_body[s..s + gt + 1];
+                if extract_attr(tag, "semantic") == Some("POSITION") {
+                    if let Some(src) = extract_attr(tag, "source") {
+                        vertices_map.insert(vid.to_string(), src.trim_start_matches('#').to_string());
+                    }
+                }
+                cursor = s + gt + 1;
+            }
+        }
+
+        for prim_tag_name in ["triangles", "polylist"] {
+            for (_, prim_body) in tag_blocks(mesh_body, prim_tag_name) {
+                let mut pos_src: Option<(usize, String)> = None;
+                let mut norm_src: Option<(usize, String)> = None;
+                let mut uv_src: Option<(usize, String)> = None;
+                let mut max_off = 0usize;
+
+                let mut cursor = 0usize;
+                while let Some(rel) = prim_body[cursor..].find("<input") {
+                    let s = cursor + rel;
+                    let Some(gt) = prim_body[s..].find('>') else { break };
+                    let tag = &prim_body[s..s + gt + 1];
+                    let sem = extract_attr(tag, "semantic").unwrap_or("");
+                    let off = extract_attr(tag, "offset")
+                        .and_then(|o| o.parse::<usize>().ok())
+                        .unwrap_or(0);
+                    let src = extract_attr(tag, "source")
+                        .unwrap_or("")
+                        .trim_start_matches('#')
+                        .to_string();
+                    max_off = max_off.max(off);
+                    match sem {
+                        "VERTEX" => {
+                            let resolved = vertices_map.get(&src).cloned().unwrap_or(src);
+                            pos_src = Some((off, resolved));
+                        }
+                        "POSITION" if pos_src.is_none() => {
+                            pos_src = Some((off, src));
+                        }
+                        "NORMAL" if norm_src.is_none() => {
+                            norm_src = Some((off, src));
+                        }
+                        "TEXCOORD" if uv_src.is_none() => {
+                            uv_src = Some((off, src));
+                        }
+                        _ => {}
+                    }
+                    cursor = s + gt + 1;
+                }
+                let Some((p_off, p_id)) = pos_src else {
+                    continue;
+                };
+                let Some(p_vals) = sources.get(&p_id) else {
+                    continue;
+                };
+                let n_vals = norm_src
+                    .as_ref()
+                    .and_then(|(o, id)| sources.get(id).map(|v| (*o, v)));
+                let u_vals = uv_src
+                    .as_ref()
+                    .and_then(|(o, id)| sources.get(id).map(|v| (*o, v)));
+                let stride = max_off + 1;
+
+                let p_blocks = tag_blocks(prim_body, "p");
+                let Some(&(_, p_body)) = p_blocks.first() else {
+                    continue;
+                };
+                let indices: Vec<usize> = p_body
+                    .split_whitespace()
+                    .filter_map(|s| s.parse::<usize>().ok())
+                    .collect();
+
+                let vcounts: Vec<usize> = if prim_tag_name == "polylist" {
+                    tag_blocks(prim_body, "vcount")
+                        .first()
+                        .map(|(_, vc)| {
+                            vc.split_whitespace()
+                                .filter_map(|s| s.parse::<usize>().ok())
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+
+                let fetch_v = |base: usize| -> ([f32; 3], [f32; 3], [f32; 2], bool, bool) {
+                    let pi = *indices.get(base + p_off).unwrap_or(&0);
+                    let pos = if pi * 3 + 2 < p_vals.len() {
+                        xform_pt([p_vals[pi * 3], p_vals[pi * 3 + 1], p_vals[pi * 3 + 2]])
+                    } else {
+                        [0.0, 0.0, 0.0]
+                    };
+                    let (norm, hn) = if let Some((no, nv)) = n_vals {
+                        let ni = *indices.get(base + no).unwrap_or(&0);
+                        if ni * 3 + 2 < nv.len() {
+                            (xform_n([nv[ni * 3], nv[ni * 3 + 1], nv[ni * 3 + 2]]), true)
+                        } else {
+                            ([0.0, 0.0, 1.0], false)
+                        }
+                    } else {
+                        ([0.0, 0.0, 1.0], false)
+                    };
+                    let (uv, hu) = if let Some((uo, uv_v)) = u_vals {
+                        let ui = *indices.get(base + uo).unwrap_or(&0);
+                        if ui * 2 + 1 < uv_v.len() {
+                            ([uv_v[ui * 2], 1.0 - uv_v[ui * 2 + 1]], true)
+                        } else {
+                            ([0.0, 0.0], false)
+                        }
+                    } else {
+                        ([0.0, 0.0], false)
+                    };
+                    (pos, norm, uv, hn, hu)
+                };
+
+                if vcounts.is_empty() {
+                    let mut idx = 0usize;
+                    while idx + stride * 3 <= indices.len() {
+                        for k in 0..3 {
+                            let (p, n, u, hn, hu) = fetch_v(idx + k * stride);
+                            out_pos.push(p);
+                            out_norm.push(n);
+                            out_uv.push(u);
+                            has_any_norm |= hn;
+                            has_any_uv |= hu;
+                        }
+                        idx += stride * 3;
+                    }
+                } else {
+                    let mut idx = 0usize;
+                    for vc in vcounts {
+                        if vc < 3 || idx + vc * stride > indices.len() {
+                            idx += vc * stride;
+                            continue;
+                        }
+                        let v0 = fetch_v(idx);
+                        for k in 1..(vc - 1) {
+                            let v1 = fetch_v(idx + k * stride);
+                            let v2 = fetch_v(idx + (k + 1) * stride);
+                            for (p, n, u, hn, hu) in [v0, v1, v2] {
+                                out_pos.push(p);
+                                out_norm.push(n);
+                                out_uv.push(u);
+                                has_any_norm |= hn;
+                                has_any_uv |= hu;
+                            }
+                        }
+                        idx += vc * stride;
+                    }
+                }
+            }
+        }
+    }
+
+    if out_pos.len() < 3 {
+        return None;
+    }
+    let mut mesh = Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::default(),
+    );
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, out_pos);
+    if has_any_norm {
+        mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, out_norm);
+    } else {
+        mesh.compute_flat_normals();
+    }
+    if has_any_uv {
+        mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, out_uv);
+        let _ = mesh.generate_tangents();
+    }
     Some(mesh)
 }
 
@@ -3229,9 +3535,12 @@ impl V2ServerState {
         let Some(mut ns) = self.namespaces.remove(ns_prefix) else {
             return;
         };
+        let node_ids: HashSet<u64> = ns.nodes.keys().copied().collect();
         for (_, dg) in ns.dynamic_geoms.drain() {
-            if let Ok(mut e) = commands.get_entity(dg.entity) {
-                e.despawn();
+            if dg.spec.parent_visual_id == 0 || !node_ids.contains(&dg.spec.parent_visual_id) {
+                if let Ok(mut e) = commands.get_entity(dg.entity) {
+                    e.despawn();
+                }
             }
         }
         for (_, s) in ns.sensors.drain() {
@@ -3242,13 +3551,17 @@ impl V2ServerState {
             }
         }
         for (_, l) in ns.lights.drain() {
-            if let Ok(mut e) = commands.get_entity(l.entity) {
-                e.despawn();
+            if l.spec.parent_id == 0 || !node_ids.contains(&l.spec.parent_id) {
+                if let Ok(mut e) = commands.get_entity(l.entity) {
+                    e.despawn();
+                }
             }
         }
         for (_, n) in ns.nodes.drain() {
-            if let Ok(mut e) = commands.get_entity(n.entity) {
-                e.despawn();
+            if n.spec.parent_id == 0 || !node_ids.contains(&n.spec.parent_id) {
+                if let Ok(mut e) = commands.get_entity(n.entity) {
+                    e.despawn();
+                }
             }
         }
     }
@@ -3578,11 +3891,10 @@ impl V2ServerState {
         let (target_key, target_is_default, target_intensity) = match quality.env_map_override.clone() {
             EnvMapOverride::Disabled => (None, false, quality.sky_intensity),
             EnvMapOverride::Path(p) => {
-                let inten = if prop_hdri.is_some() {
-                    quality.sky_intensity
-                } else {
-                    350.0
-                };
+                let inten = quality
+                    .ibl_intensity_override
+                    .or_else(|| prop_hdri.is_some().then_some(quality.sky_intensity))
+                    .unwrap_or(350.0);
                 (Some(p), false, inten)
             }
             EnvMapOverride::Auto | EnvMapOverride::NoDefault => {
@@ -3902,7 +4214,39 @@ impl V2ServerState {
         if n.node_id == 0 {
             return;
         }
-        self.destroy_node(ns_prefix, n.node_id, commands);
+        // Preserve any existing child entities (nodes/lights/dynamic geoms) if a parent node
+        // is re-upserted in place, so despawning the old parent never orphans/destroys children.
+        let mut preserved_children: Vec<Entity> = Vec::new();
+        let old_entity = self
+            .namespaces
+            .get_mut(ns_prefix)
+            .and_then(|ns| {
+                let old = ns.nodes.remove(&n.node_id)?;
+                for rec in ns.nodes.values() {
+                    if rec.spec.parent_id == n.node_id {
+                        preserved_children.push(rec.entity);
+                    }
+                }
+                for l in ns.lights.values() {
+                    if l.spec.parent_id == n.node_id {
+                        preserved_children.push(l.entity);
+                    }
+                }
+                for dg in ns.dynamic_geoms.values() {
+                    if dg.spec.parent_visual_id == n.node_id {
+                        preserved_children.push(dg.entity);
+                    }
+                }
+                if old.spec.entity_id != 0 {
+                    if let Some(vec) = ns.entity_to_nodes.get_mut(&old.spec.entity_id) {
+                        vec.retain(|&id| id != n.node_id);
+                        if vec.is_empty() {
+                            ns.entity_to_nodes.remove(&old.spec.entity_id);
+                        }
+                    }
+                }
+                Some(old.entity)
+            });
 
         let (lp, lr) = pose3d_to_gz_pos_rot(&n.local_pose);
         let geom_scale = primitive_geom_scale(n.geom_kind, n.geom_params);
@@ -3964,6 +4308,16 @@ impl V2ServerState {
                 ChildOf(parent_ent),
             ))
             .id();
+        for child_ent in preserved_children {
+            if let Ok(mut ec) = commands.get_entity(child_ent) {
+                ec.insert(ChildOf(node_entity));
+            }
+        }
+        if let Some(old_ent) = old_entity {
+            if let Ok(mut ec) = commands.get_entity(old_ent) {
+                ec.despawn();
+            }
+        }
 
         let mut is_gltf = false;
         let mut mesh_child: Option<Entity> = None;
@@ -4186,6 +4540,36 @@ impl V2ServerState {
                                     commands,
                                     materials,
                                 ));
+                            }
+                        }
+                        AssetKind::MeshCollada => {
+                            let mh = if let Some(c) = self.mesh_uri_cache.get(&resolved) {
+                                Some(c.clone())
+                            } else {
+                                load_dae_mesh(&resolved)
+                                    .or_else(|| {
+                                        if n.has_inline_mesh {
+                                            build_inline_mesh(&n.inline_mesh)
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .map(|m| {
+                                        let h = meshes.add(m);
+                                        self.mesh_uri_cache.insert(resolved.clone(), h.clone());
+                                        h
+                                    })
+                            };
+                            if let Some(mh) = mh {
+                                mesh_child = Some(spawn_mesh_child(
+                                    mh,
+                                    Quat::IDENTITY,
+                                    false,
+                                    commands,
+                                    materials,
+                                ));
+                            } else if self.cfg.verbose {
+                                warn!("[bevy-v2] Failed to parse COLLADA mesh '{}'", resolved);
                             }
                         }
                         _ => {
@@ -4772,7 +5156,7 @@ impl V2ServerState {
                 gz_pose_to_bevy_camera_transform(&pose),
                 visibility_mask_to_render_layers(s.visibility_mask),
             ));
-            apply_v2_camera_quality(&mut ec, quality, false, None, None);
+            apply_v2_camera_quality(&mut ec, quality, None, false, None, None);
             cam_entity = Some(ec.id());
             color_image = Some(color_h);
         }
@@ -5427,7 +5811,8 @@ impl V2ServerState {
         reply_tx: Sender<Vec<Vec<u8>>>,
         commands: &mut Commands,
         images: &mut Assets<Image>,
-        quality: &QualityState,
+        quality: &mut QualityState,
+        gi: &GiBakeState,
         transform_q: &mut Query<&mut Transform, Without<MainViewportCamera>>,
         cam_q: &mut Query<(&mut Camera, &mut Projection, &mut RenderLayers), Without<MainViewportCamera>>,
     ) {
@@ -5524,7 +5909,7 @@ impl V2ServerState {
             }
             if exp_override.is_some() || tm_override.is_some() {
                 let mut ec = commands.entity(vp.cam_entity);
-                apply_v2_camera_quality(&mut ec, quality, true, exp_override, tm_override.as_deref());
+                apply_v2_camera_quality(&mut ec, quality, Some(gi), true, exp_override, tm_override.as_deref());
             }
         } else {
             let shm_name = make_client_shm_viewport_name(
@@ -5571,8 +5956,9 @@ impl V2ServerState {
                 gz_pose_to_bevy_camera_transform(&cfg.camera_pose),
                 visibility_mask_to_render_layers(cfg.visibility_mask),
             ));
-            apply_v2_camera_quality(&mut ec, quality, true, exp_override, tm_override.as_deref());
+            apply_v2_camera_quality(&mut ec, quality, Some(gi), true, exp_override, tm_override.as_deref());
             let cam_entity = ec.id();
+            quality.dirty = true;
 
             let notify_pub = self.transport.as_ref().and_then(|tr| {
                 tr.session
@@ -6036,6 +6422,7 @@ fn make_camera_projection(
 fn apply_v2_camera_quality(
     ecmd: &mut EntityCommands,
     quality: &QualityState,
+    gi: Option<&GiBakeState>,
     is_viewport: bool,
     exposure_override: Option<f32>,
     tonemapper_override: Option<&str>,
@@ -6048,10 +6435,20 @@ fn apply_v2_camera_quality(
 
     let ibl_forced_off = quality.env_map_override == EnvMapOverride::Disabled
         || quality.ibl_intensity_override.is_some_and(|v| v <= 1e-4);
+    let gi_enabled = gi.is_some_and(|g| g.enabled);
+    let ibl_sky_scale = if !gi_enabled && quality.world_has_sky && !quality.env_map_is_default {
+        0.38
+    } else {
+        1.0
+    };
     let effective_ibl_intensity = quality
         .ibl_intensity_override
-        .unwrap_or(quality.env_map_intensity)
+        .map(|v| v * ibl_sky_scale)
+        .unwrap_or(quality.env_map_intensity * ibl_sky_scale)
         .max(0.0);
+    let ao_radius = gi
+        .map(|g| g.ambient_occlusion_radius(SSAO_RADIUS))
+        .unwrap_or(SSAO_RADIUS);
 
     let tonemapping = match tonemapper_override.map(|s| s.to_ascii_lowercase()).as_deref() {
         Some("none") => Tonemapping::None,
@@ -6094,7 +6491,7 @@ fn apply_v2_camera_quality(
                 ScreenSpaceAmbientOcclusion {
                     quality_level: quality.tier.viewport_ssao_quality(),
                     constant_object_thickness: 0.25,
-                    radius: SSAO_RADIUS,
+                    radius: ao_radius,
                 },
                 TemporalAntiAliasing::default(),
             ));
@@ -6158,7 +6555,12 @@ fn apply_v2_camera_quality(
 // Main World Systems
 // ============================================================================
 
-fn spawn_v2_anchor_camera_system(mut commands: Commands) {
+fn spawn_v2_anchor_camera_system(
+    mut commands: Commands,
+    state: Res<V2ServerState>,
+    mut quality: ResMut<QualityState>,
+    mut images: ResMut<Assets<Image>>,
+) {
     // Inactive anchor camera satisfying `quality.rs` & `sun_shadows.rs` single-camera queries
     commands.spawn((
         MainViewportCamera,
@@ -6180,6 +6582,68 @@ fn spawn_v2_anchor_camera_system(mut commands: Commands) {
         }),
         Transform::from_xyz(4.0, 3.0, 4.0).looking_at(Vec3::ZERO, Vec3::Y),
     ));
+
+    // Eagerly load CLI --env-map at startup so frame 1 already has HDRI IBL/sun/skybox
+    if let EnvMapOverride::Path(ref p) = quality.env_map_override.clone() {
+        if quality.env_map_cubemap.is_none() {
+            let resolved = resolve_asset_uri(p, &[]).unwrap_or_else(|| p.clone());
+            if let Some(env) = crate::env_map::load_environment(&resolved, 256) {
+                let ibl = images.add(env.ibl_cubemap);
+                quality.env_sky_cubemap =
+                    Some(env.sky_cubemap.map_or_else(|| ibl.clone(), |s| images.add(s)));
+                quality.env_map_cubemap = Some(ibl);
+                quality.env_sun = env.sun;
+                quality.env_sky = Some(env.sky);
+                quality.env_map_path = Some(p.clone());
+                quality.env_map_is_default = false;
+                if let Some(inten) = quality.ibl_intensity_override {
+                    quality.env_map_intensity = inten;
+                }
+                quality.env_map_dirty = true;
+                quality.dirty = true;
+                info!(
+                    "[bevy-v2] Loaded startup HDR environment '{}' (intensity={:.1})",
+                    resolved, quality.env_map_intensity
+                );
+            }
+        }
+    }
+
+    // Spawn any CLI --rect-light LTC area lights (e.g. extracted from legacy warehouse_bevy.sdf)
+    if !state.cfg.rect_lights.is_empty() {
+        let r_gz_to_bevy = Quat::from_rotation_x(-FRAC_PI_2);
+        let all_layers = all_render_layers();
+        for rl in &state.cfg.rect_lights {
+            let [px, py, pz, roll, pitch, yaw] = rl.pose;
+            let q_gz = Quat::from_rotation_z(yaw)
+                * Quat::from_rotation_y(pitch)
+                * Quat::from_rotation_x(roll);
+            let pos_bevy = r_gz_to_bevy * Vec3::new(px, py, pz);
+            let rect_tf = Transform {
+                translation: pos_bevy,
+                rotation: r_gz_to_bevy * q_gz,
+                scale: Vec3::ONE,
+            };
+            commands.spawn((
+                RectLight {
+                    color: Color::srgb(rl.color[0], rl.color[1], rl.color[2]),
+                    intensity: rl.intensity.max(1.0),
+                    range: rl.range.clamp(1.0, 200.0),
+                    width: rl.width.max(0.05),
+                    height: rl.height.max(0.05),
+                },
+                rect_tf,
+                SdfLightMeta {
+                    cast_shadows: false,
+                },
+                all_layers.clone(),
+            ));
+        }
+        info!(
+            "[bevy-v2] Spawned {} CLI LTC RectLight(s)",
+            state.cfg.rect_lights.len()
+        );
+    }
 }
 
 /// Propagates `V2VisualMeta` + `RenderLayers` + `VisualFlags` (transparency, depth_check,
@@ -6189,6 +6653,7 @@ fn spawn_v2_anchor_camera_system(mut commands: Commands) {
 pub(crate) fn sync_v2_visual_overrides_system(
     mut commands: Commands,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    gi: Res<GiBakeState>,
     parent_q: Query<&ChildOf>,
     meta_q: Query<&V2VisualMeta>,
     mut mesh_q: Query<(
@@ -6197,8 +6662,15 @@ pub(crate) fn sync_v2_visual_overrides_system(
         Option<&V2VisualMeta>,
         Option<&mut V2MeshOverrideState>,
     ), With<Mesh3d>>,
-    env_lights_q: Query<Entity, (Or<(With<EnvironmentSunLight>, With<SunSample>)>, Without<RenderLayers>)>,
+    env_lights_q: Query<
+        Entity,
+        (
+            Or<(With<EnvironmentSunLight>, With<SunSample>, With<LightProbe>)>,
+            Without<RenderLayers>,
+        ),
+    >,
     inactive_atmo_q: Query<Entity, (With<MainViewportCamera>, With<AtmosphereEnvironmentMapLight>)>,
+    mut vp_ssao_q: Query<&mut ScreenSpaceAmbientOcclusion, With<V2ViewportCamera>>,
 ) {
     // Strip AtmosphereEnvironmentMapLight from the inactive v2 anchor camera so Bevy 0.20's
     // atmosphere probe pass cannot unwrap on an empty AtmosphereTransforms buffer during idle ticks.
@@ -6208,9 +6680,16 @@ pub(crate) fn sync_v2_visual_overrides_system(
             .remove::<AtmosphereSettings>()
             .remove::<AtmosphereEnvironmentMapLight>();
     }
-    // Ensure HDR-extracted sun & sun shadow samples illuminate all 32 visibility layers
+    // Ensure HDR-extracted sun, sun shadow samples, and baked GI probes illuminate all 32 layers
     for ent in &env_lights_q {
         commands.entity(ent).insert(all_render_layers());
+    }
+    // Keep SSAO radius synced with baked GI voxel cell size on every v2 viewport camera
+    let target_ao_radius = gi.ambient_occlusion_radius(SSAO_RADIUS);
+    for mut ssao in &mut vp_ssao_q {
+        if (ssao.radius - target_ao_radius).abs() > 1e-4 {
+            ssao.radius = target_ao_radius;
+        }
     }
 
     for (ent, mat_comp, own_meta, mut ov_state) in &mut mesh_q {
@@ -6498,7 +6977,8 @@ pub(crate) fn v2_server_update_system(
             dummy_tx,
             &mut commands,
             &mut images,
-            &quality,
+            &mut quality,
+            &gi,
             &mut transform_q,
             &mut cam_q,
         );
@@ -6588,6 +7068,7 @@ pub(crate) fn v2_server_update_system(
             apply_v2_camera_quality(
                 &mut ec,
                 &quality,
+                Some(&gi),
                 true,
                 vp.exposure_override,
                 vp.tonemapper_override.as_deref(),
@@ -6600,7 +7081,7 @@ pub(crate) fn v2_server_update_system(
             if let Some(ce) = s.cam_entity {
                 if s.synced_quality_ver != q_ver {
                     let mut ec = commands.entity(ce);
-                    apply_v2_camera_quality(&mut ec, &quality, false, None, None);
+                    apply_v2_camera_quality(&mut ec, &quality, Some(&gi), false, None, None);
                     s.synced_quality_ver = q_ver;
                 }
             }
@@ -6994,7 +7475,8 @@ pub(crate) fn v2_server_update_system(
                     rpc.reply_tx,
                     &mut commands,
                     &mut images,
-                    &quality,
+                    &mut quality,
+                    &gi,
                     &mut transform_q,
                     &mut cam_q,
                 );
