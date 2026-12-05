@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import math
 import os
+import sys
 import tempfile
 import time
 from dataclasses import dataclass
@@ -120,18 +121,38 @@ class BlenderSensorManager:
         self._color = _ColorTransform()
         self._cycles_ready = False
 
-    def _ensure_cycles_metal(self, scene: bpy.types.Scene) -> None:
+    def _ensure_cycles_device(self, scene: bpy.types.Scene) -> None:
         if self._cycles_ready:
             return
         try:
-            scene.cycles.device = "GPU"
             prefs = bpy.context.preferences.addons["cycles"].preferences
-            prefs.compute_device_type = "METAL"
-            prefs.get_devices()
-            for d in prefs.devices:
-                d.use = d.type == "METAL"
+            backend_candidates = (
+                ("METAL",)
+                if sys.platform == "darwin"
+                else ("OPTIX", "CUDA", "HIP", "ONEAPI")
+            )
+            found_gpu = False
+            for dt in backend_candidates:
+                try:
+                    prefs.compute_device_type = dt
+                    prefs.get_devices()
+                except Exception:
+                    continue
+                gpu_devs = [d for d in prefs.devices if d.type == dt]
+                if gpu_devs:
+                    for d in prefs.devices:
+                        d.use = d.type == dt
+                    found_gpu = True
+                    break
+            if not found_gpu:
+                try:
+                    prefs.compute_device_type = "NONE"
+                except Exception:
+                    pass
+            scene.cycles.device = "GPU" if found_gpu else "CPU"
+            scene.cycles.denoising_use_gpu = found_gpu
         except Exception:
-            pass
+            scene.cycles.device = "CPU"
         self._cycles_ready = True
 
     def _ensure_comp_tree(self, scene: bpy.types.Scene) -> bpy.types.NodeTree:
@@ -372,7 +393,7 @@ class BlenderSensorManager:
 
                 use_cycles = bool(quality_flags & BLENDER_CYCLES)
                 if use_cycles:
-                    self._ensure_cycles_metal(scene)
+                    self._ensure_cycles_device(scene)
                     if r.engine != "CYCLES":
                         r.engine = "CYCLES"
                     target_samples = 1 if not want_rgb else self.sensor_samples

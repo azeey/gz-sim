@@ -18,8 +18,18 @@ struct ImportedSwapchainInfo
   uint32_t pixel_format = 0;  // Platform native format (e.g. 'BGRA' on macOS)
   // Platform-owned opaque handles:
   //   macOS: IOSurfaceRef (retained; release with ReleaseImportedSwapchain)
-  //   Linux (future): DMA-BUF fd cast to intptr_t
+  //   Linux: Opaque/DMA-BUF FDs in linux_fds (closed by ReleaseImportedSwapchain)
   std::array<void *, kSwapchainSlots> native_handles = {nullptr, nullptr, nullptr};
+#ifdef __linux__
+  std::array<int, kSwapchainSlots> linux_fds = {-1, -1, -1};
+  std::array<uint64_t, kSwapchainSlots> allocation_sizes = {0, 0, 0};
+  std::array<uint64_t, kSwapchainSlots> memory_offsets = {0, 0, 0};
+  uint32_t handle_type = 0;
+  uint32_t tiling = 0;
+  uint32_t stride = 0;
+  uint32_t dedicated_allocation = 1;
+  uint64_t drm_modifier = 0;
+#endif
 };
 
 // Build the deterministic OS service name for GPU surface handle exchange.

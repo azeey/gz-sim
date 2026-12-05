@@ -276,16 +276,32 @@ void ExternalViewportItem::StartSession()
 
 void ExternalViewportItem::RefreshEngineLabel()
 {
+#ifdef __APPLE__
+  constexpr const char *kBlenderVer = "Blender 5.0";
+  constexpr const char *kCyclesTag = "Cycles Metal";
+  constexpr const char *kEeveeTag = "EEVEE Metal";
+  constexpr const char *kIpcTag = "Metal IOSurface (3x)";
+#else
+  constexpr const char *kBlenderVer = "Blender";
+  constexpr const char *kCyclesTag = "Cycles";
+  constexpr const char *kEeveeTag = "EEVEE";
+  constexpr const char *kIpcTag = "Vulkan/GL ExternalMem (3x)";
+#endif
   if (IsBlender())
   {
     const bool cycles = (qualityFlags_ & gz::ext_render::kBlenderCycles) != 0;
-    engineLabel_ = cycles ? "Blender 5.0 | Cycles Metal" : "Blender 5.0 | EEVEE Metal";
-    statusText_ = engineLabel_ + " | Metal IOSurface (3x) | Zenoh SHM";
+    engineLabel_ = QString("%1 | %2").arg(kBlenderVer, cycles ? kCyclesTag : kEeveeTag);
+    statusText_ = QString("%1 | %2 | Zenoh SHM").arg(engineLabel_, kIpcTag);
+  }
+  else if (IsOgre2())
+  {
+    engineLabel_ = QString("Ogre2 (gz-rendering)");
+    statusText_ = QString("%1 | %2 | Zenoh SHM").arg(engineLabel_, kIpcTag);
   }
   else
   {
     engineLabel_ = QString("Bevy 0.20 (%1)").arg(QualityTierLabel());
-    statusText_ = engineLabel_ + " | Metal IOSurface (3x) | Zenoh SHM";
+    statusText_ = QString("%1 | %2 | Zenoh SHM").arg(engineLabel_, kIpcTag);
   }
 }
 
@@ -365,12 +381,12 @@ QSGNode *ExternalViewportItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNode
     {
       if (!textureBridge_->ImportSwapchain(window(), importedInfo_))
       {
-        gzerr << "[ExternalRendererGui] Failed to import Metal swapchain gen="
+        gzerr << "[ExternalRendererGui] Failed to import GPU swapchain gen="
               << importedInfo_.generation << std::endl;
       }
       else
       {
-        gzmsg << "[ExternalRendererGui] Imported zero-copy Metal IOSurface swapchain "
+        gzmsg << "[ExternalRendererGui] Imported zero-copy GPU swapchain "
               << importedInfo_.width << "x" << importedInfo_.height
               << " (gen=" << importedInfo_.generation << ")" << std::endl;
       }

@@ -19,12 +19,20 @@ bevy = { version = "0.20.1", default-features = false, features = [
 bytemuck = { version = "1.25.2", features = ["derive"] }
 crossbeam-channel = "0.5.17"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "hdr"] }
-wgpu = { version = "30", default-features = false, features = ["metal"] }
-wgpu-hal = { version = "30", default-features = false, features = ["metal"] }
+wgpu = { version = "30", default-features = false }
+wgpu-hal = { version = "30", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["metal"] }
+wgpu-hal = { version = "30", default-features = false, features = ["metal"] }
 objc2 = "0.6.4"
 objc2-metal = "0.3.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["vulkan"] }
+wgpu-hal = { version = "30", default-features = false, features = ["vulkan"] }
+ash = "0.38"
+libc = "0.2"
 
 [build-dependencies]
 cc = "1.5.1"

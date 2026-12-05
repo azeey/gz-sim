@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -213,7 +214,7 @@ class BlenderRendererSession:
 
         print(
             f"[gz_blender] Session '{session}' ready ({width}x{height}, "
-            f"engine={'Cycles Metal' if (self.quality_flags & BLENDER_CYCLES) else 'EEVEE Metal'}, "
+            f"engine={'Cycles' if (self.quality_flags & BLENDER_CYCLES) else 'EEVEE'}, "
             f"flags=0x{self.quality_flags:02x})",
             flush=True,
         )
@@ -560,33 +561,52 @@ class BlenderRendererSession:
         scene.render.image_settings.color_mode = "RGBA"
         scene.render.film_transparent = False
 
-        # Enable Apple Silicon Metal GPU device for Cycles (disable CPU to avoid slow tile tail)
+        # Configure Cycles GPU compute device (Metal on macOS, OPTIX/CUDA/HIP/ONEAPI on Linux)
         try:
             prefs = bpy.context.preferences.addons["cycles"].preferences
-            prefs.compute_device_type = "METAL"
-            prefs.get_devices()
-            found_metal = False
-            for d in prefs.devices:
-                if d.type == "METAL":
-                    d.use = True
-                    found_metal = True
-                else:
-                    d.use = False
-            scene.cycles.device = "GPU" if found_metal else "CPU"
+            backend_candidates = (
+                ("METAL",)
+                if sys.platform == "darwin"
+                else ("OPTIX", "CUDA", "HIP", "ONEAPI")
+            )
+            chosen_backend = "NONE"
+            found_gpu = False
+            for dt in backend_candidates:
+                try:
+                    prefs.compute_device_type = dt
+                    prefs.get_devices()
+                except Exception:
+                    continue
+                gpu_devs = [d for d in prefs.devices if d.type == dt]
+                if gpu_devs:
+                    for d in prefs.devices:
+                        d.use = d.type == dt
+                    chosen_backend = dt
+                    found_gpu = True
+                    break
+            if not found_gpu:
+                try:
+                    prefs.compute_device_type = "NONE"
+                    prefs.get_devices()
+                except Exception:
+                    pass
+            scene.cycles.device = "GPU" if found_gpu else "CPU"
+            scene.cycles.denoising_use_gpu = found_gpu
             print(
                 f"[gz_blender] Cycles compute device: {scene.cycles.device} "
-                f"(devices={[(d.name, d.type, d.use) for d in prefs.devices]})",
+                f"(backend={chosen_backend}, devices={[(d.name, d.type, d.use) for d in prefs.devices]})",
                 flush=True,
             )
         except Exception as exc:
-            print(f"[gz_blender] Warning configuring Cycles Metal GPU: {exc}", flush=True)
+            scene.cycles.device = "CPU"
+            scene.cycles.denoising_use_gpu = False
+            print(f"[gz_blender] Warning configuring Cycles GPU (using CPU): {exc}", flush=True)
 
         # Cycles photorealism settings
         scene.cycles.use_adaptive_sampling = True
         scene.cycles.adaptive_threshold = 0.02
         scene.cycles.denoiser = "OPENIMAGEDENOISE"
         scene.cycles.denoising_input_passes = "RGB_ALBEDO_NORMAL"
-        scene.cycles.denoising_use_gpu = True
         scene.cycles.sample_clamp_indirect = 10.0
 
         # EEVEE 5.0 photorealism settings

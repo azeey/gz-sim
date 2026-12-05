@@ -23,10 +23,19 @@ if [[ -z "${BLENDER_BIN}" ]]; then
     BLENDER_BIN="/Applications/Blender.app/Contents/MacOS/Blender"
   elif command -v blender >/dev/null 2>&1; then
     BLENDER_BIN="$(command -v blender)"
+  elif [[ -x "${HOME}/Downloads/blender-5.3.0-linux-x64/blender" ]]; then
+    BLENDER_BIN="${HOME}/Downloads/blender-5.3.0-linux-x64/blender"
   else
-    echo "[gz_blender_renderer] Could not locate Blender executable. Set GZ_BLENDER_BIN." >&2
-    exit 1
+    for cand in "${HOME}/Downloads"/blender-*/blender; do
+      if [[ -x "${cand}" ]]; then
+        BLENDER_BIN="${cand}"
+      fi
+    done
   fi
+fi
+if [[ -z "${BLENDER_BIN}" ]]; then
+  echo "[gz_blender_renderer] Could not locate Blender executable. Set GZ_BLENDER_BIN." >&2
+  exit 1
 fi
 
 # Check whether --show-blender was requested (omit --background when showing Blender GUI)

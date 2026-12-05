@@ -166,14 +166,21 @@ class ZenohNode
     z_owned_publisher_t handle{};
   };
 
-  std::shared_ptr<Publisher> DeclarePublisher(const std::string &key_expr)
+  std::shared_ptr<Publisher> DeclarePublisher(const std::string &key_expr,
+                                              bool block_on_congestion = false)
   {
     if (!open_) return nullptr;
     auto pub = std::make_shared<Publisher>();
     pub->node_ = this;
     z_view_keyexpr_t ke;
     z_view_keyexpr_from_str(&ke, key_expr.c_str());
-    if (z_declare_publisher(z_loan(session_), &pub->handle, z_loan(ke), nullptr) < 0)
+    z_publisher_options_t opts;
+    z_publisher_options_default(&opts);
+    if (block_on_congestion)
+    {
+      opts.congestion_control = Z_CONGESTION_CONTROL_BLOCK;
+    }
+    if (z_declare_publisher(z_loan(session_), &pub->handle, z_loan(ke), &opts) < 0)
     {
       std::cerr << "[ExtRender/Zenoh] Failed to declare publisher on " << key_expr << std::endl;
       return nullptr;

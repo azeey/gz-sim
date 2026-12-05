@@ -144,6 +144,12 @@ Rectangle {
                      + viewport.viewportWidth + "x" + viewport.viewportHeight
                      + " | " + viewport.entityCount + " vis"
             }
+            if (viewport.isOgre2) {
+              return "Ogre2 | " + viewport.fps.toFixed(0) + " FPS | "
+                     + viewport.renderMs.toFixed(1) + " ms | "
+                     + viewport.viewportWidth + "x" + viewport.viewportHeight
+                     + " | " + viewport.entityCount + " vis"
+            }
             return viewport.qualityTierLabel + " | " + viewport.fps.toFixed(0) + " FPS | "
                    + viewport.renderMs.toFixed(1) + " ms | "
                    + viewport.viewportWidth + "x" + viewport.viewportHeight
@@ -168,8 +174,10 @@ Rectangle {
           font.pixelSize: 10
           renderType: Text.NativeRendering
           text: viewport.isBlender
-                ? "Blender 5.0 Metal IOSurface (3x) + Zenoh SHM  |  LMB: Orbit  RMB/Shift: Pan  Wheel: Zoom"
-                : "Metal IOSurface (3x) + Zenoh SHM  |  LMB: Orbit  RMB/Shift: Pan  Wheel: Zoom"
+                ? "Blender GPU (3x) + Zenoh SHM  |  LMB: Orbit  RMB/Shift: Pan  Wheel: Zoom"
+                : viewport.isOgre2
+                ? "Ogre2 External GPU (3x) + Zenoh SHM  |  LMB: Orbit  RMB/Shift: Pan  Wheel: Zoom"
+                : "Zero-copy GPU (3x) + Zenoh SHM  |  LMB: Orbit  RMB/Shift: Pan  Wheel: Zoom"
         }
 
         // --- Blender 5.0 Photorealism Controls ---
@@ -261,9 +269,39 @@ Rectangle {
           }
         }
 
+        // --- Ogre2 (gz-rendering) Controls ---
+        ColumnLayout {
+          visible: viewport.isOgre2
+          spacing: 6
+
+          RowLayout {
+            spacing: 5
+            HudChip {
+              label: "Shadows"
+              checkable: true
+              checked: (viewport.qualityFlags & 1) !== 0
+              onClicked: viewport.toggleQualityFlag(1)
+            }
+            HudChip {
+              label: "Reset Cam"
+              accent: true
+              onClicked: viewport.resetCamera()
+            }
+            HudChip {
+              label: "Screenshot"
+              accent: true
+              onClicked: {
+                viewport.saveScreenshot()
+                root.toastText = "Saved PNG screenshot to working directory"
+                toastTimer.restart()
+              }
+            }
+          }
+        }
+
         // --- Bevy 0.20 Controls ---
         ColumnLayout {
-          visible: !viewport.isBlender
+          visible: !viewport.isBlender && !viewport.isOgre2
           spacing: 6
 
           RowLayout {

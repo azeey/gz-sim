@@ -6,6 +6,7 @@ import ctypes
 import math
 import os
 import struct
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -527,15 +528,20 @@ def _find_bridge_lib() -> Path:
     if env and Path(env).exists():
         return Path(env)
     here = Path(__file__).resolve().parent
+    lib_name = (
+        "libgz_blender_bridge.dylib"
+        if sys.platform == "darwin"
+        else "libgz_blender_bridge.so"
+    )
     candidates = [
-        here.parent / "build" / "libgz_blender_bridge.dylib",
-        here / "libgz_blender_bridge.dylib",
+        here.parent / "build" / lib_name,
+        here / lib_name,
     ]
     for c in candidates:
         if c.exists():
             return c
     raise FileNotFoundError(
-        f"Could not locate libgz_blender_bridge.dylib (checked {[str(c) for c in candidates]})"
+        f"Could not locate {lib_name} (checked {[str(c) for c in candidates]})"
     )
 
 

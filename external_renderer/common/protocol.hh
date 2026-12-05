@@ -83,6 +83,7 @@ enum class RendererBackend : uint8_t
 {
   Bevy = 0,
   Blender = 1,
+  Ogre2 = 2,
 };
 
 enum class InputKind : uint8_t
@@ -143,6 +144,13 @@ enum BlenderQualityFlags : uint32_t
   kBlenderShadows = 1u << 5,      // Physical soft shadows
   kBlenderHighQuality = 1u << 6,  // High-sample photoreal refinement budget
   kBlenderDefault = kBlenderIbl | kBlenderRtGi | kBlenderDenoise | kBlenderAgx | kBlenderShadows,
+};
+
+// Bitmask flags for Ogre2 (gz-rendering) viewport toggles
+enum Ogre2QualityFlags : uint32_t
+{
+  kOgre2Shadows = 1u << 0,   // Directional/spot/point shadow casting
+  kOgre2Default = kOgre2Shadows,
 };
 
 // Bitmask flags carried in WorldConfigWire::flags
@@ -329,7 +337,7 @@ struct FrameReadyWire
   float fps = 0.0f;
   uint32_t entity_count = 0;
   uint32_t quality_flags = 0;
-  uint8_t backend = 0;       // RendererBackend (0 = Bevy, 1 = Blender)
+  uint8_t backend = 0;       // RendererBackend (0 = Bevy, 1 = Blender, 2 = Ogre2)
   uint8_t refining = 0;      // 1 while progressive refinement is still running
   uint16_t sample_count = 0; // Active render sample count (TAA / Cycles spp)
 };

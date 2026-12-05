@@ -2973,11 +2973,13 @@ dependencies = [
 name = "gz_bevy_renderer"
 version = "0.1.0"
 dependencies = [
+ "ash",
  "bevy",
  "bytemuck",
  "cc",
  "crossbeam-channel",
  "image",
+ "libc",
  "objc2 0.6.4",
  "objc2-metal 0.3.2",
  "wgpu",

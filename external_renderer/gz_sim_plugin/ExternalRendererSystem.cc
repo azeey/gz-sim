@@ -171,7 +171,7 @@ class ExternalRendererSystemPrivate
   std::shared_ptr<ext_render::ZenohNode::Publisher> sensorTrigPub;
   transport::Node gzNode;
 
-  std::atomic<bool> snapshotRequested{true};
+  std::atomic<bool> snapshotRequested{false};
   std::atomic<bool> rendererConnected{false};
   bool initialConnectWaitDone{false};
   bool syncSensors{false};
@@ -1877,8 +1877,8 @@ void ExternalRendererSystem::Configure(const Entity & /*_entity*/,
   }
 
   const std::string prefix = "gz_ext/" + this->dataPtr->sessionName;
-  this->dataPtr->scenePub = this->dataPtr->zenoh.DeclarePublisher(prefix + "/scene/events");
-  this->dataPtr->sensorTrigPub = this->dataPtr->zenoh.DeclarePublisher(prefix + "/sensor/trigger");
+  this->dataPtr->scenePub = this->dataPtr->zenoh.DeclarePublisher(prefix + "/scene/events", true);
+  this->dataPtr->sensorTrigPub = this->dataPtr->zenoh.DeclarePublisher(prefix + "/sensor/trigger", true);
   this->dataPtr->zenoh.DeclareSubscriber(
       prefix + "/scene/snapshot_req",
       [this](const uint8_t *, size_t, bool) {

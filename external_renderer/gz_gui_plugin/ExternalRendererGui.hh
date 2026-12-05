@@ -37,6 +37,7 @@ class ExternalViewportItem : public QQuickItem
   Q_PROPERTY(bool connected READ Connected NOTIFY StatsChanged)
   Q_PROPERTY(int backend READ Backend NOTIFY StatsChanged)
   Q_PROPERTY(bool isBlender READ IsBlender NOTIFY StatsChanged)
+  Q_PROPERTY(bool isOgre2 READ IsOgre2 NOTIFY StatsChanged)
   Q_PROPERTY(bool refining READ Refining NOTIFY StatsChanged)
   Q_PROPERTY(int sampleCount READ SampleCount NOTIFY StatsChanged)
   Q_PROPERTY(QString engineLabel READ EngineLabel NOTIFY StatsChanged)
@@ -79,6 +80,10 @@ class ExternalViewportItem : public QQuickItem
   bool IsBlender() const
   {
     return backend_ == static_cast<uint8_t>(gz::ext_render::RendererBackend::Blender);
+  }
+  bool IsOgre2() const
+  {
+    return backend_ == static_cast<uint8_t>(gz::ext_render::RendererBackend::Ogre2);
   }
   bool Refining() const { return refining_; }
   int SampleCount() const { return static_cast<int>(sampleCount_); }

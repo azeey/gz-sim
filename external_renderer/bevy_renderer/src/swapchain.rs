@@ -1,4 +1,6 @@
-use std::ffi::{CString, c_char, c_void};
+use std::ffi::{CString, c_char};
+#[cfg(target_os = "macos")]
+use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -45,9 +47,36 @@ unsafe extern "C" {
     fn macos_swapchain_server_stop(srv: *mut MacosSwapchainServer);
 }
 
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct LinuxSwapchainServer {
+    _private: [u8; 0],
+}
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    fn linux_swapchain_server_start(service_name: *const c_char) -> *mut LinuxSwapchainServer;
+    fn linux_swapchain_set_slots(
+        srv: *mut LinuxSwapchainServer,
+        generation: u32,
+        width: u32,
+        height: u32,
+        pixel_format: u32,
+        tiling: u32,
+        stride: u32,
+        dedicated_allocation: u32,
+        fds: *const i32,
+        allocation_sizes: *const u64,
+        memory_offsets: *const u64,
+    ) -> bool;
+    fn linux_swapchain_server_stop(srv: *mut LinuxSwapchainServer);
+}
+
 struct PlatformServerHandle {
     #[cfg(target_os = "macos")]
     raw: *mut MacosSwapchainServer,
+    #[cfg(target_os = "linux")]
+    raw: *mut LinuxSwapchainServer,
 }
 
 unsafe impl Send for PlatformServerHandle {}
@@ -58,6 +87,11 @@ impl Drop for PlatformServerHandle {
         #[cfg(target_os = "macos")]
         if !self.raw.is_null() {
             unsafe { macos_swapchain_server_stop(self.raw) };
+            self.raw = std::ptr::null_mut();
+        }
+        #[cfg(target_os = "linux")]
+        if !self.raw.is_null() {
+            unsafe { linux_swapchain_server_stop(self.raw) };
             self.raw = std::ptr::null_mut();
         }
     }
@@ -76,6 +110,8 @@ pub struct SwapchainSharedState {
     pub pending_screenshot: Mutex<Option<PathBuf>>,
     pub fps_tracker: Mutex<FpsTracker>,
     pub last_saved_screenshot_frame: AtomicU64,
+    #[cfg(target_os = "linux")]
+    pub linux_slot_textures: Mutex<Vec<wgpu::Texture>>,
 }
 
 pub struct FpsTracker {
@@ -108,9 +144,23 @@ impl SwapchainSharedState {
             srv
         };
 
+        #[cfg(target_os = "linux")]
+        let raw = {
+            let c_name = CString::new(service_name).expect("valid C service name");
+            let srv = unsafe { linux_swapchain_server_start(c_name.as_ptr()) };
+            if srv.is_null() {
+                warn!("Failed to start Linux AF_UNIX swapchain server on @{service_name}");
+            } else {
+                info!("Started Linux Vulkan external-memory IPC server on '@{service_name}'");
+            }
+            srv
+        };
+
         Self {
             platform_server: PlatformServerHandle {
                 #[cfg(target_os = "macos")]
+                raw,
+                #[cfg(target_os = "linux")]
                 raw,
             },
             frame_pub,
@@ -123,6 +173,8 @@ impl SwapchainSharedState {
             pending_screenshot: Mutex::new(None),
             fps_tracker: Mutex::new(FpsTracker::default()),
             last_saved_screenshot_frame: AtomicU64::new(0),
+            #[cfg(target_os = "linux")]
+            linux_slot_textures: Mutex::new(Vec::new()),
         }
     }
 
@@ -149,6 +201,7 @@ impl SwapchainSharedState {
         0
     }
 
+    #[cfg(target_os = "macos")]
     pub fn save_slot_png(&self, slot: u32, path: &PathBuf) -> bool {
         #[cfg(target_os = "macos")]
         {
@@ -349,7 +402,282 @@ impl ExternalSwapchain {
             true
         }
 
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
+        {
+            use ash::vk;
+
+            if self.shared.platform_server.raw.is_null() {
+                error!("Linux swapchain IPC server is not running!");
+                return false;
+            }
+
+            let wgpu_dev = render_device.wgpu_device();
+            let hal_guard = unsafe { wgpu_dev.as_hal::<wgpu_hal::api::Vulkan>() };
+            let Some(hal_dev) = hal_guard else {
+                error!("RenderDevice is not backed by Vulkan!");
+                return false;
+            };
+
+            let ext_fd_name = ash::khr::external_memory_fd::NAME;
+            if !hal_dev.enabled_device_extensions().contains(&ext_fd_name) {
+                error!("Vulkan device does not have VK_KHR_external_memory_fd enabled!");
+                return false;
+            }
+
+            let raw_dev = hal_dev.raw_device();
+            let raw_inst = hal_dev.shared_instance().raw_instance();
+            let phys_dev = hal_dev.raw_physical_device();
+            let ext_mem_fd = ash::khr::external_memory_fd::Device::new(raw_inst, raw_dev);
+            let mem_props = unsafe { raw_inst.get_physical_device_memory_properties(phys_dev) };
+
+            let mut fds: [i32; SWAPCHAIN_SLOTS] = [-1; SWAPCHAIN_SLOTS];
+            let mut alloc_sizes: [u64; SWAPCHAIN_SLOTS] = [0; SWAPCHAIN_SLOTS];
+            let mem_offsets: [u64; SWAPCHAIN_SLOTS] = [0; SWAPCHAIN_SLOTS];
+            let mut new_slots = Vec::with_capacity(SWAPCHAIN_SLOTS);
+            let mut shared_textures = Vec::with_capacity(SWAPCHAIN_SLOTS);
+
+            let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+            let vk_format = vk::Format::R8G8B8A8_SRGB;
+            let hal_uses = wgpu::TextureUses::COLOR_TARGET
+                | wgpu::TextureUses::RESOURCE
+                | wgpu::TextureUses::COPY_SRC
+                | wgpu::TextureUses::COPY_DST;
+
+            for idx in 0..SWAPCHAIN_SLOTS {
+                let mut ext_img_info = vk::ExternalMemoryImageCreateInfo::default()
+                    .handle_types(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
+                let img_info = vk::ImageCreateInfo::default()
+                    .push_next(&mut ext_img_info)
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .format(vk_format)
+                    .extent(vk::Extent3D {
+                        width: w,
+                        height: h,
+                        depth: 1,
+                    })
+                    .mip_levels(1)
+                    .array_layers(1)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .tiling(vk::ImageTiling::OPTIMAL)
+                    .usage(
+                        vk::ImageUsageFlags::COLOR_ATTACHMENT
+                            | vk::ImageUsageFlags::SAMPLED
+                            | vk::ImageUsageFlags::TRANSFER_SRC
+                            | vk::ImageUsageFlags::TRANSFER_DST,
+                    )
+                    .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                    .initial_layout(vk::ImageLayout::UNDEFINED);
+
+                let vk_image = match unsafe { raw_dev.create_image(&img_info, None) } {
+                    Ok(img) => img,
+                    Err(e) => {
+                        error!("vkCreateImage failed for slot {idx}: {e:?}");
+                        for &fd in &fds[..idx] {
+                            if fd >= 0 {
+                                unsafe { libc::close(fd) };
+                            }
+                        }
+                        return false;
+                    }
+                };
+
+                let mem_reqs = unsafe { raw_dev.get_image_memory_requirements(vk_image) };
+                let mem_type_idx = (0..mem_props.memory_type_count)
+                    .find(|&m| {
+                        (mem_reqs.memory_type_bits & (1u32 << m)) != 0
+                            && mem_props.memory_types[m as usize]
+                                .property_flags
+                                .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+                    })
+                    .or_else(|| {
+                        (0..mem_props.memory_type_count)
+                            .find(|&m| (mem_reqs.memory_type_bits & (1u32 << m)) != 0)
+                    });
+
+                let Some(mem_type_idx) = mem_type_idx else {
+                    error!("No compatible Vulkan memory type for slot {idx}");
+                    unsafe { raw_dev.destroy_image(vk_image, None) };
+                    for &fd in &fds[..idx] {
+                        if fd >= 0 {
+                            unsafe { libc::close(fd) };
+                        }
+                    }
+                    return false;
+                };
+
+                let mut export_info = vk::ExportMemoryAllocateInfo::default()
+                    .handle_types(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
+                let mut dedicated_info = vk::MemoryDedicatedAllocateInfo::default().image(vk_image);
+                let alloc_info = vk::MemoryAllocateInfo::default()
+                    .push_next(&mut export_info)
+                    .push_next(&mut dedicated_info)
+                    .allocation_size(mem_reqs.size)
+                    .memory_type_index(mem_type_idx);
+
+                let vk_mem = match unsafe { raw_dev.allocate_memory(&alloc_info, None) } {
+                    Ok(m) => m,
+                    Err(e) => {
+                        error!("vkAllocateMemory failed for slot {idx}: {e:?}");
+                        unsafe { raw_dev.destroy_image(vk_image, None) };
+                        for &fd in &fds[..idx] {
+                            if fd >= 0 {
+                                unsafe { libc::close(fd) };
+                            }
+                        }
+                        return false;
+                    }
+                };
+
+                if let Err(e) = unsafe { raw_dev.bind_image_memory(vk_image, vk_mem, 0) } {
+                    error!("vkBindImageMemory failed for slot {idx}: {e:?}");
+                    unsafe {
+                        raw_dev.destroy_image(vk_image, None);
+                        raw_dev.free_memory(vk_mem, None);
+                    }
+                    for &fd in &fds[..idx] {
+                        if fd >= 0 {
+                            unsafe { libc::close(fd) };
+                        }
+                    }
+                    return false;
+                }
+
+                let fd_info = vk::MemoryGetFdInfoKHR::default()
+                    .memory(vk_mem)
+                    .handle_type(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
+                let fd = match unsafe { ext_mem_fd.get_memory_fd(&fd_info) } {
+                    Ok(fd) => fd,
+                    Err(e) => {
+                        error!("vkGetMemoryFdKHR failed for slot {idx}: {e:?}");
+                        unsafe {
+                            raw_dev.destroy_image(vk_image, None);
+                            raw_dev.free_memory(vk_mem, None);
+                        }
+                        for &fd in &fds[..idx] {
+                            if fd >= 0 {
+                                unsafe { libc::close(fd) };
+                            }
+                        }
+                        return false;
+                    }
+                };
+                fds[idx] = fd;
+                alloc_sizes[idx] = mem_reqs.size;
+
+                let label = match idx {
+                    0 => "gz_ext_vk_slot_0",
+                    1 => "gz_ext_vk_slot_1",
+                    _ => "gz_ext_vk_slot_2",
+                };
+
+                let hal_desc = wgpu_hal::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: hal_uses,
+                    memory_flags: wgpu_hal::MemoryFlags::empty(),
+                    view_formats: Vec::new(),
+                };
+
+                let hal_tex = unsafe {
+                    hal_dev.texture_from_raw(
+                        vk_image,
+                        &hal_desc,
+                        None,
+                        wgpu_hal::vulkan::TextureMemory::Dedicated(vk_mem),
+                    )
+                };
+
+                let desc = wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::TEXTURE_BINDING
+                        | wgpu::TextureUsages::COPY_SRC,
+                    view_formats: &[],
+                };
+
+                let wgpu_tex = unsafe {
+                    wgpu_dev.create_texture_from_hal::<wgpu_hal::api::Vulkan>(
+                        hal_tex,
+                        &desc,
+                        wgpu::TextureUses::UNINITIALIZED,
+                    )
+                };
+                let wgpu_view = wgpu_tex.create_view(&wgpu::TextureViewDescriptor::default());
+                let manual_view = ManualTextureView {
+                    texture_view: TextureView::from(wgpu_view),
+                    size: UVec2::new(w, h),
+                    view_format: format,
+                };
+                shared_textures.push(wgpu_tex.clone());
+                new_slots.push(SwapchainSlot {
+                    _wgpu_texture: wgpu_tex,
+                    manual_view,
+                });
+            }
+
+            let ok = unsafe {
+                linux_swapchain_set_slots(
+                    self.shared.platform_server.raw,
+                    next_gen,
+                    w,
+                    h,
+                    0x34324152u32, // 'RA24' / RGBA8 tag
+                    1,             // GZ_LINUX_TILING_OPTIMAL
+                    0,
+                    1, // dedicated_allocation
+                    fds.as_ptr(),
+                    alloc_sizes.as_ptr(),
+                    mem_offsets.as_ptr(),
+                )
+            };
+            for &fd in &fds {
+                if fd >= 0 {
+                    unsafe { libc::close(fd) };
+                }
+            }
+            if !ok {
+                error!("linux_swapchain_set_slots({w}x{h}, gen={next_gen}) failed");
+                return false;
+            }
+
+            if let Ok(mut guard) = self.shared.linux_slot_textures.lock() {
+                *guard = shared_textures;
+            }
+            self.slots = new_slots;
+            self.width = w;
+            self.height = h;
+            self.generation = next_gen;
+            self.shared
+                .current_generation
+                .store(next_gen, Ordering::Release);
+            self.shared.qt_active_slot.store(u32::MAX, Ordering::Release);
+            self.shared
+                .latest_ready_slot
+                .store(u32::MAX, Ordering::Release);
+            info!(
+                "Allocated triple-buffered Vulkan external-memory swapchain {w}x{h} (gen={next_gen})"
+            );
+            true
+        }
+
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
             let _ = (render_device, w, h, next_gen);
             false
@@ -485,14 +813,29 @@ fn finish_and_publish_frame_system(
     let shared = &frame.shared;
     shared.latest_ready_slot.store(frame.slot, Ordering::Release);
 
-    // Check pending lossless screenshot directly from the completed IOSurface!
+    // Check pending lossless screenshot directly from the completed swapchain slot!
     let screenshot_path = shared
         .pending_screenshot
         .lock()
         .ok()
         .and_then(|mut g| g.take());
     if let Some(path) = screenshot_path {
-        if shared.save_slot_png(frame.slot, &path) {
+        #[cfg(target_os = "macos")]
+        let saved_ok = shared.save_slot_png(frame.slot, &path);
+        #[cfg(target_os = "linux")]
+        let saved_ok = save_slot_png_linux(
+            &render_device,
+            &render_queue,
+            shared,
+            frame.slot,
+            frame.width,
+            frame.height,
+            &path,
+        );
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let saved_ok = false;
+
+        if saved_ok {
             shared
                 .last_saved_screenshot_frame
                 .store(frame.frame_id, Ordering::Release);
@@ -528,5 +871,109 @@ fn finish_and_publish_frame_system(
         let pkt = encode_packet(MSG_FRAME_READY, 1, &wire);
         // Tiny 56-byte control packet: raw bytes avoids SHM fragmentation overhead
         pub_handle.publish(&pkt, false);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn save_slot_png_linux(
+    render_device: &RenderDevice,
+    render_queue: &RenderQueue,
+    shared: &SwapchainSharedState,
+    slot: u32,
+    width: u32,
+    height: u32,
+    path: &PathBuf,
+) -> bool {
+    let tex_opt = shared
+        .linux_slot_textures
+        .lock()
+        .ok()
+        .and_then(|g| g.get(slot as usize).cloned());
+    let Some(tex) = tex_opt else {
+        return false;
+    };
+    if width == 0 || height == 0 {
+        return false;
+    }
+
+    let unpadded_row = (width as usize) * 4;
+    let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
+    let padded_row = unpadded_row.div_ceil(align) * align;
+    let buf_size = (padded_row as u64) * (height as u64);
+
+    let wgpu_dev = render_device.wgpu_device();
+    let staging = wgpu_dev.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("gz_ext_screenshot_staging"),
+        size: buf_size,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+
+    let mut encoder = wgpu_dev.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("gz_ext_screenshot_copy"),
+    });
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture: &tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &staging,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded_row as u32),
+                rows_per_image: Some(height),
+            },
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+    render_queue.submit(std::iter::once(encoder.finish()));
+
+    let slice = staging.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |res| {
+        let _ = tx.send(res);
+    });
+    let _ = render_device.poll(wgpu::PollType::Wait {
+        submission_index: None,
+        timeout: Some(std::time::Duration::from_millis(2000)),
+    });
+    if rx.recv().ok().and_then(|r| r.ok()).is_none() {
+        return false;
+    }
+
+    let Ok(mapped) = slice.get_mapped_range() else {
+        return false;
+    };
+    let mut rgba = vec![0u8; unpadded_row * (height as usize)];
+    for y in 0..(height as usize) {
+        let src = &mapped[y * padded_row..y * padded_row + unpadded_row];
+        let dst = &mut rgba[y * unpadded_row..y * unpadded_row + unpadded_row];
+        dst.copy_from_slice(src);
+        for px in dst.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+    }
+    drop(mapped);
+    staging.unmap();
+
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    match image::save_buffer(path, &rgba, width, height, image::ColorType::Rgba8) {
+        Ok(()) => {
+            info!("Saved screenshot ({width}x{height}) to {}", path.display());
+            true
+        }
+        Err(e) => {
+            error!("Failed to save screenshot {}: {e}", path.display());
+            false
+        }
     }
 }
