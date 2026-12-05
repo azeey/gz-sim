@@ -564,7 +564,7 @@ pub struct V2RectLightSpec {
     pub range: f32,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct V2ServerConfig {
     pub session: String,
     pub endpoint: String,
@@ -3396,6 +3396,7 @@ pub struct V2ServerState {
     rt_gpu: V2RaytraceGpuState,
     deferred_sensor_batches: VecDeque<DeferredSensorBatch>,
     consecutive_flush_ticks: u32,
+    env_warmup_ticks: u32,
     quality_sync_ver: u64,
     next_viewport_tick: Instant,
     last_gc_check: Instant,
@@ -3437,6 +3438,7 @@ impl V2ServerState {
             rt_gpu: V2RaytraceGpuState::default(),
             deferred_sensor_batches: VecDeque::new(),
             consecutive_flush_ticks: 0,
+            env_warmup_ticks: 6,
             quality_sync_ver: 1,
             next_viewport_tick: Instant::now(),
             last_gc_check: Instant::now(),
@@ -3926,7 +3928,7 @@ impl V2ServerState {
             quality.env_sun = None;
             quality.env_sky = None;
             if target_is_default {
-                let studio = crate::env_map::synthesize_studio_environment(amb_arr, bg_arr, 64);
+                let studio = crate::env_map::synthesize_studio_environment(amb_arr, bg_arr, 128);
                 quality.env_map_cubemap = Some(images.add(studio));
             } else if let Some(env) = target_key
                 .as_deref()
@@ -3940,6 +3942,7 @@ impl V2ServerState {
                 quality.env_sky = Some(env.sky);
             }
             quality.env_map_dirty = true;
+            self.env_warmup_ticks = self.env_warmup_ticks.max(4);
         }
         quality.env_map_intensity = target_intensity;
         quality.dirty = true;
@@ -3985,7 +3988,24 @@ impl V2ServerState {
             cs.last_epoch = batch.world_epoch;
         }
 
-        let ns_prefix = if !batch.namespace_prefix.is_empty() {
+        // Guard: if an authoritative server owns "world", any late batch from an
+        // early Standalone client that still addresses "world" is rerouted to its
+        // demoted gui/<cid> namespace and filtered to GUI-only overlays so it can
+        // never duplicate world geometry/lights or overwrite world sky/IBL config.
+        let is_demoted_world_client = self.authoritative_present
+            && batch.client_id != 0
+            && batch.client_id != self.authoritative_client_id
+            && (batch.namespace_prefix.is_empty() || batch.namespace_prefix == "world");
+        let ns_prefix = if self.authoritative_present
+            && batch.client_id != 0
+            && batch.client_id != self.authoritative_client_id
+        {
+            self.clients
+                .get(&batch.client_id)
+                .map(|c| c.namespace_prefix.clone())
+                .filter(|p| !p.is_empty() && p != "world")
+                .unwrap_or_else(|| format!("gui/{}", batch.client_id))
+        } else if !batch.namespace_prefix.is_empty() {
             batch.namespace_prefix.clone()
         } else {
             self.clients
@@ -3993,7 +4013,10 @@ impl V2ServerState {
                 .map(|c| c.namespace_prefix.clone())
                 .unwrap_or_else(|| "world".to_string())
         };
-        let is_world = ns_prefix == "world";
+        let is_world = ns_prefix == "world"
+            && (!self.authoritative_present
+                || batch.client_id == 0
+                || batch.client_id == self.authoritative_client_id);
         if is_world {
             sync.received_snapshot = true;
             if batch.seq > self.world_latest_seq {
@@ -4001,7 +4024,7 @@ impl V2ServerState {
             }
         }
 
-        if batch.clear_namespace {
+        if batch.clear_namespace && !is_demoted_world_client {
             self.clear_namespace(&ns_prefix, commands);
             if is_world {
                 self.world_epoch += 1;
@@ -4050,13 +4073,15 @@ impl V2ServerState {
                 }
             }
         }
-        for &lid in &batch.destroy_lights {
-            if let Some(ns) = self.namespaces.get_mut(&ns_prefix) {
-                if let Some(l) = ns.lights.remove(&lid) {
-                    if let Ok(mut e) = commands.get_entity(l.entity) {
-                        e.despawn();
+        if !is_demoted_world_client {
+            for &lid in &batch.destroy_lights {
+                if let Some(ns) = self.namespaces.get_mut(&ns_prefix) {
+                    if let Some(l) = ns.lights.remove(&lid) {
+                        if let Ok(mut e) = commands.get_entity(l.entity) {
+                            e.despawn();
+                        }
+                        quality.dirty = true;
                     }
-                    quality.dirty = true;
                 }
             }
         }
@@ -4089,10 +4114,15 @@ impl V2ServerState {
         }
 
         // 3. Nodes (two passes for parent-order independence)
-        if !batch.nodes.is_empty() {
+        let allow_node = |node: &NodeUpsert| -> bool {
+            !is_demoted_world_client
+                || (node.visibility_flags & !GZ_VISIBILITY_GUI) == 0
+                || (node.entity_id == 0 && node.geom_kind == GeometryKind::None)
+        };
+        if batch.nodes.iter().any(&allow_node) {
             sync.geometry_version = sync.geometry_version.wrapping_add(1);
         }
-        for node in &batch.nodes {
+        for node in batch.nodes.iter().filter(|n| allow_node(n)) {
             self.upsert_node(
                 &ns_prefix,
                 node,
@@ -4105,7 +4135,7 @@ impl V2ServerState {
             );
         }
         // Pass 2: finalize parent links
-        for node in &batch.nodes {
+        for node in batch.nodes.iter().filter(|n| allow_node(n)) {
             let parent_ent = self.resolve_parent_entity(&ns_prefix, node.parent_id, world_root);
             if let Some(rec) = self
                 .namespaces
@@ -4131,9 +4161,11 @@ impl V2ServerState {
             );
         }
 
-        // 5. Lights
-        for light in &batch.lights {
-            self.upsert_light(&ns_prefix, light, world_root, commands, quality);
+        // 5. Lights (never duplicate world lights from a demoted early standalone GUI)
+        if !is_demoted_world_client {
+            for light in &batch.lights {
+                self.upsert_light(&ns_prefix, light, world_root, commands, quality);
+            }
         }
 
         // 6. Sensors (also syncs viewport camera poses sent via RemoteCamera::SyncViewportCamera!)
@@ -5441,10 +5473,111 @@ impl V2ServerState {
 
         let ns_prefix = match req.role {
             ClientRole::Authoritative => {
-                if self.authoritative_client_id != 0 {
+                // Demote any early Standalone GUI client(s) that connected into "world"
+                // before the authoritative simulation server arrived so they cannot
+                // duplicate world geometry/lights or overwrite world sky/IBL config.
+                let mut demoted_cids: Vec<u64> = Vec::new();
+                for (&old_cid, cs) in self.clients.iter_mut() {
+                    if cs.role != ClientRole::Authoritative && cs.namespace_prefix == "world" {
+                        let new_ns = format!("gui/{old_cid}");
+                        cs.role = ClientRole::OverlayClient;
+                        cs.namespace_prefix = new_ns;
+                        demoted_cids.push(old_cid);
+                    }
+                }
+                for &old_cid in &demoted_cids {
+                    let new_ns = format!("gui/{old_cid}");
+                    self.namespaces
+                        .entry(new_ns.clone())
+                        .or_insert_with(|| NamespaceState {
+                            prefix: new_ns.clone(),
+                            ..Default::default()
+                        });
+                    for vp in self.viewports.values_mut() {
+                        if vp.client_id == old_cid {
+                            vp.namespace_prefix = new_ns.clone();
+                        }
+                    }
+                }
+
+                let had_world = self.authoritative_client_id != 0
+                    || !demoted_cids.is_empty()
+                    || self.namespaces.contains_key("world");
+                if had_world {
+                    // If "world" only held early Standalone GUI data (single demoted GUI client,
+                    // no prior authoritative server), rescue pure GUI-only overlays (e.g. Grid)
+                    // into its demoted gui/<cid> namespace before clearing "world".
+                    if self.authoritative_client_id == 0 && demoted_cids.len() == 1 {
+                        let target_ns = format!("gui/{}", demoted_cids[0]);
+                        let mut rescued_nodes: Vec<(u64, NodeRecord)> = Vec::new();
+                        let mut rescued_dgs: Vec<(u64, DynamicGeomRecord)> = Vec::new();
+                        if let Some(world) = self.namespaces.get_mut("world") {
+                            let keep_node_ids: Vec<u64> = world
+                                .nodes
+                                .iter()
+                                .filter(|(_, rec)| {
+                                    rec.spec.parent_id == 0
+                                        && ((rec.spec.visibility_flags & !GZ_VISIBILITY_GUI) == 0
+                                            || (rec.spec.entity_id == 0
+                                                && rec.spec.geom_kind == GeometryKind::None))
+                                })
+                                .map(|(&nid, _)| nid)
+                                .collect();
+                            let keep_set: HashSet<u64> = keep_node_ids.iter().copied().collect();
+                            let keep_dg_ids: Vec<u64> = world
+                                .dynamic_geoms
+                                .iter()
+                                .filter(|(_, dg)| {
+                                    dg.spec.parent_visual_id == 0
+                                        || keep_set.contains(&dg.spec.parent_visual_id)
+                                })
+                                .map(|(&gid, _)| gid)
+                                .collect();
+                            for nid in keep_node_ids {
+                                if let Some(rec) = world.nodes.remove(&nid) {
+                                    if rec.spec.entity_id != 0 {
+                                        if let Some(v) =
+                                            world.entity_to_nodes.get_mut(&rec.spec.entity_id)
+                                        {
+                                            v.retain(|&id| id != nid);
+                                        }
+                                    }
+                                    rescued_nodes.push((nid, rec));
+                                }
+                            }
+                            for gid in keep_dg_ids {
+                                if let Some(dg) = world.dynamic_geoms.remove(&gid) {
+                                    rescued_dgs.push((gid, dg));
+                                }
+                            }
+                        }
+                        if let Some(gui_ns) = self.namespaces.get_mut(&target_ns) {
+                            for (nid, rec) in rescued_nodes {
+                                if rec.spec.entity_id != 0 {
+                                    gui_ns
+                                        .entity_to_nodes
+                                        .entry(rec.spec.entity_id)
+                                        .or_default()
+                                        .push(nid);
+                                }
+                                gui_ns.nodes.insert(nid, rec);
+                            }
+                            for (gid, dg) in rescued_dgs {
+                                gui_ns.dynamic_geoms.insert(gid, dg);
+                            }
+                        }
+                    }
+
                     self.clear_namespace("world", commands);
+                    self.has_world_scene_config = false;
                     self.world_epoch += 1;
                     self.world_latest_seq = 0;
+                    if !demoted_cids.is_empty() {
+                        info!(
+                            "[bevy-v2] Authoritative client {} took ownership of 'world'; demoted early standalone client(s) {:?} to gui/* (epoch={})",
+                            cid, demoted_cids, self.world_epoch
+                        );
+                    }
                 }
                 self.authoritative_client_id = cid;
                 self.authoritative_present = true;
@@ -6427,25 +6560,11 @@ fn apply_v2_camera_quality(
     exposure_override: Option<f32>,
     tonemapper_override: Option<&str>,
 ) {
-    let use_ibl = (quality.flags & QUALITY_IBL) != 0;
     let use_agx = (quality.flags & QUALITY_AGX) != 0;
     let use_bloom = is_viewport && (quality.flags & QUALITY_BLOOM) != 0;
     let use_ssao = is_viewport && (quality.flags & QUALITY_SSAO) != 0;
     let use_msaa = is_viewport && (quality.flags & QUALITY_MSAA) != 0 && !use_ssao;
 
-    let ibl_forced_off = quality.env_map_override == EnvMapOverride::Disabled
-        || quality.ibl_intensity_override.is_some_and(|v| v <= 1e-4);
-    let gi_enabled = gi.is_some_and(|g| g.enabled);
-    let ibl_sky_scale = if !gi_enabled && quality.world_has_sky && !quality.env_map_is_default {
-        0.38
-    } else {
-        1.0
-    };
-    let effective_ibl_intensity = quality
-        .ibl_intensity_override
-        .map(|v| v * ibl_sky_scale)
-        .unwrap_or(quality.env_map_intensity * ibl_sky_scale)
-        .max(0.0);
     let ao_radius = gi
         .map(|g| g.ambient_occlusion_radius(SSAO_RADIUS))
         .unwrap_or(SSAO_RADIUS);
@@ -6509,46 +6628,13 @@ fn apply_v2_camera_quality(
         ecmd.insert(Msaa::Off);
     }
 
-    if use_ibl && !ibl_forced_off && effective_ibl_intensity > 1e-4 {
-        if let Some(ref cubemap) = quality.env_map_cubemap {
-            ecmd.remove::<AtmosphereSettings>()
-                .remove::<AtmosphereEnvironmentMapLight>()
-                .remove::<EnvironmentMapLight>()
-                .insert(GeneratedEnvironmentMapLight {
-                    environment_map: cubemap.clone(),
-                    intensity: effective_ibl_intensity,
-                    rotation: Quat::IDENTITY,
-                    affects_lightmapped_mesh_diffuse: true,
-                });
-            if quality.world_has_sky && !quality.env_map_is_default {
-                let sky_img = quality
-                    .env_sky_cubemap
-                    .clone()
-                    .unwrap_or_else(|| cubemap.clone());
-                ecmd.insert(Skybox {
-                    image: Some(sky_img),
-                    brightness: quality.env_map_intensity.max(1.0),
-                    rotation: Quat::IDENTITY,
-                });
-            } else {
-                ecmd.remove::<Skybox>();
-            }
-        } else {
-            // Avoid Bevy 0.20 AtmosphereEnvironmentMapLight unwrap panic on idle/inactive frames
-            // when no HDRI or studio cubemap is configured.
-            ecmd.remove::<AtmosphereSettings>()
-                .remove::<AtmosphereEnvironmentMapLight>()
-                .remove::<GeneratedEnvironmentMapLight>()
-                .remove::<EnvironmentMapLight>()
-                .remove::<Skybox>();
-        }
-    } else {
-        ecmd.remove::<AtmosphereSettings>()
-            .remove::<AtmosphereEnvironmentMapLight>()
-            .remove::<GeneratedEnvironmentMapLight>()
-            .remove::<EnvironmentMapLight>()
-            .remove::<Skybox>();
-    }
+    // IBL (`EnvironmentMapLight`) and `Skybox` are synced cleanly by
+    // `sync_v2_visual_overrides_system` from the single GPU-prefiltered
+    // `MainViewportCamera` probe so cameras never lose IBL for 2 black frames
+    // when unrelated quality settings change.
+    ecmd.remove::<AtmosphereSettings>()
+        .remove::<AtmosphereEnvironmentMapLight>()
+        .remove::<GeneratedEnvironmentMapLight>();
 }
 
 // ============================================================================
@@ -6653,6 +6739,7 @@ fn spawn_v2_anchor_camera_system(
 pub(crate) fn sync_v2_visual_overrides_system(
     mut commands: Commands,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    quality: Res<QualityState>,
     gi: Res<GiBakeState>,
     parent_q: Query<&ChildOf>,
     meta_q: Query<&V2VisualMeta>,
@@ -6671,6 +6758,14 @@ pub(crate) fn sync_v2_visual_overrides_system(
     >,
     inactive_atmo_q: Query<Entity, (With<MainViewportCamera>, With<AtmosphereEnvironmentMapLight>)>,
     mut vp_ssao_q: Query<&mut ScreenSpaceAmbientOcclusion, With<V2ViewportCamera>>,
+    anchor_env_q: Query<Option<&EnvironmentMapLight>, With<MainViewportCamera>>,
+    v2_cams_q: Query<
+        (Entity, Option<&EnvironmentMapLight>, Option<&Skybox>),
+        (
+            Or<(With<V2ViewportCamera>, With<V2SensorCamera>)>,
+            Without<MainViewportCamera>,
+        ),
+    >,
 ) {
     // Strip AtmosphereEnvironmentMapLight from the inactive v2 anchor camera so Bevy 0.20's
     // atmosphere probe pass cannot unwrap on an empty AtmosphereTransforms buffer during idle ticks.
@@ -6689,6 +6784,88 @@ pub(crate) fn sync_v2_visual_overrides_system(
     for mut ssao in &mut vp_ssao_q {
         if (ssao.radius - target_ao_radius).abs() > 1e-4 {
             ssao.radius = target_ao_radius;
+        }
+    }
+
+    // Sync shared GPU-prefiltered EnvironmentMapLight (produced once on MainViewportCamera)
+    // and HDRI Skybox onto every V2ViewportCamera and V2SensorCamera.
+    let use_ibl = (quality.flags & QUALITY_IBL) != 0;
+    let ibl_forced_off = quality.env_map_override == EnvMapOverride::Disabled
+        || quality.ibl_intensity_override.is_some_and(|v| v <= 1e-4);
+    let ibl_sky_scale = if !gi.enabled && quality.world_has_sky && !quality.env_map_is_default {
+        0.38
+    } else {
+        1.0
+    };
+    let effective_ibl_intensity = quality
+        .ibl_intensity_override
+        .unwrap_or(quality.env_map_intensity * ibl_sky_scale)
+        .max(0.0);
+    let want_ibl = use_ibl
+        && !ibl_forced_off
+        && effective_ibl_intensity > 1e-4
+        && quality.env_map_cubemap.is_some();
+    let anchor_env = anchor_env_q.iter().next().flatten();
+
+    let want_sky = want_ibl && quality.world_has_sky && !quality.env_map_is_default;
+    let target_sky_img = if want_sky {
+        quality
+            .env_sky_cubemap
+            .clone()
+            .or_else(|| quality.env_map_cubemap.clone())
+    } else {
+        None
+    };
+    let target_sky_brightness = quality
+        .ibl_intensity_override
+        .unwrap_or(quality.env_map_intensity)
+        .max(1.0);
+
+    for (cam_ent, cur_env, cur_sky) in &v2_cams_q {
+        if want_ibl {
+            if let Some(src_env) = anchor_env {
+                let needs_env_update = match cur_env {
+                    None => true,
+                    Some(cur) => {
+                        cur.diffuse_map != src_env.diffuse_map
+                            || cur.specular_map != src_env.specular_map
+                            || (cur.intensity - effective_ibl_intensity).abs() > 1e-3
+                            || cur.rotation != src_env.rotation
+                            || !cur.affects_lightmapped_mesh_diffuse
+                    }
+                };
+                if needs_env_update {
+                    commands.entity(cam_ent).insert(EnvironmentMapLight {
+                        diffuse_map: src_env.diffuse_map.clone(),
+                        specular_map: src_env.specular_map.clone(),
+                        intensity: effective_ibl_intensity,
+                        rotation: src_env.rotation,
+                        affects_lightmapped_mesh_diffuse: true,
+                    });
+                }
+            }
+        } else if cur_env.is_some() {
+            commands.entity(cam_ent).remove::<EnvironmentMapLight>();
+        }
+
+        if let Some(ref sky_img) = target_sky_img {
+            let needs_sky_update = match cur_sky {
+                None => true,
+                Some(cur) => {
+                    cur.image.as_ref() != Some(sky_img)
+                        || (cur.brightness - target_sky_brightness).abs() > 1e-3
+                        || cur.rotation != Quat::IDENTITY
+                }
+            };
+            if needs_sky_update {
+                commands.entity(cam_ent).insert(Skybox {
+                    image: Some(sky_img.clone()),
+                    brightness: target_sky_brightness,
+                    rotation: Quat::IDENTITY,
+                });
+            }
+        } else if cur_sky.is_some() {
+            commands.entity(cam_ent).remove::<Skybox>();
         }
     }
 
@@ -6819,6 +6996,7 @@ fn v2_pace_and_wake_system(state: Res<V2ServerState>) {
     if tr.has_pending_work()
         || !state.deferred_sensor_batches.is_empty()
         || state.consecutive_flush_ticks > 0
+        || state.env_warmup_ticks > 0
     {
         return;
     }
@@ -6936,6 +7114,10 @@ pub(crate) fn v2_server_update_system(
         return;
     };
 
+    if state.env_warmup_ticks > 0 {
+        state.env_warmup_ticks -= 1;
+    }
+
     // Create optional default viewport when --enable-default-viewport or --screenshot is requested
     if !state.default_viewport_created
         && (state.cfg.enable_default_viewport || state.cfg.screenshot_out.is_some())
@@ -7048,8 +7230,10 @@ pub(crate) fn v2_server_update_system(
     // TransformPropagate (with all cameras inactive, ~0.2ms) so that subsequent RayPick,
     // compute-sensor BVH builds, and raster cameras see 100% materialized entities and
     // up-to-date GlobalTransforms on the immediately following tick.
-    if !deltas.is_empty() && state.consecutive_flush_ticks == 0 {
-        state.consecutive_flush_ticks = 1;
+    if (!deltas.is_empty() && state.consecutive_flush_ticks == 0)
+        || (state.env_warmup_ticks >= 3 && state.consecutive_flush_ticks < 2)
+    {
+        state.consecutive_flush_ticks += 1;
         for (mut cam, _, _) in cam_q.iter_mut() {
             cam.is_active = false;
         }
@@ -7444,7 +7628,12 @@ pub(crate) fn v2_server_update_system(
 
         match rpc.kind {
             RpcKind::Handshake => {
+                let prev_epoch = state.world_epoch;
                 let rep = state.handle_handshake(&rpc.payload, &mut commands);
+                if state.world_epoch != prev_epoch {
+                    sync.geometry_version = sync.geometry_version.wrapping_add(1);
+                    quality.dirty = true;
+                }
                 let _ = rpc.reply_tx.send(vec![rep]);
             }
             RpcKind::Snapshot => {
@@ -8579,5 +8768,293 @@ mod tests {
         let chits = bvh.trace_rays_cpu(&p_cam, &[]);
         assert!((chits[0].aux - 340.0).abs() < 1e-3);
         assert_eq!(chits[0].semantic_id, 7);
+    }
+
+    #[test]
+    fn test_standalone_gui_demoted_when_authoritative_joins_later() {
+        use bevy::ecs::system::RunSystemOnce;
+
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()));
+        app.init_asset::<Mesh>()
+            .init_asset::<StandardMaterial>()
+            .init_asset::<Image>();
+
+        let world_root = app.world_mut().spawn_empty().id();
+        let state = V2ServerState {
+            cfg: V2ServerConfig::default(),
+            transport: None,
+            next_client_id: 1,
+            next_instance_id: 1,
+            next_cam_order: -10,
+            authoritative_present: false,
+            authoritative_client_id: 0,
+            world_epoch: 1,
+            world_latest_seq: 0,
+            has_world_scene_config: false,
+            last_world_scene_config: SceneConfigDelta::default(),
+            clients: HashMap::new(),
+            namespaces: HashMap::new(),
+            viewports: HashMap::new(),
+            tex_cache: HashMap::new(),
+            mesh_uri_cache: HashMap::new(),
+            inline_mesh_cache: HashMap::new(),
+            bvh: V2BvhCache::default(),
+            rt_gpu: V2RaytraceGpuState::default(),
+            deferred_sensor_batches: VecDeque::new(),
+            consecutive_flush_ticks: 0,
+            env_warmup_ticks: 0,
+            quality_sync_ver: 1,
+            next_viewport_tick: Instant::now(),
+            last_gc_check: Instant::now(),
+            total_viewport_frames: Arc::new(AtomicU64::new(0)),
+            screenshot_saved: Arc::new(AtomicBool::new(false)),
+            screenshot_requested: false,
+            screenshot_start_frame: None,
+            default_viewport_created: false,
+            unit_box: None,
+            unit_sphere: None,
+            unit_cylinder: None,
+            unit_cone: None,
+            unit_plane: None,
+        };
+        app.insert_resource(state)
+            .insert_resource(ClearColor::default())
+            .insert_resource(QualityState::default())
+            .insert_resource(SceneSyncState::new(None, None, None));
+
+        let run_handshake = |app: &mut App, role: ClientRole, name: &str| -> HandshakeReply {
+            let hs = encode_handshake_request(&HandshakeRequest {
+                protocol_version: PROTOCOL_VERSION_V2,
+                role,
+                client_name: name.into(),
+                ..Default::default()
+            });
+            app.world_mut()
+                .run_system_once(
+                    move |mut state: ResMut<V2ServerState>, mut commands: Commands| {
+                        decode_handshake_reply(&state.handle_handshake(&hs, &mut commands)).unwrap()
+                    },
+                )
+                .unwrap()
+        };
+
+        let run_batch = |app: &mut App, batch: SceneDeltaBatch| {
+            app.world_mut()
+                .run_system_once(
+                    move |mut state: ResMut<V2ServerState>,
+                          mut commands: Commands,
+                          mut meshes: ResMut<Assets<Mesh>>,
+                          mut materials: ResMut<Assets<StandardMaterial>>,
+                          mut images: ResMut<Assets<Image>>,
+                          asset_server: Res<AssetServer>,
+                          mut clear_color: ResMut<ClearColor>,
+                          mut quality: ResMut<QualityState>,
+                          mut sync: ResMut<SceneSyncState>,
+                          mut transform_q: Query<&mut Transform, Without<MainViewportCamera>>,
+                          mut vis_q: Query<&mut Visibility>,
+                          mut meta_q: Query<&mut V2VisualMeta>,
+                          mut cam_q: Query<
+                              (&mut Camera, &mut Projection, &mut RenderLayers),
+                              Without<MainViewportCamera>,
+                          >| {
+                        state.apply_delta_batch(
+                            &batch,
+                            world_root,
+                            &mut commands,
+                            &mut meshes,
+                            &mut materials,
+                            &mut images,
+                            &asset_server,
+                            &mut clear_color,
+                            &mut quality,
+                            &mut sync,
+                            &mut transform_q,
+                            &mut vis_q,
+                            &mut meta_q,
+                            &mut cam_q,
+                        );
+                    },
+                )
+                .unwrap();
+        };
+
+        // 1. Standalone GUI client connects FIRST and temporarily owns "world"
+        let gui_rep = run_handshake(&mut app, ClientRole::Standalone, "gz-gui-minimal-scene");
+        assert_eq!(gui_rep.client_id, 1);
+        assert_eq!(gui_rep.authoritative_present, 0);
+        assert_eq!(app.world().resource::<V2ServerState>().clients[&1].namespace_prefix, "world");
+
+        // GUI sends sky=0, a world box visual, a directional light, and a GUI-only Grid
+        run_batch(
+            &mut app,
+            SceneDeltaBatch {
+                client_id: 1,
+                namespace_prefix: "world".into(),
+                seq: 1,
+                has_scene_config: true,
+                scene_config: SceneConfigDelta {
+                    has_sky: true,
+                    sky_enabled: 0,
+                    ..Default::default()
+                },
+                nodes: vec![
+                    NodeUpsert {
+                        node_id: 10,
+                        entity_id: 100,
+                        name: "helmet_dup".into(),
+                        geom_kind: GeometryKind::Box,
+                        geom_params: [1.0, 1.0, 1.0, 0.0],
+                        local_scale: Vec3d { x: 1.0, y: 1.0, z: 1.0 },
+                        visibility_flags: GZ_VISIBILITY_ALL,
+                        is_visual: true,
+                        visible: true,
+                        ..Default::default()
+                    },
+                    NodeUpsert {
+                        node_id: 11,
+                        entity_id: 0,
+                        name: "gui_grid_root".into(),
+                        geom_kind: GeometryKind::None,
+                        local_scale: Vec3d { x: 1.0, y: 1.0, z: 1.0 },
+                        visibility_flags: GZ_VISIBILITY_GUI,
+                        visible: true,
+                        ..Default::default()
+                    },
+                ],
+                lights: vec![LightUpsert {
+                    light_id: 20,
+                    name: "gui_key_light".into(),
+                    kind: LightKind::Directional,
+                    intensity: 1.8,
+                    ..Default::default()
+                }],
+                dynamic_geoms: vec![DynamicGeometryUpsert {
+                    geom_id: 30,
+                    parent_visual_id: 11,
+                    prim_type: DynamicPrimType::Lines,
+                    positions: vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        assert!(!app.world().resource::<QualityState>().world_has_sky);
+
+        // 2. Authoritative Sensors client connects LATER -> demotes GUI to gui/1 and clears "world"
+        let auth_rep = run_handshake(&mut app, ClientRole::Authoritative, "gz-sim-sensors");
+        assert_eq!(auth_rep.client_id, 2);
+        assert_eq!(auth_rep.authoritative_present, 1);
+        {
+            let st = app.world().resource::<V2ServerState>();
+            assert_eq!(st.clients[&1].role, ClientRole::OverlayClient);
+            assert_eq!(st.clients[&1].namespace_prefix, "gui/1");
+            assert_eq!(st.namespaces["world"].nodes.len(), 0);
+            assert_eq!(st.namespaces["world"].lights.len(), 0);
+            // Rescued pure GUI-only Grid & node into gui/1!
+            assert!(st.namespaces["gui/1"].nodes.contains_key(&11));
+            assert!(st.namespaces["gui/1"].dynamic_geoms.contains_key(&30));
+        }
+
+        // 3. Authoritative Sensors sends sky=1, real helmet visual, and 1 light into "world"
+        run_batch(
+            &mut app,
+            SceneDeltaBatch {
+                client_id: 2,
+                namespace_prefix: "world".into(),
+                seq: 1,
+                has_scene_config: true,
+                scene_config: SceneConfigDelta {
+                    has_sky: true,
+                    sky_enabled: 1,
+                    ..Default::default()
+                },
+                nodes: vec![NodeUpsert {
+                    node_id: 50,
+                    entity_id: 100,
+                    name: "helmet_auth".into(),
+                    geom_kind: GeometryKind::Box,
+                    geom_params: [1.0, 1.0, 1.0, 0.0],
+                    local_scale: Vec3d { x: 1.0, y: 1.0, z: 1.0 },
+                    visibility_flags: GZ_VISIBILITY_ALL,
+                    is_visual: true,
+                    visible: true,
+                    ..Default::default()
+                }],
+                lights: vec![LightUpsert {
+                    light_id: 60,
+                    name: "auth_key_light".into(),
+                    kind: LightKind::Directional,
+                    intensity: 1.8,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        assert!(app.world().resource::<QualityState>().world_has_sky);
+
+        // 4. Late delta from demoted GUI (still stamped namespace_prefix="world"!)
+        //    must NOT overwrite sky, must NOT duplicate world mesh or light,
+        //    and MUST still allow GUI-only overlays into gui/1.
+        run_batch(
+            &mut app,
+            SceneDeltaBatch {
+                client_id: 1,
+                namespace_prefix: "world".into(),
+                seq: 2,
+                clear_namespace: true,
+                has_scene_config: true,
+                scene_config: SceneConfigDelta {
+                    has_sky: true,
+                    sky_enabled: 0,
+                    ..Default::default()
+                },
+                nodes: vec![
+                    NodeUpsert {
+                        node_id: 12,
+                        entity_id: 100,
+                        name: "helmet_late_dup".into(),
+                        geom_kind: GeometryKind::Box,
+                        geom_params: [1.0, 1.0, 1.0, 0.0],
+                        local_scale: Vec3d { x: 1.0, y: 1.0, z: 1.0 },
+                        visibility_flags: GZ_VISIBILITY_ALL,
+                        is_visual: true,
+                        visible: true,
+                        ..Default::default()
+                    },
+                    NodeUpsert {
+                        node_id: 13,
+                        entity_id: 0,
+                        name: "gui_gizmo".into(),
+                        geom_kind: GeometryKind::Box,
+                        geom_params: [0.1, 0.1, 0.1, 0.0],
+                        local_scale: Vec3d { x: 1.0, y: 1.0, z: 1.0 },
+                        visibility_flags: GZ_VISIBILITY_GUI,
+                        is_visual: true,
+                        visible: true,
+                        ..Default::default()
+                    },
+                ],
+                lights: vec![LightUpsert {
+                    light_id: 21,
+                    name: "gui_late_light".into(),
+                    kind: LightKind::Directional,
+                    intensity: 1.8,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+
+        assert!(
+            app.world().resource::<QualityState>().world_has_sky,
+            "Demoted GUI must NOT clobber authoritative world_has_sky"
+        );
+        let st = app.world().resource::<V2ServerState>();
+        assert_eq!(st.namespaces["world"].nodes.len(), 1);
+        assert_eq!(st.namespaces["world"].lights.len(), 1);
+        assert!(!st.namespaces["gui/1"].nodes.contains_key(&12));
+        assert!(st.namespaces["gui/1"].nodes.contains_key(&13));
+        assert!(st.namespaces["gui/1"].lights.is_empty());
     }
 }

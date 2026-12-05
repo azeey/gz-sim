@@ -318,7 +318,10 @@ for m in ext_re.finditer(text):
 
 text = ext_re.sub("", text)
 
-# 2. Extract camera_pose / horizontal_fov from <gui><plugin filename="MinimalScene"> if present
+# 2. Extract camera_pose / horizontal_fov from <gui><plugin filename="MinimalScene"> if present,
+#    and detect whether the world's <scene> enables <sky> so pure-GUI sessions preserve HDRI Skybox.
+scene_m = re.search(r"<scene\b[^>]*>(.*?)</scene>", text, flags=re.DOTALL)
+sdf_has_sky = bool(scene_m and re.search(r"<sky\b", scene_m.group(1)))
 gui_cam_pose = None
 gui_hfov = None
 m_gui_cp = re.search(r"<camera_pose>\s*([^<]+?)\s*</camera_pose>", text)
@@ -376,6 +379,8 @@ remote_tags = (
     f"  <remote_role>{role}</remote_role>\n"
     f"  <frame_transport>{transport}</frame_transport>"
 )
+if sdf_has_sky and "<sky>" not in gui_text:
+    remote_tags += "\n  <sky>true</sky>"
 gui_text = re.sub(r"<engine>[^<]*</engine>", remote_tags, gui_text, count=1)
 if eff_cam_pose:
     if "<camera_pose>" in gui_text:
