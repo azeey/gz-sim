@@ -1,0 +1,20 @@
+// Remote Filament unlit vertex-colored overlay material (depth-tested)
+material {
+    name : rf_overlay,
+    shadingModel : unlit,
+    culling : none,
+    blending : transparent,
+    depthWrite : false,
+    requires : [ color ],
+    parameters : [
+        { type : float4, name : tint }
+    ]
+}
+
+fragment {
+    void material(inout MaterialInputs material) {
+        prepareMaterial(material);
+        vec4 c = getColor() * materialParams.tint;
+        material.baseColor = vec4(c.rgb * c.a, c.a);
+    }
+}

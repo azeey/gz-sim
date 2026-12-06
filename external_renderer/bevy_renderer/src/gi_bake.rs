@@ -1544,7 +1544,52 @@ fn hash_vec3(h: &mut impl Hasher, v: Vec3) {
     hash_f32(h, v.z);
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(bevy::ecs::system::SystemParam)]
+#[allow(clippy::type_complexity)]
+pub struct GiSceneChanges<'w, 's> {
+    changed_mesh_q: Query<
+        'w,
+        's,
+        (),
+        Or<(
+            Added<Mesh3d>,
+            Changed<Mesh3d>,
+            Changed<MeshMaterial3d<StandardMaterial>>,
+        )>,
+    >,
+    removed_meshes: RemovedComponents<'w, 's, Mesh3d>,
+    changed_dir_q: Query<
+        'w,
+        's,
+        (),
+        (
+            Or<(
+                Added<DirectionalLight>,
+                Changed<DirectionalLight>,
+                Changed<GlobalTransform>,
+                Changed<SunDisc>,
+            )>,
+            Without<SunSample>,
+        ),
+    >,
+    removed_dirs: RemovedComponents<'w, 's, DirectionalLight>,
+    changed_point_q: Query<
+        'w,
+        's,
+        (),
+        Or<(Added<PointLight>, Changed<PointLight>, Changed<GlobalTransform>)>,
+    >,
+    removed_points: RemovedComponents<'w, 's, PointLight>,
+    changed_spot_q: Query<
+        'w,
+        's,
+        (),
+        Or<(Added<SpotLight>, Changed<SpotLight>, Changed<GlobalTransform>)>,
+    >,
+    removed_spots: RemovedComponents<'w, 's, SpotLight>,
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn gi_bake_system(
     mut commands: Commands,
     mut gi: ResMut<GiBakeState>,
@@ -1559,7 +1604,19 @@ pub fn gi_bake_system(
     dir_q: Query<(&DirectionalLight, &GlobalTransform, Option<&SunDisc>), Without<SunSample>>,
     point_q: Query<(&PointLight, &GlobalTransform)>,
     spot_q: Query<(&SpotLight, &GlobalTransform)>,
+    mut changes: GiSceneChanges,
 ) {
+    let any_removed = !changes.removed_meshes.is_empty()
+        || !changes.removed_dirs.is_empty()
+        || !changes.removed_points.is_empty()
+        || !changes.removed_spots.is_empty();
+    if any_removed {
+        changes.removed_meshes.clear();
+        changes.removed_dirs.clear();
+        changes.removed_points.clear();
+        changes.removed_spots.clear();
+    }
+
     let active = gi.enabled
         && (quality.flags & QUALITY_IBL) != 0
         && quality.env_map_cubemap.is_some()
@@ -1577,6 +1634,22 @@ pub fn gi_bake_system(
         if let Some(probe) = gi.reflection_probe.take() {
             commands.entity(probe).despawn();
         }
+        return;
+    }
+
+    // O(1) steady-state fast path: once GI is baked for the current signature and
+    // no mesh, material, light, quality, or snapshot state changed this tick (and no
+    // background bake is in flight), skip the O(N) per-frame SipHash pass completely.
+    if gi.running.is_none()
+        && gi.baked_signature == Some(gi.signature)
+        && !any_removed
+        && !quality.is_changed()
+        && !sync.is_changed()
+        && changes.changed_mesh_q.is_empty()
+        && changes.changed_dir_q.is_empty()
+        && changes.changed_point_q.is_empty()
+        && changes.changed_spot_q.is_empty()
+    {
         return;
     }
 

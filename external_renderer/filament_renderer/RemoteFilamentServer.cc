@@ -1,0 +1,4198 @@
+/*
+ * Copyright (C) 2026 Open Source Robotics Foundation
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ */
+#include "RemoteFilamentServer.hh"
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <limits>
+#include <sstream>
+#include <unordered_set>
+
+#ifndef _WIN32
+#include <unistd.h>
+#else
+#include <windows.h>
+#endif
+
+#include <backend/PixelBufferDescriptor.h>
+#include <gz/common/Image.hh>
+#include <gz/common/Util.hh>
+#include <gz/math/Helpers.hh>
+#include <gz/math/Quaternion.hh>
+
+namespace fs = std::filesystem;
+
+namespace gz::ext_render::filament_server
+{
+
+namespace proto = gz::rendering::remote;
+
+namespace
+{
+
+// gz::rendering::PixelFormat numeric values (kept local so
+// gz_remote_filament_server has zero link dependency on libgz-rendering).
+constexpr uint32_t kPfUnknown = 0u;
+constexpr uint32_t kPfL8 = 1u;
+constexpr uint32_t kPfR8G8B8 = 2u;
+constexpr uint32_t kPfB8G8R8 = 3u;
+constexpr uint32_t kPfFloat32R = 8u;
+constexpr uint32_t kPfL16 = 11u;
+constexpr uint32_t kPfR8G8B8A8 = 12u;
+
+gz::math::Pose3d FromWirePose(const proto::Pose3d &_p)
+{
+  gz::math::Quaterniond q(_p.qw, _p.qx, _p.qy, _p.qz);
+  const double n2 =
+      q.W() * q.W() + q.X() * q.X() + q.Y() * q.Y() + q.Z() * q.Z();
+  if (n2 > 1e-12)
+    q.Normalize();
+  else
+    q = gz::math::Quaterniond::Identity;
+  return gz::math::Pose3d(_p.px, _p.py, _p.pz, q.W(), q.X(), q.Y(), q.Z());
+}
+
+proto::Pose3d ToWirePose(const gz::math::Pose3d &_p)
+{
+  proto::Pose3d out;
+  out.px = _p.Pos().X();
+  out.py = _p.Pos().Y();
+  out.pz = _p.Pos().Z();
+  out.qx = _p.Rot().X();
+  out.qy = _p.Rot().Y();
+  out.qz = _p.Rot().Z();
+  out.qw = _p.Rot().W();
+  return out;
+}
+
+gz::math::Matrix4d MakeTrsMatrix(
+    const gz::math::Pose3d &_pose, const gz::math::Vector3d &_scale)
+{
+  gz::math::Matrix4d m(_pose);
+  m(0, 0) *= _scale.X(); m(1, 0) *= _scale.X(); m(2, 0) *= _scale.X();
+  m(0, 1) *= _scale.Y(); m(1, 1) *= _scale.Y(); m(2, 1) *= _scale.Y();
+  m(0, 2) *= _scale.Z(); m(1, 2) *= _scale.Z(); m(2, 2) *= _scale.Z();
+  return m;
+}
+
+gz::math::Vector3d ComputeGeomScale(
+    proto::GeometryKind _kind, const float _params[4])
+{
+  switch (_kind)
+  {
+    case proto::GeometryKind::Box:
+      if (_params[0] > 0.0f && _params[1] > 0.0f && _params[2] > 0.0f)
+        return {_params[0], _params[1], _params[2]};
+      return gz::math::Vector3d::One;
+    case proto::GeometryKind::Sphere:
+      if (_params[0] > 0.0f)
+        return {_params[0], _params[0], _params[0]};
+      return gz::math::Vector3d::One;
+    case proto::GeometryKind::Cylinder:
+    case proto::GeometryKind::Cone:
+      if (_params[0] > 0.0f && _params[1] > 0.0f)
+        return {_params[0], _params[0], _params[1]};
+      return gz::math::Vector3d::One;
+    case proto::GeometryKind::Plane:
+      if (_params[0] > 0.0f && _params[1] > 0.0f)
+        return {_params[0], _params[1], 1.0};
+      return gz::math::Vector3d::One;
+    default:
+      return gz::math::Vector3d::One;
+  }
+}
+
+std::string StripUriPrefix(const std::string &_uri)
+{
+  if (_uri.rfind("file://", 0) == 0)
+    return _uri.substr(7);
+  return _uri;
+}
+
+std::string StripModelPrefix(const std::string &_uri)
+{
+  if (_uri.rfind("model://", 0) == 0)
+    return _uri.substr(8);
+  if (_uri.rfind("package://", 0) == 0)
+    return _uri.substr(10);
+  return _uri;
+}
+
+std::vector<std::string> SplitEnvPaths(const char *_envName)
+{
+  std::vector<std::string> out;
+  const char *val = std::getenv(_envName);
+  if (!val || val[0] == '\0')
+    return out;
+  std::stringstream ss(val);
+  std::string item;
+  while (std::getline(ss, item, ':'))
+  {
+    if (!item.empty())
+      out.push_back(item);
+  }
+  return out;
+}
+
+proto::AssetKind GuessAssetKind(const std::string &_path)
+{
+  std::string ext = fs::path(_path).extension().string();
+  std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) {
+    return static_cast<char>(std::tolower(c));
+  });
+  if (ext == ".glb" || ext == ".gltf") return proto::AssetKind::MeshGltf;
+  if (ext == ".usd" || ext == ".usda" || ext == ".usdc")
+    return proto::AssetKind::MeshUsd;
+  if (ext == ".dae") return proto::AssetKind::MeshCollada;
+  if (ext == ".obj") return proto::AssetKind::MeshObj;
+  if (ext == ".stl") return proto::AssetKind::MeshStl;
+  if (ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".ktx2" ||
+      ext == ".tga" || ext == ".bmp")
+    return proto::AssetKind::Texture2D;
+  if (ext == ".hdr" || ext == ".exr") return proto::AssetKind::EnvironmentHdr;
+  if (ext == ".mtlx") return proto::AssetKind::MaterialX;
+  if (ext == ".ies") return proto::AssetKind::IesProfile;
+  return proto::AssetKind::Unknown;
+}
+
+double FarRangeSq(double _far)
+{
+  const double maxD = std::numeric_limits<double>::max();
+  if (std::isnan(_far) || _far < 0.0)
+    return _far < 0.0 ? -1.0 : _far;
+  double s = _far * _far;
+  if (std::isinf(s))
+    return std::isinf(_far) ? s : maxD;
+  while (s > 0.0 && std::sqrt(s) > _far)
+    s = std::nextafter(s, 0.0);
+  while (s < maxD && std::sqrt(std::nextafter(s, maxD)) <= _far)
+    s = std::nextafter(s, maxD);
+  return s;
+}
+
+void SegmentationPaletteColor(
+    uint32_t _id, uint8_t &_r, uint8_t &_g, uint8_t &_b)
+{
+  if (_id == 0u)
+  {
+    _r = _g = _b = 0u;
+    return;
+  }
+  // Golden-ratio bit-mix palette for distinct semantic/panoptic visualization
+  uint32_t h = _id * 2654435761u;
+  h ^= (h >> 16);
+  _r = static_cast<uint8_t>(64u + ((h >> 0) & 0xBFu));
+  _g = static_cast<uint8_t>(64u + ((h >> 8) & 0xBFu));
+  _b = static_cast<uint8_t>(64u + ((h >> 16) & 0xBFu));
+}
+
+bool TryPropFloat(const proto::PropertyKV &_kv, float &_out)
+{
+  if (_kv.type == proto::PropertyValueType::Float32)
+  {
+    _out = _kv.vec_val[0];
+    return true;
+  }
+  if (_kv.type == proto::PropertyValueType::Float64)
+  {
+    _out = static_cast<float>(_kv.double_val);
+    return true;
+  }
+  if (_kv.type == proto::PropertyValueType::Int64)
+  {
+    _out = static_cast<float>(_kv.int_val);
+    return true;
+  }
+  return false;
+}
+
+}  // namespace
+
+// ===========================================================================
+// Lifecycle
+// ===========================================================================
+
+RemoteFilamentServer::RemoteFilamentServer(FilamentServerOptions _opts)
+    : opts_(std::move(_opts))
+{
+  this->sensorBufferKind_ = proto::PreferredSensorBufferKind();
+  if (const char *p = std::getenv("GZ_REMOTE_PROFILE");
+      p && p[0] != '\0' && std::string(p) != "0")
+  {
+    this->prof_.enabled = true;
+  }
+}
+
+RemoteFilamentServer::~RemoteFilamentServer()
+{
+  this->Shutdown();
+}
+
+void RemoteFilamentServer::SensorProfileStats::MaybeLogAndReset(bool _force)
+{
+  if (!this->enabled || this->batches == 0)
+    return;
+  if (!_force && this->batches < 120)
+    return;
+  const double nb = static_cast<double>(this->batches);
+  std::cerr << "[REMOTE_FILAMENT_PROFILE] batches=" << this->batches
+            << " avg_items=" << (static_cast<double>(this->totalItems) / nb)
+            << " avg_reply_KB="
+            << (static_cast<double>(this->totalReplyBytes) / nb / 1024.0)
+            << " | per-batch_us: queue=" << (this->sumQueueWaitUs / nb)
+            << " drain=" << (this->sumDrainDeltasUs / nb)
+            << " gpuSub=" << (this->sumGpuSubmitUs / nb)
+            << " lidarCpu=" << (this->sumLidarCpuUs / nb)
+            << " gpuWait=" << (this->sumGpuWaitUs / nb)
+            << " post=" << (this->sumPostProcessUs / nb)
+            << " enc=" << (this->sumEncodeUs / nb)
+            << " handleTotal=" << (this->sumTotalHandleUs / nb)
+            << " | counts: cam=" << this->camCount
+            << " rgbd=" << this->rgbdCount
+            << " lidar=" << this->lidarCount << std::endl;
+  *this = SensorProfileStats{};
+  this->enabled = true;
+}
+
+bool RemoteFilamentServer::Init()
+{
+  if (this->initialized_)
+    return true;
+
+  this->stopping_.store(false, std::memory_order_release);
+
+  this->opts_.engineOpts.verbose = this->opts_.verbose;
+  this->engine_ = std::make_unique<FilamentSceneEngine>(this->opts_.engineOpts);
+  if (!this->engine_->Init())
+  {
+    std::cerr << "[gz_remote_filament_server] Failed to initialize Filament engine"
+              << std::endl;
+    this->engine_.reset();
+    return false;
+  }
+
+  // Pre-warm depth material instance before any frames start
+  (void)this->engine_->GetDepthMaterialInstance();
+
+  // Apply CLI rect lights (e.g. from --rect-light / ExternalRendererSystem)
+  for (const auto &rl : this->opts_.rectLights)
+  {
+    this->engine_->CreateCliRectLight(
+        rl.pose, rl.width, rl.height, rl.r, rl.g, rl.b, rl.intensity, rl.range);
+  }
+
+  if (!this->InitTransport())
+  {
+    this->Shutdown();
+    return false;
+  }
+
+  if (this->opts_.enableDefaultViewport || !this->opts_.screenshotPath.empty())
+  {
+    if (!this->EnsureDefaultViewport())
+    {
+      std::cerr << "[gz_remote_filament_server] Failed to initialize default viewport"
+                << std::endl;
+      this->Shutdown();
+      return false;
+    }
+  }
+
+  this->initialized_ = true;
+  const char *sensorBufStr = "inline";
+  if (this->sensorBufferKind_ == proto::BufferKind::IosurfaceRing)
+    sensorBufStr = "iosurface";
+  else if (this->sensorBufferKind_ == proto::BufferKind::PosixShmRing)
+    sensorBufStr = "shm";
+
+  std::cerr << "[gz_remote_filament_server] Ready: session='" << this->opts_.session
+            << "' endpoint='" << this->opts_.endpoint << "' backend='"
+            << this->engine_->BackendDisplayName() << "' quality="
+            << static_cast<int>(this->engine_->QualityState().tier)
+            << " zenoh_shm=" << (this->transport_.HasShm() ? "on" : "off")
+            << " sensor_buf=" << sensorBufStr
+            << " target_fps=" << this->opts_.targetFps << std::endl;
+  return true;
+}
+
+bool RemoteFilamentServer::InitTransport()
+{
+  if (!this->transport_.Open(this->opts_.endpoint, true, 64u * 1024u * 1024u))
+  {
+    std::cerr << "[gz_remote_filament_server] Failed to open Zenoh listener on "
+              << this->opts_.endpoint << std::endl;
+    return false;
+  }
+
+  const std::string &s = this->opts_.session;
+
+  auto regSingleRpc = [this](const std::string &_key, RpcKind _kind,
+                             bool _highPrio) -> bool {
+    return this->transport_.DeclareQueryable(
+        _key,
+        [this, _kind, _highPrio](const uint8_t *_reqData, size_t _reqLen,
+                                 std::vector<uint8_t> &_replyOut) -> bool {
+          std::vector<std::vector<uint8_t>> replies;
+          if (!this->EnqueueRpcAndWait(_kind, _reqData, _reqLen, replies,
+                                       _highPrio) ||
+              replies.empty())
+          {
+            return false;
+          }
+          _replyOut = std::move(replies.front());
+          return true;
+        });
+  };
+
+  bool ok = true;
+  ok = ok && regSingleRpc(proto::topics::HandshakeQuery(s), RpcKind::Handshake,
+                          false);
+  ok = ok && regSingleRpc(proto::topics::SceneMetaQuery(s), RpcKind::SceneMeta,
+                          false);
+  ok = ok && regSingleRpc(proto::topics::RayPickQuery(s), RpcKind::RayPick,
+                          false);
+  ok = ok && this->transport_.DeclareDirectQueryable(
+      proto::topics::SensorBatchQuery(s),
+      [this](const uint8_t *_reqData, size_t _reqLen,
+             const proto::RemoteTransport::DirectReplySink &_reply) {
+        this->EnqueueSensorBatchDirectAndWait(_reqData, _reqLen, _reply);
+      });
+  ok = ok && regSingleRpc(proto::topics::ViewportConfigQuery(s),
+                          RpcKind::ViewportConfig, false);
+  ok = ok && regSingleRpc(proto::topics::AssetBlobQuery(s), RpcKind::AssetBlob,
+                          false);
+  ok = ok && regSingleRpc(proto::topics::RendererSettingsQuery(s),
+                          RpcKind::RendererSettings, false);
+
+  ok = ok && this->transport_.DeclareMultiReplyQueryable(
+      proto::topics::SnapshotQuery(s),
+      [this](const uint8_t *_reqData, size_t _reqLen,
+             const proto::RemoteTransport::ReplySender &_sendReply) {
+        std::vector<std::vector<uint8_t>> replies;
+        if (this->EnqueueRpcAndWait(RpcKind::Snapshot, _reqData, _reqLen,
+                                    replies, false))
+        {
+          for (const auto &chunk : replies)
+            _sendReply(chunk);
+        }
+      });
+
+  ok = ok && this->transport_.DeclareSubscriber(
+      proto::topics::SceneDeltaPub(s),
+      [this](const uint8_t *_data, size_t _len, bool /*_isShm*/) {
+        proto::SceneDeltaBatch batch;
+        if (!proto::Decode(_data, _len, batch))
+        {
+          if (this->opts_.verbose)
+          {
+            std::cerr << "[gz_remote_filament_server] Failed to decode "
+                         "SceneDeltaBatch ("
+                      << _len << " bytes)" << std::endl;
+          }
+          return;
+        }
+        {
+          std::lock_guard<std::mutex> lk(this->queueMtx_);
+          this->deltaQueue_.push_back(std::move(batch));
+        }
+        this->wakeCv_.notify_one();
+      });
+
+  ok = ok && this->transport_.DeclareSubscriber(
+      proto::topics::ClientDisconnectPub(s),
+      [this](const uint8_t *_data, size_t _len, bool /*_isShm*/) {
+        proto::ClientDisconnect msg;
+        if (!proto::Decode(_data, _len, msg))
+          return;
+        {
+          std::lock_guard<std::mutex> lk(this->queueMtx_);
+          this->disconnectQueue_.push_back(std::move(msg));
+        }
+        this->wakeCv_.notify_one();
+      });
+
+  return ok;
+}
+
+void RemoteFilamentServer::AbortPendingRpcs()
+{
+  std::deque<std::shared_ptr<PendingRpc>> pendingSensors;
+  std::deque<std::shared_ptr<PendingRpc>> pendingCtrl;
+  {
+    std::lock_guard<std::mutex> lk(this->queueMtx_);
+    pendingSensors.swap(this->sensorBatchQueue_);
+    pendingCtrl.swap(this->rpcQueue_);
+  }
+  for (auto &req : pendingSensors)
+  {
+    {
+      std::lock_guard<std::mutex> slk(req->sinkMtx);
+      req->sinkAlive = false;
+      req->directSink = nullptr;
+    }
+    try
+    {
+      req->promise.set_value({});
+    }
+    catch (...)
+    {
+    }
+  }
+  for (auto &req : pendingCtrl)
+  {
+    try
+    {
+      req->promise.set_value({});
+    }
+    catch (...)
+    {
+    }
+  }
+}
+
+void RemoteFilamentServer::Shutdown()
+{
+  this->prof_.MaybeLogAndReset(true);
+  this->stopping_.store(true, std::memory_order_release);
+  this->wakeCv_.notify_all();
+
+  this->AbortPendingRpcs();
+  this->transport_.Close();
+  this->AbortPendingRpcs();
+
+  for (auto &[key, vp] : this->viewports_)
+  {
+    if (!vp)
+      continue;
+    vp->shmWriter.Close(true);
+    if (this->engine_ && vp->ownedCamView)
+      this->engine_->DestroyCameraView(vp->ownedCamView);
+    vp->camView = nullptr;
+  }
+  this->viewports_.clear();
+
+  std::vector<std::string> nsNames;
+  nsNames.reserve(this->namespaces_.size());
+  for (const auto &kv : this->namespaces_)
+    nsNames.push_back(kv.first);
+  for (const auto &name : nsNames)
+    this->ClearNamespace(name);
+  this->namespaces_.clear();
+  this->clients_.clear();
+  this->tlas_.Clear();
+
+  if (this->engine_)
+  {
+    this->engine_->Shutdown();
+    this->engine_.reset();
+  }
+
+  this->initialized_ = false;
+}
+
+bool RemoteFilamentServer::EnqueueRpcAndWait(
+    RpcKind _kind,
+    const uint8_t *_reqData,
+    size_t _reqLen,
+    std::vector<std::vector<uint8_t>> &_repliesOut,
+    bool _highPriority)
+{
+  if (this->stopping_.load(std::memory_order_acquire))
+    return false;
+
+  auto req = std::make_shared<PendingRpc>();
+  req->kind = _kind;
+  req->enqueuedAt = Clock::now();
+  if (_reqData && _reqLen > 0)
+    req->reqPayload.assign(_reqData, _reqData + _reqLen);
+  auto fut = req->promise.get_future();
+
+  {
+    std::lock_guard<std::mutex> lk(this->queueMtx_);
+    if (this->stopping_.load(std::memory_order_acquire))
+      return false;
+    if (_highPriority)
+      this->sensorBatchQueue_.push_back(req);
+    else
+      this->rpcQueue_.push_back(req);
+  }
+  this->wakeCv_.notify_one();
+
+  while (fut.wait_for(std::chrono::milliseconds(100)) !=
+         std::future_status::ready)
+  {
+    if (this->stopping_.load(std::memory_order_acquire))
+      return false;
+  }
+
+  _repliesOut = fut.get();
+  return !_repliesOut.empty();
+}
+
+bool RemoteFilamentServer::EnqueueSensorBatchDirectAndWait(
+    const uint8_t *_reqData,
+    size_t _reqLen,
+    const proto::RemoteTransport::DirectReplySink &_sink)
+{
+  if (this->stopping_.load(std::memory_order_acquire))
+    return false;
+
+  auto req = std::make_shared<PendingRpc>();
+  req->kind = RpcKind::SensorBatch;
+  req->enqueuedAt = Clock::now();
+  req->sinkAlive = true;
+  req->directSink = &_sink;
+  if (_reqData && _reqLen > 0)
+    req->reqPayload.assign(_reqData, _reqData + _reqLen);
+  auto fut = req->promise.get_future();
+
+  {
+    std::lock_guard<std::mutex> lk(this->queueMtx_);
+    if (this->stopping_.load(std::memory_order_acquire))
+      return false;
+    this->sensorBatchQueue_.push_back(req);
+  }
+  this->wakeCv_.notify_one();
+
+  while (fut.wait_for(std::chrono::milliseconds(100)) !=
+         std::future_status::ready)
+  {
+    if (this->stopping_.load(std::memory_order_acquire))
+    {
+      std::lock_guard<std::mutex> slk(req->sinkMtx);
+      req->sinkAlive = false;
+      req->directSink = nullptr;
+      return false;
+    }
+  }
+
+  (void)fut.get();
+  return true;
+}
+
+// ===========================================================================
+// Main Loop (Strict Sensor Priority Over Viewport Frames)
+// ===========================================================================
+
+int RemoteFilamentServer::Run(std::atomic<bool> &_stopFlag)
+{
+  const auto frameInterval = (this->opts_.targetFps > 0.0)
+      ? std::chrono::duration_cast<Clock::duration>(
+            std::chrono::duration<double>(1.0 / this->opts_.targetFps))
+      : Clock::duration::zero();
+
+  auto nextViewportTick = Clock::now();
+  auto lastGcCheck = Clock::now();
+
+  while (!_stopFlag.load(std::memory_order_acquire) &&
+         !this->stopping_.load(std::memory_order_acquire))
+  {
+    // 1. Disconnects & idle client GC
+    this->DrainDisconnects();
+    const auto now = Clock::now();
+    if (this->opts_.clientTimeoutSec > 0.0 &&
+        (now - lastGcCheck) >= std::chrono::milliseconds(500))
+    {
+      this->GarbageCollectTimedOutClients();
+      lastGcCheck = now;
+    }
+
+    // 2. Apply all pending scene deltas before any sensor render or RPC
+    this->DrainDeltas();
+
+    // 3. STRICT PRIORITY: process all pending SensorBatch RPCs before viewport!
+    bool processedSensors = false;
+    {
+      std::lock_guard<std::mutex> lk(this->queueMtx_);
+      processedSensors = !this->sensorBatchQueue_.empty();
+    }
+    if (processedSensors)
+    {
+      this->ProcessSensorBatches();
+      if (frameInterval > Clock::duration::zero())
+      {
+        const auto afterSensors = Clock::now();
+        if (nextViewportTick < afterSensors)
+          nextViewportTick = afterSensors;
+      }
+      continue;
+    }
+
+    // 4. Process control/query RPCs
+    this->ProcessControlRpcs();
+
+    {
+      std::lock_guard<std::mutex> lk(this->queueMtx_);
+      if (!this->sensorBatchQueue_.empty())
+        continue;
+    }
+
+    // 5. Render active GUI viewports if due
+    bool hasActiveViewport = false;
+    for (const auto &[key, vp] : this->viewports_)
+    {
+      if (vp && vp->active && vp->camView && vp->shmWriter.IsOpen())
+      {
+        hasActiveViewport = true;
+        break;
+      }
+    }
+
+    if (hasActiveViewport)
+    {
+      const auto tNow = Clock::now();
+      if (frameInterval == Clock::duration::zero() || tNow >= nextViewportTick)
+      {
+        this->RenderDueViewports();
+        if (this->opts_.exitAfterScreenshot && this->screenshotSaved_)
+          break;
+        if (this->opts_.maxFrames > 0 &&
+            this->totalViewportFrames_ >= this->opts_.maxFrames)
+        {
+          break;
+        }
+        if (frameInterval > Clock::duration::zero())
+        {
+          nextViewportTick += frameInterval;
+          const auto afterVp = Clock::now();
+          if (nextViewportTick < afterVp)
+            nextViewportTick = afterVp;
+        }
+      }
+    }
+
+    // 6. Sleep until either work arrives or next viewport deadline
+    if (!hasActiveViewport || frameInterval > Clock::duration::zero())
+    {
+      const auto wakeTarget = hasActiveViewport
+          ? nextViewportTick
+          : (Clock::now() + std::chrono::milliseconds(50));
+      std::unique_lock<std::mutex> lk(this->queueMtx_);
+      this->wakeCv_.wait_until(lk, wakeTarget, [&]() {
+        return _stopFlag.load(std::memory_order_acquire) ||
+               this->stopping_.load(std::memory_order_acquire) ||
+               !this->sensorBatchQueue_.empty() || !this->rpcQueue_.empty() ||
+               !this->deltaQueue_.empty() || !this->disconnectQueue_.empty();
+      });
+    }
+  }
+
+  this->prof_.MaybeLogAndReset(true);
+  this->stopping_.store(true, std::memory_order_release);
+  this->AbortPendingRpcs();
+  return 0;
+}
+
+void RemoteFilamentServer::DrainDisconnects()
+{
+  std::deque<proto::ClientDisconnect> msgs;
+  {
+    std::lock_guard<std::mutex> lk(this->queueMtx_);
+    msgs.swap(this->disconnectQueue_);
+  }
+  for (const auto &msg : msgs)
+    this->RemoveClient(msg.client_id, msg.namespace_prefix);
+}
+
+void RemoteFilamentServer::GarbageCollectTimedOutClients()
+{
+  if (this->opts_.clientTimeoutSec <= 0.0)
+    return;
+
+  const auto now = Clock::now();
+  const auto timeoutDur = std::chrono::duration_cast<Clock::duration>(
+      std::chrono::duration<double>(this->opts_.clientTimeoutSec));
+
+  std::vector<std::pair<uint64_t, std::string>> expired;
+  for (const auto &[cid, cs] : this->clients_)
+  {
+    if (cs.role == proto::ClientRole::Authoritative)
+      continue;
+    if ((now - cs.lastActivity) > timeoutDur)
+      expired.emplace_back(cid, cs.namespacePrefix);
+  }
+
+  for (const auto &[cid, ns] : expired)
+  {
+    std::cerr << "[gz_remote_filament_server] GC timed-out client_id=" << cid
+              << " namespace='" << ns << "'" << std::endl;
+    this->RemoveClient(cid, ns);
+  }
+}
+
+void RemoteFilamentServer::RemoveClient(
+    uint64_t _clientId, const std::string &_nsPrefix)
+{
+  std::string nsToClear = _nsPrefix;
+  bool wasAuthoritative = false;
+
+  if (auto it = this->clients_.find(_clientId); it != this->clients_.end())
+  {
+    if (nsToClear.empty())
+      nsToClear = it->second.namespacePrefix;
+    wasAuthoritative =
+        (it->second.role == proto::ClientRole::Authoritative) ||
+        (_clientId == this->authoritativeClientId_);
+    this->clients_.erase(it);
+  }
+  else if (_clientId != 0 && _clientId == this->authoritativeClientId_)
+  {
+    wasAuthoritative = true;
+    if (nsToClear.empty())
+      nsToClear = "world";
+  }
+
+  // Destroy any viewports owned by this client
+  for (auto it = this->viewports_.begin(); it != this->viewports_.end();)
+  {
+    if (it->first.clientId == _clientId)
+    {
+      auto &vp = it->second;
+      if (vp)
+      {
+        vp->shmWriter.Close(true);
+        if (this->engine_ && vp->ownedCamView)
+          this->engine_->DestroyCameraView(vp->ownedCamView);
+        vp->camView = nullptr;
+      }
+      it = this->viewports_.erase(it);
+    }
+    else
+    {
+      ++it;
+    }
+  }
+
+  if (wasAuthoritative)
+  {
+    this->authoritativePresent_ = false;
+    this->authoritativeClientId_ = 0;
+    this->ClearNamespace("world");
+    this->worldEpoch_ += 1;
+    this->worldLatestSeq_ = 0;
+    if (this->opts_.verbose)
+    {
+      std::cerr << "[gz_remote_filament_server] Authoritative client "
+                << _clientId << " disconnected; world cleared, epoch="
+                << this->worldEpoch_ << std::endl;
+    }
+    return;
+  }
+
+  if (!nsToClear.empty() && nsToClear != "world")
+  {
+    this->ClearNamespace(nsToClear);
+    this->namespaces_.erase(nsToClear);
+    if (this->opts_.verbose)
+    {
+      std::cerr << "[gz_remote_filament_server] Garbage-collected overlay client "
+                << _clientId << " namespace='" << nsToClear << "'" << std::endl;
+    }
+  }
+}
+
+void RemoteFilamentServer::DrainDeltas()
+{
+  std::deque<proto::SceneDeltaBatch> batches;
+  {
+    std::lock_guard<std::mutex> lk(this->queueMtx_);
+    batches.swap(this->deltaQueue_);
+  }
+  for (const auto &batch : batches)
+    this->ApplyDeltaBatch(batch);
+}
+
+void RemoteFilamentServer::ProcessSensorBatches()
+{
+  while (!this->stopping_.load(std::memory_order_acquire))
+  {
+    std::shared_ptr<PendingRpc> req;
+    {
+      std::lock_guard<std::mutex> lk(this->queueMtx_);
+      if (this->sensorBatchQueue_.empty())
+        break;
+      req = std::move(this->sensorBatchQueue_.front());
+      this->sensorBatchQueue_.pop_front();
+    }
+    const auto tDeq = Clock::now();
+    this->DrainDeltas();
+    const auto tAfterDrain = Clock::now();
+    size_t replyBytes = 0;
+    std::vector<std::vector<uint8_t>> replies;
+    {
+      std::lock_guard<std::mutex> slk(req->sinkMtx);
+      if (req->sinkAlive && req->directSink)
+      {
+        replyBytes = this->HandleSensorBatchDirect(
+            req->reqPayload.data(), req->reqPayload.size(),
+            req->directSink, nullptr);
+      }
+      else if (!req->directSink &&
+               !this->stopping_.load(std::memory_order_acquire))
+      {
+        std::vector<uint8_t> fallback;
+        replyBytes = this->HandleSensorBatchDirect(
+            req->reqPayload.data(), req->reqPayload.size(),
+            nullptr, &fallback);
+        if (!fallback.empty())
+          replies.push_back(std::move(fallback));
+      }
+    }
+    const auto tAfterHandle = Clock::now();
+    if (this->prof_.enabled)
+    {
+      this->prof_.sumQueueWaitUs +=
+          std::chrono::duration<double, std::micro>(tDeq - req->enqueuedAt).count();
+      this->prof_.sumDrainDeltasUs +=
+          std::chrono::duration<double, std::micro>(tAfterDrain - tDeq).count();
+      this->prof_.sumTotalHandleUs +=
+          std::chrono::duration<double, std::micro>(tAfterHandle - tAfterDrain).count();
+      this->prof_.totalReplyBytes += replyBytes;
+      this->prof_.batches += 1;
+      this->prof_.MaybeLogAndReset(false);
+    }
+    try
+    {
+      req->promise.set_value(std::move(replies));
+    }
+    catch (...)
+    {
+    }
+  }
+}
+
+void RemoteFilamentServer::ProcessControlRpcs()
+{
+  while (!this->stopping_.load(std::memory_order_acquire))
+  {
+    std::shared_ptr<PendingRpc> req;
+    {
+      std::lock_guard<std::mutex> lk(this->queueMtx_);
+      if (!this->sensorBatchQueue_.empty())
+        break;
+      if (this->rpcQueue_.empty())
+        break;
+      req = std::move(this->rpcQueue_.front());
+      this->rpcQueue_.pop_front();
+    }
+
+    this->DrainDeltas();
+
+    std::vector<std::vector<uint8_t>> replies;
+    const uint8_t *d = req->reqPayload.data();
+    const size_t n = req->reqPayload.size();
+
+    switch (req->kind)
+    {
+      case RpcKind::Handshake:
+        replies.push_back(this->HandleHandshake(d, n));
+        break;
+      case RpcKind::Snapshot:
+        replies = this->HandleSnapshot(d, n);
+        break;
+      case RpcKind::SceneMeta:
+        replies.push_back(this->HandleSceneMeta(d, n));
+        break;
+      case RpcKind::RayPick:
+        replies.push_back(this->HandleRayPick(d, n));
+        break;
+      case RpcKind::ViewportConfig:
+        replies.push_back(this->HandleViewportConfig(d, n));
+        break;
+      case RpcKind::AssetBlob:
+        replies.push_back(this->HandleAssetBlob(d, n));
+        break;
+      case RpcKind::RendererSettings:
+        replies.push_back(this->HandleRendererSettings(d, n));
+        break;
+      case RpcKind::SensorBatch:
+        replies.push_back(this->HandleSensorBatch(d, n));
+        break;
+    }
+
+    try
+    {
+      req->promise.set_value(std::move(replies));
+    }
+    catch (...)
+    {
+    }
+  }
+}
+
+// ===========================================================================
+// Protocol v2 RPC Handlers
+// ===========================================================================
+
+uint64_t RemoteFilamentServer::CapabilitiesMask() const
+{
+  return proto::kCapRayTracing | proto::kCapRayTable | proto::kCapAreaLights |
+         proto::kCapHdriSky | proto::kCapSegmentation | proto::kCapThermal;
+}
+
+std::vector<uint8_t> RemoteFilamentServer::HandleHandshake(
+    const uint8_t *_data, size_t _len)
+{
+  proto::HandshakeRequest req;
+  proto::HandshakeReply rep;
+  rep.protocol_version = proto::kProtocolVersion;
+  rep.backend_name =
+      "gz_remote_filament_server(" +
+      (this->engine_ ? this->engine_->BackendShortName() : std::string("none")) +
+      ")";
+  rep.capabilities_mask = this->CapabilitiesMask();
+  rep.supported_transports = proto::kTransportShm;
+
+  if (!proto::Decode(_data, _len, req))
+  {
+    rep.accepted = 0;
+    rep.error_message = "Malformed HandshakeRequest";
+    return proto::Encode(rep);
+  }
+
+  if (req.protocol_version != proto::kProtocolVersion)
+  {
+    rep.accepted = 0;
+    rep.error_message = "Unsupported protocol version: " +
+                        std::to_string(req.protocol_version);
+    return proto::Encode(rep);
+  }
+
+  const uint64_t cid = this->nextClientId_++;
+  ClientSession cs;
+  cs.clientId = cid;
+  cs.role = req.role;
+  cs.clientName = req.client_name;
+  cs.assetRootUris = req.asset_root_uris;
+  cs.lastActivity = Clock::now();
+  cs.active = true;
+
+  if (req.role == proto::ClientRole::Authoritative)
+  {
+    bool needWorldReset = (this->authoritativeClientId_ != 0);
+    // Standalone-before-Authoritative demotion: if a standalone GUI client
+    // joined first and wrote into "world", demote it cleanly to gui/<cid> and
+    // reset "world" + bump epoch for the new authoritative server.
+    for (auto &[existingId, existingCs] : this->clients_)
+    {
+      if (existingCs.role == proto::ClientRole::Standalone &&
+          existingCs.namespacePrefix == "world")
+      {
+        needWorldReset = true;
+        existingCs.namespacePrefix = "gui/" + std::to_string(existingId);
+        this->GetOrCreateNamespace(existingCs.namespacePrefix);
+        for (auto &[vk, vp] : this->viewports_)
+        {
+          if (vp && vp->clientId == existingId && vp->namespacePrefix == "world")
+            vp->namespacePrefix = existingCs.namespacePrefix;
+        }
+      }
+    }
+    if (needWorldReset)
+    {
+      this->ClearNamespace("world");
+      this->worldEpoch_ += 1;
+      this->worldLatestSeq_ = 0;
+    }
+    cs.namespacePrefix = "world";
+    this->authoritativeClientId_ = cid;
+    this->authoritativePresent_ = true;
+  }
+  else if (req.role == proto::ClientRole::OverlayClient)
+  {
+    cs.namespacePrefix = "gui/" + std::to_string(cid);
+  }
+  else
+  {
+    cs.namespacePrefix =
+        this->authoritativePresent_ ? ("gui/" + std::to_string(cid)) : "world";
+  }
+
+  cs.lastEpoch = this->worldEpoch_;
+  this->clients_[cid] = cs;
+  this->GetOrCreateNamespace(cs.namespacePrefix);
+
+  rep.accepted = 1;
+  rep.authoritative_present = this->authoritativePresent_ ? 1 : 0;
+  rep.client_id = cid;
+  rep.world_epoch = this->worldEpoch_;
+
+  if (this->opts_.verbose)
+  {
+    std::cerr << "[gz_remote_filament_server] Handshake accepted: client_id="
+              << cid << " role=" << static_cast<int>(req.role) << " ns='"
+              << cs.namespacePrefix << "' auth_present="
+              << static_cast<int>(rep.authoritative_present)
+              << " epoch=" << rep.world_epoch << std::endl;
+  }
+  return proto::Encode(rep);
+}
+
+std::vector<std::vector<uint8_t>> RemoteFilamentServer::HandleSnapshot(
+    const uint8_t *_data, size_t _len)
+{
+  proto::SnapshotRequest req;
+  if (proto::Decode(_data, _len, req))
+    this->TouchClient(req.client_id);
+
+  constexpr size_t kMaxItemsPerChunk = 64u;
+  std::vector<proto::SnapshotChunk> chunks;
+
+  auto nextChunk = [&]() -> proto::SnapshotChunk & {
+    proto::SnapshotChunk c;
+    c.world_epoch = this->worldEpoch_;
+    c.batch.namespace_prefix = "world";
+    c.batch.world_epoch = this->worldEpoch_;
+    c.batch.seq = this->worldLatestSeq_;
+    c.batch.clear_namespace = chunks.empty();
+    chunks.push_back(std::move(c));
+    return chunks.back();
+  };
+
+  auto &first = nextChunk();
+  if (this->hasWorldSceneConfig_)
+  {
+    first.batch.has_scene_config = true;
+    first.batch.scene_config = this->lastWorldSceneConfig_;
+  }
+
+  auto itemCount = [](const proto::SceneDeltaBatch &_b) -> size_t {
+    return _b.materials.size() + _b.nodes.size() + _b.lights.size() +
+           _b.sensors.size() + _b.dynamic_geoms.size();
+  };
+
+  if (auto *world = this->FindNamespace("world"))
+  {
+    for (const auto &[id, rec] : world->materials)
+    {
+      if (itemCount(chunks.back().batch) >= kMaxItemsPerChunk)
+        nextChunk();
+      chunks.back().batch.materials.push_back(rec.spec);
+    }
+    for (const auto &[id, rec] : world->nodes)
+    {
+      if (itemCount(chunks.back().batch) >= kMaxItemsPerChunk)
+        nextChunk();
+      chunks.back().batch.nodes.push_back(rec.spec);
+    }
+    for (const auto &[id, rec] : world->lights)
+    {
+      if (itemCount(chunks.back().batch) >= kMaxItemsPerChunk)
+        nextChunk();
+      chunks.back().batch.lights.push_back(rec.spec);
+    }
+    for (const auto &[id, rec] : world->sensors)
+    {
+      if (!rec)
+        continue;
+      if (itemCount(chunks.back().batch) >= kMaxItemsPerChunk)
+        nextChunk();
+      chunks.back().batch.sensors.push_back(rec->spec);
+    }
+    for (const auto &[id, rec] : world->dynamicGeoms)
+    {
+      if (itemCount(chunks.back().batch) >= kMaxItemsPerChunk)
+        nextChunk();
+      chunks.back().batch.dynamic_geoms.push_back(rec.spec);
+    }
+  }
+
+  const uint32_t total = static_cast<uint32_t>(chunks.size());
+  std::vector<std::vector<uint8_t>> encoded;
+  encoded.reserve(total);
+  for (uint32_t i = 0; i < total; ++i)
+  {
+    chunks[i].chunk_index = i;
+    chunks[i].total_chunks = total;
+    encoded.push_back(proto::Encode(chunks[i]));
+  }
+  return encoded;
+}
+
+std::vector<uint8_t> RemoteFilamentServer::HandleSceneMeta(
+    const uint8_t *_data, size_t _len)
+{
+  proto::SceneMetaRequest req;
+  if (proto::Decode(_data, _len, req))
+    this->TouchClient(req.client_id);
+
+  proto::SceneMetaReply rep;
+  rep.world_epoch = this->worldEpoch_;
+  rep.latest_seq = this->worldLatestSeq_;
+  rep.authoritative_present = this->authoritativePresent_ ? 1 : 0;
+
+  if (auto *world = this->FindNamespace("world"))
+  {
+    // Precompute world matrices, world poses, and parent->children adjacency
+    // so link/model parent nodes aggregate tight oriented local AABBs from all
+    // descendant visuals (required for SelectEntities wireframes).
+    std::unordered_map<uint64_t, gz::math::Matrix4d> worldMats;
+    std::unordered_map<uint64_t, gz::math::Pose3d> worldPoses;
+    std::unordered_map<uint64_t, std::vector<uint64_t>> childrenOf;
+    worldMats.reserve(world->nodes.size());
+    worldPoses.reserve(world->nodes.size());
+
+    for (const auto &[nid, rec] : world->nodes)
+    {
+      worldMats[nid] = this->ComputeNodeWorldMatrix(*world, nid);
+      worldPoses[nid] = this->ComputeNodeWorldPose(*world, nid);
+      if (rec.spec.parent_id != 0)
+        childrenOf[rec.spec.parent_id].push_back(nid);
+    }
+
+    auto accumulateBounds = [&](uint64_t _rootId,
+                                const gz::math::Pose3d &_rootWorldPose,
+                                gz::math::Vector3d &_wMin,
+                                gz::math::Vector3d &_wMax,
+                                gz::math::Vector3d &_lMin,
+                                gz::math::Vector3d &_lMax) -> bool {
+      const gz::math::Pose3d invRoot = _rootWorldPose.Inverse();
+      bool any = false;
+      std::vector<uint64_t> stack;
+      std::unordered_set<uint64_t> visited;
+      stack.push_back(_rootId);
+      while (!stack.empty())
+      {
+        const uint64_t cur = stack.back();
+        stack.pop_back();
+        if (!visited.insert(cur).second)
+          continue;
+
+        if (auto nit = world->nodes.find(cur);
+            nit != world->nodes.end() && nit->second.visual &&
+            nit->second.visual->unscaledLocalAabb.Valid())
+        {
+          const BvhAabb &ub = nit->second.visual->unscaledLocalAabb;
+          const auto &wm = worldMats[cur];
+          const double xs[2] = {ub.bmin.x, ub.bmax.x};
+          const double ys[2] = {ub.bmin.y, ub.bmax.y};
+          const double zs[2] = {ub.bmin.z, ub.bmax.z};
+          for (int ix = 0; ix < 2; ++ix)
+          {
+            for (int iy = 0; iy < 2; ++iy)
+            {
+              for (int iz = 0; iz < 2; ++iz)
+              {
+                const gz::math::Vector3d wc =
+                    wm * gz::math::Vector3d(xs[ix], ys[iy], zs[iz]);
+                const gz::math::Vector3d lc = invRoot.CoordPositionAdd(wc);
+                if (!any)
+                {
+                  _wMin = _wMax = wc;
+                  _lMin = _lMax = lc;
+                  any = true;
+                }
+                else
+                {
+                  _wMin.Min(wc);
+                  _wMax.Max(wc);
+                  _lMin.Min(lc);
+                  _lMax.Max(lc);
+                }
+              }
+            }
+          }
+        }
+        if (auto cit = childrenOf.find(cur); cit != childrenOf.end())
+        {
+          for (uint64_t ch : cit->second)
+            stack.push_back(ch);
+        }
+      }
+      return any;
+    };
+
+    rep.entries.reserve(world->nodes.size() + world->lights.size());
+    for (const auto &[nodeId, rec] : world->nodes)
+    {
+      proto::SceneMetaEntry entry;
+      entry.entity_id = rec.spec.entity_id;
+      entry.visual_id = rec.spec.node_id;
+      entry.parent_id = rec.spec.parent_id;
+      entry.name = rec.spec.name;
+      entry.is_visual = rec.spec.is_visual;
+      entry.is_light = false;
+
+      const gz::math::Pose3d &wp = worldPoses[nodeId];
+      entry.world_pose = ToWirePose(wp);
+
+      gz::math::Vector3d wMin, wMax, lMin, lMax;
+      if (accumulateBounds(nodeId, wp, wMin, wMax, lMin, lMax))
+      {
+        entry.aabb_min = {wMin.X(), wMin.Y(), wMin.Z()};
+        entry.aabb_max = {wMax.X(), wMax.Y(), wMax.Z()};
+        entry.has_local_aabb = true;
+        entry.local_aabb_min = {lMin.X(), lMin.Y(), lMin.Z()};
+        entry.local_aabb_max = {lMax.X(), lMax.Y(), lMax.Z()};
+      }
+      rep.entries.push_back(std::move(entry));
+    }
+
+    for (const auto &[lightId, rec] : world->lights)
+    {
+      proto::SceneMetaEntry entry;
+      entry.entity_id = 0;
+      entry.visual_id = rec.spec.light_id;
+      entry.parent_id = rec.spec.parent_id;
+      entry.name = rec.spec.name;
+      entry.is_visual = false;
+      entry.is_light = true;
+      gz::math::Pose3d lp = FromWirePose(rec.spec.local_pose);
+      if (rec.spec.parent_id != 0)
+        lp = this->ComputeNodeWorldPose(*world, rec.spec.parent_id) * lp;
+      entry.world_pose = ToWirePose(lp);
+      rep.entries.push_back(std::move(entry));
+    }
+  }
+
+  return proto::Encode(rep);
+}
+
+std::vector<uint8_t> RemoteFilamentServer::HandleRayPick(
+    const uint8_t *_data, size_t _len)
+{
+  proto::RayPickReply rep;
+  proto::RayPickRequest req;
+  if (!proto::Decode(_data, _len, req))
+    return proto::Encode(rep);
+
+  this->TouchClient(req.client_id);
+  this->EnsureTlasBuilt();
+
+  BvhVec3 rayOrigin{0.0f, 0.0f, 0.0f};
+  BvhVec3 rayDir{1.0f, 0.0f, 0.0f};
+  bool validRay = false;
+
+  if (req.use_explicit_ray)
+  {
+    rayOrigin = {static_cast<float>(req.ray_origin.x),
+                 static_cast<float>(req.ray_origin.y),
+                 static_cast<float>(req.ray_origin.z)};
+    rayDir = Normalize({static_cast<float>(req.ray_dir.x),
+                        static_cast<float>(req.ray_dir.y),
+                        static_cast<float>(req.ray_dir.z)});
+    validRay = true;
+  }
+  else
+  {
+    gz::math::Pose3d camPose;
+    uint32_t w = 640, h = 480;
+    double hfov = 1.0471975511965976;
+    bool isOrtho = false;
+    if (this->FindCameraForPick(
+            req.client_id, req.camera_id, camPose, w, h, hfov, isOrtho))
+    {
+      const double ndcX = static_cast<double>(req.u) * 2.0 - 1.0;
+      const double ndcY = 1.0 - static_cast<double>(req.v) * 2.0;
+      const double aspect = (h > 0) ? (static_cast<double>(w) / h) : 1.0;
+      if (isOrtho)
+      {
+        const double halfH = 10.0;
+        const double halfW = halfH * aspect;
+        const gz::math::Vector3d localOff(0.0, -ndcX * halfW, ndcY * halfH);
+        const gz::math::Vector3d orig =
+            camPose.Pos() + camPose.Rot().RotateVector(localOff);
+        const gz::math::Vector3d dir =
+            camPose.Rot().RotateVector(gz::math::Vector3d::UnitX).Normalized();
+        rayOrigin = {static_cast<float>(orig.X()),
+                     static_cast<float>(orig.Y()),
+                     static_cast<float>(orig.Z())};
+        rayDir = {static_cast<float>(dir.X()),
+                  static_cast<float>(dir.Y()),
+                  static_cast<float>(dir.Z())};
+      }
+      else
+      {
+        const double tanHalfH = std::tan(hfov * 0.5);
+        const double tanHalfV = tanHalfH / aspect;
+        const gz::math::Vector3d localDir(1.0, -ndcX * tanHalfH, ndcY * tanHalfV);
+        const gz::math::Vector3d dir =
+            camPose.Rot().RotateVector(localDir).Normalized();
+        rayOrigin = {static_cast<float>(camPose.Pos().X()),
+                     static_cast<float>(camPose.Pos().Y()),
+                     static_cast<float>(camPose.Pos().Z())};
+        rayDir = {static_cast<float>(dir.X()),
+                  static_cast<float>(dir.Y()),
+                  static_cast<float>(dir.Z())};
+      }
+      validRay = true;
+    }
+  }
+
+  if (validRay && !this->tlas_.Empty())
+  {
+    const RayHit hit = this->tlas_.TraceRay(
+        rayOrigin, rayDir, 1e-4f, 1e6f, req.visibility_mask, 0.0f);
+    if (hit.hit)
+    {
+      rep.hit = 1;
+      rep.entity_id = hit.entityId;
+      rep.visual_id = hit.nodeId;
+      rep.visual_name = hit.visualName;
+      rep.distance = static_cast<double>(hit.t);
+      rep.hit_pos[0] = static_cast<double>(hit.position.x);
+      rep.hit_pos[1] = static_cast<double>(hit.position.y);
+      rep.hit_pos[2] = static_cast<double>(hit.position.z);
+      rep.hit_normal[0] = static_cast<double>(hit.normal.x);
+      rep.hit_normal[1] = static_cast<double>(hit.normal.y);
+      rep.hit_normal[2] = static_cast<double>(hit.normal.z);
+    }
+  }
+
+  return proto::Encode(rep);
+}
+
+std::vector<uint8_t> RemoteFilamentServer::HandleSensorBatch(
+    const uint8_t *_data, size_t _len)
+{
+  std::vector<uint8_t> out;
+  this->HandleSensorBatchDirect(_data, _len, nullptr, &out);
+  return out;
+}
+
+bool RemoteFilamentServer::EnsureSensorPool(
+    SensorRecord &_rec, uint64_t _neededSlotBytes)
+{
+  if (this->sensorBufferKind_ == proto::BufferKind::InlineCpu ||
+      _neededSlotBytes == 0)
+  {
+    return false;
+  }
+  if (_rec.bufferWriter.IsOpen() &&
+      _rec.bufferWriter.SlotSizeBytes() >= _neededSlotBytes)
+  {
+    return true;
+  }
+#ifdef _WIN32
+  const uint32_t pidTag = static_cast<uint32_t>(GetCurrentProcessId());
+#else
+  const uint32_t pidTag = static_cast<uint32_t>(::getpid());
+#endif
+  if (_rec.poolId == 0)
+  {
+    const uint32_t localSeq = this->nextSensorPoolId_++;
+    _rec.poolId = ((pidTag & 0xFFFFu) << 16) | (localSeq & 0xFFFFu);
+    if (_rec.poolId == 0)
+      _rec.poolId = 1u;
+  }
+  _rec.poolGeneration += 1u;
+
+  const std::string shmSessionKey =
+      this->opts_.session + "_p" + std::to_string(pidTag);
+  const std::string shmName = proto::MakeShmSensorName(
+      shmSessionKey, _rec.spec.sensor_id, _rec.poolGeneration);
+  if (!_rec.bufferWriter.Create(
+          _rec.poolId, _neededSlotBytes, shmName, _rec.poolGeneration,
+          this->sensorBufferKind_))
+  {
+    return false;
+  }
+  if (this->opts_.verbose)
+  {
+    std::cerr << "[gz_remote_filament_server] Sensor buffer pool created: "
+                 "sensor_id="
+              << _rec.spec.sensor_id << " pool_id=" << _rec.poolId
+              << " gen=" << _rec.poolGeneration
+              << " kind=" << static_cast<int>(_rec.bufferWriter.Kind())
+              << " iosurface_id=" << _rec.bufferWriter.IosurfaceId()
+              << " shm='" << _rec.bufferWriter.PoolName()
+              << "' slot_bytes=" << _rec.bufferWriter.SlotSizeBytes()
+              << std::endl;
+  }
+  return true;
+}
+
+void RemoteFilamentServer::ClampDepthPlaneInPlace(
+    SensorRecord &_rec,
+    float *_depth,
+    uint32_t _w,
+    uint32_t _h,
+    double _hfov,
+    double _nearClip,
+    double _farClip)
+{
+  if (!_depth || _w == 0 || _h == 0)
+    return;
+
+  const size_t total = static_cast<size_t>(_w) * _h;
+  if (_rec.cachedSlopeW != _w || _rec.cachedSlopeH != _h ||
+      std::abs(_rec.cachedSlopeHfov - _hfov) > 1e-9 ||
+      std::abs(_rec.cachedSlopeFar - _farClip) > 1e-9 ||
+      _rec.maxDepthLut.size() != total)
+  {
+    _rec.cachedSlopeW = _w;
+    _rec.cachedSlopeH = _h;
+    _rec.cachedSlopeHfov = _hfov;
+    _rec.cachedSlopeFar = _farClip;
+    _rec.maxDepthLut.resize(total);
+    const double fx = (_w * 0.5) / std::tan(_hfov * 0.5);
+    const double fy = fx;
+    const double cx = _w * 0.5;
+    const double cy = _h * 0.5;
+    const double farLim = std::max(0.0, _farClip - 1e-6);
+    std::vector<double> colK2(_w);
+    for (uint32_t u = 0; u < _w; ++u)
+    {
+      const double ku = -(u + 0.5 - cx) / fx;
+      colK2[u] = ku * ku;
+    }
+    for (uint32_t v = 0; v < _h; ++v)
+    {
+      const double kv = -(v + 0.5 - cy) / fy;
+      const double onePlusKv2 = 1.0 + kv * kv;
+      float *dst = _rec.maxDepthLut.data() + static_cast<size_t>(v) * _w;
+      for (uint32_t u = 0; u < _w; ++u)
+        dst[u] = static_cast<float>(farLim / std::sqrt(onePlusKv2 + colK2[u]));
+    }
+  }
+
+  const float minVal = -std::numeric_limits<float>::infinity();
+  const float maxVal = std::numeric_limits<float>::infinity();
+  const float nearF = static_cast<float>(_nearClip + 1e-6);
+  const float *maxD = _rec.maxDepthLut.data();
+
+  for (size_t i = 0; i < total; ++i)
+  {
+    const float d = _depth[i];
+    if (!(d <= maxD[i]))
+      _depth[i] = maxVal;
+    else if (d < nearF)
+      _depth[i] = minVal;
+  }
+}
+
+size_t RemoteFilamentServer::HandleSensorBatchDirect(
+    const uint8_t *_data,
+    size_t _len,
+    const proto::RemoteTransport::DirectReplySink *_sink,
+    std::vector<uint8_t> *_fallbackOut)
+{
+  if (_fallbackOut)
+    _fallbackOut->clear();
+
+  proto::SensorBatchTrigger trig;
+  proto::SensorBatchResult emptyRes;
+  emptyRes.world_epoch = this->worldEpoch_;
+
+  if (!proto::Decode(_data, _len, trig) || !this->engine_)
+  {
+    if (_sink)
+    {
+      _sink->SendSensorBatchResult(emptyRes);
+      return proto::EncodedSize(emptyRes);
+    }
+    if (_fallbackOut)
+    {
+      *_fallbackOut = proto::Encode(emptyRes);
+      return _fallbackOut->size();
+    }
+    return 0;
+  }
+
+  this->TouchClient(trig.client_id);
+
+  // Per-item batched execution state: allows ALL GPU raster sensors in the
+  // batch to share ONE BeginFrame()/EndFrame()/FlushAndWait() while CPU
+  // multi-threaded SAH BVH Lidar runs in parallel during GPU execution!
+  struct BatchPlan
+  {
+    SensorRecord *rec = nullptr;
+    const proto::SensorTriggerItem *trigItem = nullptr;
+    gz::math::Pose3d pose;
+    uint32_t w = 0;
+    uint32_t h = 0;
+    uint32_t outMask = 0;
+    bool wantColor = false;
+    bool wantDepth = false;
+    bool wantFlat = false;
+    bool isLidar = false;
+
+    // External ring slot state
+    bool useExtPool = false;
+    uint32_t slot = proto::kSensorRingSlotNone;
+    uint8_t *slotBase = nullptr;
+    uint64_t depthOff = 0;
+    uint64_t rgbOff = 0;
+    uint64_t intenOff = 0;
+    uint64_t semOff = 0;
+    uint64_t thermOff = 0;
+
+    // Direct GPU readback destinations
+    uint8_t *colorReadbackDst = nullptr;
+    size_t colorReadbackBytes = 0;
+    float *depthReadbackDst = nullptr;
+    size_t depthReadbackCount = 0;
+    uint8_t *flatReadbackDst = nullptr;
+    size_t flatReadbackBytes = 0;
+
+    // Flat pass descriptor (Thermal or Segmentation)
+    std::vector<std::pair<FilamentVisualHandle *, uint32_t>> flatVisualColors;
+    filament::math::float4 flatClearColor{0.0f, 0.0f, 0.0f, 1.0f};
+    double nearClip = 0.05;
+    double farClip = 100.0;
+    double hfov = 1.0471975511965976;
+    float itemRenderMs = 0.0f;
+  };
+
+  std::vector<BatchPlan> plans;
+  plans.reserve(trig.items.size());
+
+  bool needGpuFrame = false;
+  bool needVisualList = false;
+  bool needTlas = false;
+
+  // Phase 1: Resolve sensors, configure targets & acquire external ring slots
+  for (const auto &item : trig.items)
+  {
+    SensorRecord *rec = this->FindSensor(trig.client_id, item.sensor_id);
+    if (!rec)
+    {
+      if (this->opts_.verbose)
+      {
+        std::cerr << "[gz_remote_filament_server] SensorBatch: unknown sensor_id="
+                  << item.sensor_id << " client_id=" << trig.client_id
+                  << std::endl;
+      }
+      continue;
+    }
+
+    BatchPlan bp;
+    bp.rec = rec;
+    bp.trigItem = &item;
+    bp.pose = FromWirePose(item.world_pose);
+    rec->lastWorldPose = bp.pose;
+    bp.outMask = (item.output_mask != 0) ? item.output_mask : rec->spec.output_mask;
+    bp.hfov = (rec->spec.hfov > 0.01 && rec->spec.hfov < 3.13)
+                  ? rec->spec.hfov : 1.0471975511965976;
+
+    const auto kind = rec->spec.kind;
+    if (kind == proto::SensorKind::GpuRays)
+    {
+      bp.isLidar = true;
+      needTlas = true;
+      const uint32_t hc =
+          std::max(1u, rec->spec.h_count > 0 ? rec->spec.h_count : rec->spec.width);
+      const uint32_t vc =
+          std::max(1u, rec->spec.v_count > 0 ? rec->spec.v_count : rec->spec.height);
+      const uint32_t rayN =
+          (rec->spec.has_ray_table && rec->spec.ray_table.ray_count > 0)
+              ? rec->spec.ray_table.ray_count
+              : (hc * vc);
+      bp.w = (rec->spec.has_ray_table && rec->spec.ray_table.ray_count > 0)
+                 ? rayN : hc;
+      bp.h = (rec->spec.has_ray_table && rec->spec.ray_table.ray_count > 0)
+                 ? 1u : vc;
+
+      const uint64_t dBytes = static_cast<uint64_t>(rayN) * sizeof(float);
+      bp.depthOff = 0u;
+      bp.intenOff = proto::AlignSensorPlaneOffset(dBytes);
+      const uint64_t totalSlot = bp.intenOff + dBytes;
+      if (totalSlot > 0 && this->EnsureSensorPool(*rec, totalSlot))
+      {
+        bp.slotBase = rec->bufferWriter.BeginWrite(bp.slot);
+        bp.useExtPool = (bp.slotBase != nullptr);
+      }
+      if (!bp.useExtPool)
+      {
+        rec->depthBuf.resize(rayN);
+        rec->intensityBuf.resize(rayN);
+      }
+      if (this->prof_.enabled)
+        this->prof_.lidarCount += 1;
+    }
+    else
+    {
+      bp.w = (item.width > 0) ? item.width : std::max(1u, rec->spec.width);
+      bp.h = (item.height > 0) ? item.height : std::max(1u, rec->spec.height);
+      const size_t n = static_cast<size_t>(bp.w) * bp.h;
+      const double baseNear = (rec->spec.near_clip > 0.0) ? rec->spec.near_clip : 0.05;
+      const double baseFar = (rec->spec.far_clip > baseNear) ? rec->spec.far_clip : 100.0;
+      bp.nearClip = (rec->spec.depth_near > 0.0) ? rec->spec.depth_near : baseNear;
+      bp.farClip = (rec->spec.depth_far > bp.nearClip) ? rec->spec.depth_far : baseFar;
+
+      if (kind == proto::SensorKind::Camera ||
+          kind == proto::SensorKind::WideAngleCamera)
+      {
+        bp.wantColor = true;
+        needGpuFrame = true;
+        // Zero-swizzle RGBA8 directly into IOSurface/SHM ring slot!
+        const uint64_t rgbaBytes = static_cast<uint64_t>(n) * 4u;
+        if (this->EnsureSensorPool(*rec, rgbaBytes))
+        {
+          bp.slotBase = rec->bufferWriter.BeginWrite(bp.slot);
+          bp.useExtPool = (bp.slotBase != nullptr);
+        }
+        if (bp.useExtPool)
+        {
+          bp.rgbOff = 0u;
+          bp.colorReadbackDst = bp.slotBase;
+          bp.colorReadbackBytes = static_cast<size_t>(rgbaBytes);
+        }
+        else
+        {
+          rec->rgbaTmpBuf.resize(static_cast<size_t>(rgbaBytes));
+          bp.colorReadbackDst = rec->rgbaTmpBuf.data();
+          bp.colorReadbackBytes = rec->rgbaTmpBuf.size();
+        }
+        if (this->prof_.enabled)
+          this->prof_.camCount += 1;
+      }
+      else if (kind == proto::SensorKind::DepthCamera ||
+               kind == proto::SensorKind::RgbdCamera)
+      {
+        bp.wantDepth =
+            (bp.outMask == 0) || ((bp.outMask & proto::kSensorOutDepth) != 0);
+        bp.wantColor =
+            (kind == proto::SensorKind::RgbdCamera && bp.outMask == 0) ||
+            ((bp.outMask & (proto::kSensorOutRgb | proto::kSensorOutRgba)) != 0);
+        needGpuFrame = needGpuFrame || bp.wantColor || bp.wantDepth;
+        needVisualList = needVisualList || bp.wantDepth;
+
+        const uint64_t dBytes = bp.wantDepth ? (static_cast<uint64_t>(n) * sizeof(float)) : 0u;
+        bp.depthOff = 0u;
+        bp.rgbOff = bp.wantDepth ? proto::AlignSensorPlaneOffset(dBytes) : 0u;
+        const uint64_t rgbaBytes = bp.wantColor ? (static_cast<uint64_t>(n) * 4u) : 0u;
+        const uint64_t totalSlot = bp.rgbOff + rgbaBytes;
+
+        if (totalSlot > 0 && this->EnsureSensorPool(*rec, totalSlot))
+        {
+          bp.slotBase = rec->bufferWriter.BeginWrite(bp.slot);
+          bp.useExtPool = (bp.slotBase != nullptr);
+        }
+
+        if (bp.wantDepth)
+        {
+          if (bp.useExtPool)
+          {
+            bp.depthReadbackDst = reinterpret_cast<float *>(bp.slotBase + bp.depthOff);
+          }
+          else
+          {
+            rec->depthBuf.resize(n);
+            bp.depthReadbackDst = rec->depthBuf.data();
+          }
+          bp.depthReadbackCount = n;
+        }
+        if (bp.wantColor)
+        {
+          if (bp.useExtPool)
+          {
+            bp.colorReadbackDst = bp.slotBase + bp.rgbOff;
+            bp.colorReadbackBytes = static_cast<size_t>(rgbaBytes);
+          }
+          else
+          {
+            rec->rgbaTmpBuf.resize(static_cast<size_t>(rgbaBytes));
+            bp.colorReadbackDst = rec->rgbaTmpBuf.data();
+            bp.colorReadbackBytes = rec->rgbaTmpBuf.size();
+          }
+        }
+        if (this->prof_.enabled)
+          this->prof_.rgbdCount += 1;
+      }
+      else if (kind == proto::SensorKind::ThermalCamera)
+      {
+        bp.wantFlat = true;
+        needGpuFrame = true;
+        needVisualList = true;
+
+        const uint64_t thermBytes = static_cast<uint64_t>(n) * sizeof(uint16_t);
+        bp.thermOff = 0u;
+        if (this->EnsureSensorPool(*rec, thermBytes))
+        {
+          bp.slotBase = rec->bufferWriter.BeginWrite(bp.slot);
+          bp.useExtPool = (bp.slotBase != nullptr);
+        }
+        rec->rgbaTmpBuf.resize(n * 4u);
+        bp.flatReadbackDst = rec->rgbaTmpBuf.data();
+        bp.flatReadbackBytes = rec->rgbaTmpBuf.size();
+      }
+      else if (kind == proto::SensorKind::SegmentationCamera)
+      {
+        bp.wantFlat = true;
+        needGpuFrame = true;
+        needVisualList = true;
+
+        const uint64_t semBytes = static_cast<uint64_t>(n) * sizeof(uint32_t);
+        bp.semOff = 0u;
+        bp.rgbOff = proto::AlignSensorPlaneOffset(semBytes);
+        const uint64_t rgbBytes = static_cast<uint64_t>(n) * 3u;
+        const uint64_t totalSlot = bp.rgbOff + rgbBytes;
+        if (this->EnsureSensorPool(*rec, totalSlot))
+        {
+          bp.slotBase = rec->bufferWriter.BeginWrite(bp.slot);
+          bp.useExtPool = (bp.slotBase != nullptr);
+        }
+        rec->rgbaTmpBuf.resize(n * 4u);
+        bp.flatReadbackDst = rec->rgbaTmpBuf.data();
+        bp.flatReadbackBytes = rec->rgbaTmpBuf.size();
+      }
+
+      if (!rec->camView)
+        rec->camView = this->engine_->CreateCameraView(false);
+      if (rec->camView)
+      {
+        this->engine_->ConfigureCameraView(
+            *rec->camView, bp.w, bp.h, bp.hfov, bp.nearClip, bp.farClip,
+            rec->spec.is_orthographic, rec->spec.visibility_mask,
+            bp.wantColor, bp.wantDepth, bp.wantFlat);
+        this->engine_->SetCameraWorldPose(*rec->camView, bp.pose);
+      }
+    }
+
+    plans.push_back(std::move(bp));
+  }
+
+  // Prepare visual list + pre-warm flat material instances BEFORE BeginFrame()
+  // so Filament commits every uniform buffer on BeginFrame()!
+  std::vector<FilamentVisualHandle *> allVisuals;
+  if (needVisualList)
+  {
+    this->CollectAllActiveVisuals(allVisuals);
+    (void)this->engine_->GetDepthMaterialInstance();
+    for (auto &bp : plans)
+    {
+      if (!bp.wantFlat)
+        continue;
+      const auto kind = bp.rec->spec.kind;
+      if (kind == proto::SensorKind::ThermalCamera)
+      {
+        const float res = (bp.rec->spec.thermal_resolution > 0.0f)
+                              ? bp.rec->spec.thermal_resolution : 0.01f;
+        const float amb = (bp.rec->spec.ambient_temp > 0.0f)
+                              ? bp.rec->spec.ambient_temp : 295.0f;
+        const float minT = (bp.rec->spec.thermal_min_temp > 0.0f)
+                               ? bp.rec->spec.thermal_min_temp : 0.0f;
+        const float maxT = (bp.rec->spec.thermal_max_temp > minT)
+                               ? bp.rec->spec.thermal_max_temp : 10000.0f;
+        auto encodeTemp = [&](float _tempK) -> uint32_t {
+          const float clamped = std::clamp(_tempK, minT, maxT);
+          const long raw = std::clamp(std::lround(clamped / res), 0l, 65535l);
+          return static_cast<uint32_t>(raw);
+        };
+        const uint32_t ambRaw = encodeTemp(amb);
+        bp.flatClearColor = {
+            ((ambRaw >> 0) & 0xFFu) / 255.0f,
+            ((ambRaw >> 8) & 0xFFu) / 255.0f,
+            0.0f, 1.0f};
+        bp.flatVisualColors.reserve(allVisuals.size());
+        for (auto *vis : allVisuals)
+        {
+          const uint32_t rgb24 =
+              encodeTemp(vis->hasTemperature ? vis->temperature : amb);
+          (void)this->engine_->GetFlatMaterialInstance(rgb24);
+          bp.flatVisualColors.emplace_back(vis, rgb24);
+        }
+      }
+      else if (kind == proto::SensorKind::SegmentationCamera)
+      {
+        const bool isPanoptic = (bp.rec->spec.segmentation_type == 1);
+        bp.flatClearColor = {0.0f, 0.0f, 0.0f, 1.0f};
+        bp.flatVisualColors.reserve(allVisuals.size());
+        uint32_t instCounter = 1u;
+        for (auto *vis : allVisuals)
+        {
+          const uint32_t id = isPanoptic
+                                  ? (((vis->label & 0xFFu) << 16) |
+                                     (instCounter++ & 0xFFFFu))
+                                  : (vis->label & 0xFFFFFFu);
+          (void)this->engine_->GetFlatMaterialInstance(id);
+          bp.flatVisualColors.emplace_back(vis, id);
+        }
+      }
+    }
+  }
+
+  // Phase 2: Submit ALL GPU sensor passes in ONE BeginFrame() / EndFrame()
+  // and queue all async readPixels commands (non-blocking!).
+  const auto tGpuSub0 = Clock::now();
+  if (needGpuFrame && this->engine_->BeginFrame())
+  {
+    // 2a. Color views first (materials untouched)
+    for (auto &bp : plans)
+    {
+      if (bp.wantColor && bp.rec->camView)
+        this->engine_->RenderColorView(*bp.rec->camView);
+    }
+    // 2b. Depth views (depth material override & restore)
+    for (auto &bp : plans)
+    {
+      if (bp.wantDepth && bp.rec->camView)
+        this->engine_->RenderDepthView(
+            *bp.rec->camView, bp.nearClip, bp.farClip, allVisuals);
+    }
+    // 2c. Flat views (Thermal & Segmentation)
+    for (auto &bp : plans)
+    {
+      if (bp.wantFlat && bp.rec->camView)
+        this->engine_->RenderFlatPassView(
+            *bp.rec->camView, bp.flatVisualColors, bp.flatClearColor);
+    }
+
+    // Queue ALL non-blocking GPU->CPU readPixels BEFORE EndFrame() so Metal
+    // packs every render pass + blit readback into ONE single command buffer!
+    auto *renderer = this->engine_->Renderer();
+    const bool packedDepth = this->engine_->PackedFloatTargets();
+    for (auto &bp : plans)
+    {
+      if (!bp.rec->camView)
+        continue;
+      if (bp.wantColor && bp.colorReadbackDst && bp.rec->camView->colorTarget.target)
+      {
+        renderer->readPixels(
+            bp.rec->camView->colorTarget.target, 0, 0, bp.w, bp.h,
+            filament::backend::PixelBufferDescriptor(
+                bp.colorReadbackDst, bp.colorReadbackBytes,
+                filament::backend::PixelDataFormat::RGBA,
+                filament::backend::PixelDataType::UBYTE));
+      }
+      if (bp.wantDepth && bp.depthReadbackDst && bp.rec->camView->depthTarget.target)
+      {
+        renderer->readPixels(
+            bp.rec->camView->depthTarget.target, 0, 0, bp.w, bp.h,
+            filament::backend::PixelBufferDescriptor(
+                bp.depthReadbackDst, bp.depthReadbackCount * sizeof(float),
+                packedDepth ? filament::backend::PixelDataFormat::RGBA
+                            : filament::backend::PixelDataFormat::R,
+                packedDepth ? filament::backend::PixelDataType::UBYTE
+                            : filament::backend::PixelDataType::FLOAT));
+      }
+      if (bp.wantFlat && bp.flatReadbackDst && bp.rec->camView->flatTarget.target)
+      {
+        renderer->readPixels(
+            bp.rec->camView->flatTarget.target, 0, 0, bp.w, bp.h,
+            filament::backend::PixelBufferDescriptor(
+                bp.flatReadbackDst, bp.flatReadbackBytes,
+                filament::backend::PixelDataFormat::RGBA,
+                filament::backend::PixelDataType::UBYTE));
+      }
+    }
+
+    this->engine_->EndFrame();
+  }
+  const auto tGpuSub1 = Clock::now();
+
+  // Phase 3: OVERLAP — execute ALL multi-threaded CPU SAH BVH GpuRays Lidar
+  // scans while Metal GPU executes the queued command buffer asynchronously!
+  const auto tLidar0 = Clock::now();
+  if (needTlas)
+  {
+    this->EnsureTlasBuilt();
+    for (auto &bp : plans)
+    {
+      if (!bp.isLidar)
+        continue;
+      const auto tl0 = Clock::now();
+      const auto &spec = bp.rec->spec;
+      const float rMin = static_cast<float>(
+          spec.range_min > 0.0 ? spec.range_min
+                               : (spec.near_clip > 0.0 ? spec.near_clip : 0.08));
+      const float rMax = static_cast<float>(
+          spec.range_max > rMin ? spec.range_max
+                                : (spec.far_clip > rMin ? spec.far_clip : 10.0));
+      float *dDst = bp.useExtPool
+                        ? reinterpret_cast<float *>(bp.slotBase + bp.depthOff)
+                        : bp.rec->depthBuf.data();
+      float *iDst = bp.useExtPool
+                        ? reinterpret_cast<float *>(bp.slotBase + bp.intenOff)
+                        : bp.rec->intensityBuf.data();
+
+      if (spec.has_ray_table && spec.ray_table.ray_count > 0 &&
+          spec.ray_table.ray_dirs.size() >=
+              static_cast<size_t>(spec.ray_table.ray_count) * 3u)
+      {
+        const float *origPtr =
+            (spec.ray_table.ray_origins.size() >=
+             static_cast<size_t>(spec.ray_table.ray_count) * 3u)
+                ? spec.ray_table.ray_origins.data()
+                : nullptr;
+        const int64_t *timePtr =
+            (spec.ray_table.ray_time_offsets_ns.size() >=
+             spec.ray_table.ray_count)
+                ? spec.ray_table.ray_time_offsets_ns.data()
+                : nullptr;
+        this->tlas_.TraceRayTable(
+            bp.pose, spec.ray_table.ray_count, spec.ray_table.ray_dirs.data(),
+            origPtr, timePtr, rMin, rMax, spec.visibility_mask, dDst, iDst);
+      }
+      else
+      {
+        this->tlas_.TraceSphericalLidar(
+            bp.pose, bp.w, bp.h, spec.h_angle_min, spec.h_angle_max,
+            spec.v_angle_min, spec.v_angle_max, rMin, rMax,
+            spec.visibility_mask, dDst, iDst);
+      }
+      bp.itemRenderMs =
+          std::chrono::duration<float, std::milli>(Clock::now() - tl0).count();
+    }
+  }
+  const auto tLidar1 = Clock::now();
+
+  // Phase 4: ONE single flushAndWait() for ALL GPU readbacks!
+  const auto tWait0 = Clock::now();
+  if (needGpuFrame)
+    this->engine_->FlushAndWait();
+  const auto tWait1 = Clock::now();
+
+  const float gpuBatchMs =
+      std::chrono::duration<float, std::milli>((tGpuSub1 - tGpuSub0) +
+                                               (tWait1 - tWait0))
+          .count();
+  size_t gpuItemCount = 0;
+  for (const auto &bp : plans)
+    if (!bp.isLidar)
+      ++gpuItemCount;
+  const float perGpuItemMs =
+      gpuItemCount > 0 ? (gpuBatchMs / static_cast<float>(gpuItemCount)) : 0.0f;
+
+  // Phase 5: In-place post-processing (depth clamp, flat decode) + publish slots
+  const auto tPost0 = Clock::now();
+  std::vector<RenderedSensorView> views;
+  views.reserve(plans.size());
+
+  for (auto &bp : plans)
+  {
+    RenderedSensorView v;
+    v.sensorId = bp.rec->spec.sensor_id;
+    v.kind = bp.rec->spec.kind;
+    v.width = bp.w;
+    v.height = bp.h;
+    v.renderMs = bp.isLidar ? bp.itemRenderMs : perGpuItemMs;
+
+    const size_t n = static_cast<size_t>(bp.w) * bp.h;
+
+    if (bp.isLidar)
+    {
+      if (bp.useExtPool)
+      {
+        const uint64_t seq = bp.rec->bufferWriter.EndWrite(bp.slot);
+        if (seq > 0)
+        {
+          const uint32_t rowBytes = bp.w * static_cast<uint32_t>(sizeof(float));
+          v.depthBuf = bp.rec->bufferWriter.MakeDescriptor(
+              bp.slot, seq, bp.depthOff, n * sizeof(float), bp.w, bp.h,
+              rowBytes, kPfFloat32R);
+          v.intensityBuf = bp.rec->bufferWriter.MakeDescriptor(
+              bp.slot, seq, bp.intenOff, n * sizeof(float), bp.w, bp.h,
+              rowBytes, kPfFloat32R);
+          v.outputMask = proto::kSensorOutDepth | proto::kSensorOutIntensity;
+        }
+      }
+      else
+      {
+        v.depthPtr = bp.rec->depthBuf.data();
+        v.depthCount = bp.rec->depthBuf.size();
+        v.intensityPtr = bp.rec->intensityBuf.data();
+        v.intensityCount = bp.rec->intensityBuf.size();
+        v.outputMask = proto::kSensorOutDepth | proto::kSensorOutIntensity;
+      }
+    }
+    else if (bp.rec->spec.kind == proto::SensorKind::Camera ||
+             bp.rec->spec.kind == proto::SensorKind::WideAngleCamera)
+    {
+      if (bp.useExtPool)
+      {
+        const uint64_t seq = bp.rec->bufferWriter.EndWrite(bp.slot);
+        if (seq > 0)
+        {
+          v.pixelFormat = kPfR8G8B8A8;
+          v.outputMask = proto::kSensorOutRgba;
+          v.rgbBuf = bp.rec->bufferWriter.MakeDescriptor(
+              bp.slot, seq, bp.rgbOff, n * 4u, bp.w, bp.h, bp.w * 4u,
+              kPfR8G8B8A8);
+        }
+      }
+      else
+      {
+        const bool wantRgba = (bp.rec->spec.pixel_format == kPfR8G8B8A8) ||
+                              ((bp.outMask & proto::kSensorOutRgba) != 0 &&
+                               bp.rec->spec.pixel_format != kPfR8G8B8);
+        if (wantRgba)
+        {
+          v.pixelFormat = kPfR8G8B8A8;
+          v.outputMask = proto::kSensorOutRgba;
+          v.rgbPtr = bp.rec->rgbaTmpBuf.data();
+          v.rgbBytes = bp.rec->rgbaTmpBuf.size();
+        }
+        else
+        {
+          bp.rec->rgbBuf.resize(n * 3u);
+          const uint8_t *src = bp.rec->rgbaTmpBuf.data();
+          uint8_t *dst = bp.rec->rgbBuf.data();
+          for (size_t i = 0; i < n; ++i)
+          {
+            dst[i * 3u + 0u] = src[i * 4u + 0u];
+            dst[i * 3u + 1u] = src[i * 4u + 1u];
+            dst[i * 3u + 2u] = src[i * 4u + 2u];
+          }
+          v.pixelFormat = kPfR8G8B8;
+          v.outputMask = proto::kSensorOutRgb;
+          v.rgbPtr = bp.rec->rgbBuf.data();
+          v.rgbBytes = bp.rec->rgbBuf.size();
+        }
+      }
+    }
+    else if (bp.rec->spec.kind == proto::SensorKind::DepthCamera ||
+             bp.rec->spec.kind == proto::SensorKind::RgbdCamera)
+    {
+      if (bp.wantDepth && bp.depthReadbackDst)
+      {
+        this->ClampDepthPlaneInPlace(
+            *bp.rec, bp.depthReadbackDst, bp.w, bp.h, bp.hfov,
+            bp.nearClip, bp.farClip);
+      }
+      if (bp.useExtPool)
+      {
+        const uint64_t seq = bp.rec->bufferWriter.EndWrite(bp.slot);
+        if (seq > 0)
+        {
+          if (bp.wantDepth)
+          {
+            v.depthBuf = bp.rec->bufferWriter.MakeDescriptor(
+                bp.slot, seq, bp.depthOff, n * sizeof(float), bp.w, bp.h,
+                bp.w * static_cast<uint32_t>(sizeof(float)), kPfFloat32R);
+            v.outputMask |= proto::kSensorOutDepth;
+          }
+          if (bp.wantColor)
+          {
+            v.pixelFormat = kPfR8G8B8A8;
+            v.outputMask |= proto::kSensorOutRgba;
+            v.rgbBuf = bp.rec->bufferWriter.MakeDescriptor(
+                bp.slot, seq, bp.rgbOff, n * 4u, bp.w, bp.h, bp.w * 4u,
+                kPfR8G8B8A8);
+          }
+        }
+      }
+      else
+      {
+        if (bp.wantDepth)
+        {
+          v.depthPtr = bp.rec->depthBuf.data();
+          v.depthCount = bp.rec->depthBuf.size();
+          v.outputMask |= proto::kSensorOutDepth;
+        }
+        if (bp.wantColor)
+        {
+          const bool wantRgba = (bp.outMask & proto::kSensorOutRgba) != 0;
+          if (wantRgba)
+          {
+            v.pixelFormat = kPfR8G8B8A8;
+            v.outputMask |= proto::kSensorOutRgba;
+            v.rgbPtr = bp.rec->rgbaTmpBuf.data();
+            v.rgbBytes = bp.rec->rgbaTmpBuf.size();
+          }
+          else
+          {
+            bp.rec->rgbBuf.resize(n * 3u);
+            const uint8_t *src = bp.rec->rgbaTmpBuf.data();
+            uint8_t *dst = bp.rec->rgbBuf.data();
+            for (size_t i = 0; i < n; ++i)
+            {
+              dst[i * 3u + 0u] = src[i * 4u + 0u];
+              dst[i * 3u + 1u] = src[i * 4u + 1u];
+              dst[i * 3u + 2u] = src[i * 4u + 2u];
+            }
+            v.pixelFormat = kPfR8G8B8;
+            v.outputMask |= proto::kSensorOutRgb;
+            v.rgbPtr = bp.rec->rgbBuf.data();
+            v.rgbBytes = bp.rec->rgbBuf.size();
+          }
+        }
+      }
+    }
+    else if (bp.rec->spec.kind == proto::SensorKind::ThermalCamera)
+    {
+      uint16_t *tDst = nullptr;
+      if (bp.useExtPool)
+      {
+        tDst = reinterpret_cast<uint16_t *>(bp.slotBase + bp.thermOff);
+      }
+      else
+      {
+        bp.rec->thermalBuf.resize(n);
+        tDst = bp.rec->thermalBuf.data();
+      }
+      const uint8_t *src = bp.rec->rgbaTmpBuf.data();
+      for (size_t i = 0; i < n; ++i)
+      {
+        tDst[i] = static_cast<uint16_t>(src[i * 4u + 0u]) |
+                  (static_cast<uint16_t>(src[i * 4u + 1u]) << 8u);
+      }
+      v.pixelFormat = kPfL16;
+      if (bp.useExtPool)
+      {
+        const uint64_t seq = bp.rec->bufferWriter.EndWrite(bp.slot);
+        if (seq > 0)
+        {
+          v.thermalBuf = bp.rec->bufferWriter.MakeDescriptor(
+              bp.slot, seq, bp.thermOff, n * sizeof(uint16_t), bp.w, bp.h,
+              bp.w * static_cast<uint32_t>(sizeof(uint16_t)), kPfL16);
+          v.outputMask = proto::kSensorOutThermal;
+        }
+      }
+      else
+      {
+        v.thermalPtr = bp.rec->thermalBuf.data();
+        v.thermalCount = bp.rec->thermalBuf.size();
+        v.outputMask = proto::kSensorOutThermal;
+      }
+    }
+    else if (bp.rec->spec.kind == proto::SensorKind::SegmentationCamera)
+    {
+      uint32_t *semDst = nullptr;
+      uint8_t *rgbDst = nullptr;
+      if (bp.useExtPool)
+      {
+        semDst = reinterpret_cast<uint32_t *>(bp.slotBase + bp.semOff);
+        rgbDst = bp.slotBase + bp.rgbOff;
+      }
+      else
+      {
+        bp.rec->semanticBuf.resize(n);
+        bp.rec->segRgbBuf.resize(n * 3u);
+        semDst = bp.rec->semanticBuf.data();
+        rgbDst = bp.rec->segRgbBuf.data();
+      }
+      const uint8_t *src = bp.rec->rgbaTmpBuf.data();
+      for (size_t i = 0; i < n; ++i)
+      {
+        const uint32_t id =
+            static_cast<uint32_t>(src[i * 4u + 0u]) |
+            (static_cast<uint32_t>(src[i * 4u + 1u]) << 8u) |
+            (static_cast<uint32_t>(src[i * 4u + 2u]) << 16u);
+        semDst[i] = id;
+        uint8_t cr = 0, cg = 0, cb = 0;
+        SegmentationPaletteColor(id, cr, cg, cb);
+        rgbDst[i * 3u + 0u] = cr;
+        rgbDst[i * 3u + 1u] = cg;
+        rgbDst[i * 3u + 2u] = cb;
+      }
+      v.pixelFormat = kPfR8G8B8;
+      if (bp.useExtPool)
+      {
+        const uint64_t seq = bp.rec->bufferWriter.EndWrite(bp.slot);
+        if (seq > 0)
+        {
+          v.semanticBuf = bp.rec->bufferWriter.MakeDescriptor(
+              bp.slot, seq, bp.semOff, n * sizeof(uint32_t), bp.w, bp.h,
+              bp.w * static_cast<uint32_t>(sizeof(uint32_t)), 0u);
+          v.rgbBuf = bp.rec->bufferWriter.MakeDescriptor(
+              bp.slot, seq, bp.rgbOff, n * 3u, bp.w, bp.h, bp.w * 3u,
+              kPfR8G8B8);
+          v.outputMask = proto::kSensorOutSemanticId | proto::kSensorOutRgb;
+        }
+      }
+      else
+      {
+        v.semanticPtr = bp.rec->semanticBuf.data();
+        v.semanticCount = bp.rec->semanticBuf.size();
+        v.rgbPtr = bp.rec->segRgbBuf.data();
+        v.rgbBytes = bp.rec->segRgbBuf.size();
+        v.outputMask = proto::kSensorOutSemanticId | proto::kSensorOutRgb;
+      }
+    }
+
+    views.push_back(std::move(v));
+  }
+  const auto tPost1 = Clock::now();
+
+  // Phase 6: Zero-copy binary serialization straight into Zenoh SHM
+  const auto tEnc0 = Clock::now();
+  size_t totalBytes = proto::kMsgHeaderBytes + 8u + 8u + 8u + 4u;
+  for (const auto &v : views)
+  {
+    totalBytes += 53u + v.rgbBytes + v.depthCount * sizeof(float) +
+                  v.intensityCount * sizeof(float) +
+                  v.semanticCount * sizeof(uint32_t) +
+                  v.thermalCount * sizeof(uint16_t) +
+                  proto::EncodedSize(v.rgbBuf) +
+                  proto::EncodedSize(v.depthBuf) +
+                  proto::EncodedSize(v.intensityBuf) +
+                  proto::EncodedSize(v.thermalBuf) +
+                  proto::EncodedSize(v.semanticBuf);
+  }
+
+  auto serializeInto = [&](uint8_t *_dst, size_t _cap) -> bool {
+    if (_cap < totalBytes)
+      return false;
+    uint8_t *p = _dst;
+    auto putPod = [&p](const auto &_val) {
+      std::memcpy(p, &_val, sizeof(_val));
+      p += sizeof(_val);
+    };
+    auto putRaw = [&p](const void *_src, size_t _bytes) {
+      if (_bytes > 0)
+      {
+        std::memcpy(p, _src, _bytes);
+        p += _bytes;
+      }
+    };
+    auto putExtBuf = [&putPod, &putRaw](const proto::ExternalBufferDescriptor &_d) {
+      const uint8_t kindU8 = static_cast<uint8_t>(_d.kind);
+      putPod(kindU8);
+      if (_d.kind == proto::BufferKind::InlineCpu)
+        return;
+      putPod(_d.pool_id);
+      putPod(_d.slot_index);
+      putPod(_d.generation);
+      putPod(_d.frame_seq);
+      putPod(_d.byte_offset);
+      putPod(_d.byte_length);
+      putPod(_d.width);
+      putPod(_d.height);
+      putPod(_d.stride_bytes);
+      putPod(_d.pixel_format);
+      putPod(_d.iosurface_id);
+      putPod(_d.dma_buf_fd);
+      putPod(_d.sync_timeline_val);
+      const uint32_t nameLen = static_cast<uint32_t>(_d.pool_name.size());
+      putPod(nameLen);
+      putRaw(_d.pool_name.data(), _d.pool_name.size());
+    };
+
+    const uint32_t magic = proto::kProtocolMagic;
+    const uint16_t ver = proto::kProtocolVersion;
+    const uint16_t msgType =
+        static_cast<uint16_t>(proto::MsgType::SensorBatchResult);
+    const uint32_t flags = 0u;
+    const uint32_t payloadBytes =
+        static_cast<uint32_t>(totalBytes - proto::kMsgHeaderBytes);
+    putPod(magic);
+    putPod(ver);
+    putPod(msgType);
+    putPod(flags);
+    putPod(payloadBytes);
+
+    const uint64_t worldEpoch = this->worldEpoch_;
+    const uint64_t batchSeq = trig.batch_seq;
+    const double simTime = trig.sim_time;
+    const uint32_t count = static_cast<uint32_t>(views.size());
+    putPod(worldEpoch);
+    putPod(batchSeq);
+    putPod(simTime);
+    putPod(count);
+
+    const uint32_t zeroLen = 0u;
+    for (const auto &v : views)
+    {
+      const uint8_t kindU8 = static_cast<uint8_t>(v.kind);
+      putPod(v.sensorId);
+      putPod(kindU8);
+      putPod(v.width);
+      putPod(v.height);
+      putPod(v.outputMask);
+      putPod(v.pixelFormat);
+      putPod(v.renderMs);
+
+      const uint32_t rgbLen = static_cast<uint32_t>(v.rgbBytes);
+      putPod(rgbLen);
+      putRaw(v.rgbPtr, v.rgbBytes);
+
+      const uint32_t depthLen = static_cast<uint32_t>(v.depthCount);
+      putPod(depthLen);
+      putRaw(v.depthPtr, v.depthCount * sizeof(float));
+
+      const uint32_t intenLen = static_cast<uint32_t>(v.intensityCount);
+      putPod(intenLen);
+      putRaw(v.intensityPtr, v.intensityCount * sizeof(float));
+
+      putPod(zeroLen);  // return_index_data
+
+      const uint32_t semLen = static_cast<uint32_t>(v.semanticCount);
+      putPod(semLen);
+      putRaw(v.semanticPtr, v.semanticCount * sizeof(uint32_t));
+
+      const uint32_t thermLen = static_cast<uint32_t>(v.thermalCount);
+      putPod(thermLen);
+      putRaw(v.thermalPtr, v.thermalCount * sizeof(uint16_t));
+
+      putExtBuf(v.rgbBuf);
+      putExtBuf(v.depthBuf);
+      putExtBuf(v.intensityBuf);
+      putExtBuf(v.thermalBuf);
+      putExtBuf(v.semanticBuf);
+    }
+    return true;
+  };
+
+  if (_sink)
+  {
+    _sink->SendDirect(totalBytes, serializeInto);
+  }
+  else if (_fallbackOut)
+  {
+    _fallbackOut->resize(totalBytes);
+    serializeInto(_fallbackOut->data(), _fallbackOut->size());
+  }
+
+  if (this->prof_.enabled)
+  {
+    this->prof_.totalItems += plans.size();
+    this->prof_.sumGpuSubmitUs +=
+        std::chrono::duration<double, std::micro>(tGpuSub1 - tGpuSub0).count();
+    this->prof_.sumLidarCpuUs +=
+        std::chrono::duration<double, std::micro>(tLidar1 - tLidar0).count();
+    this->prof_.sumGpuWaitUs +=
+        std::chrono::duration<double, std::micro>(tWait1 - tWait0).count();
+    this->prof_.sumPostProcessUs +=
+        std::chrono::duration<double, std::micro>(tPost1 - tPost0).count();
+    this->prof_.sumEncodeUs +=
+        std::chrono::duration<double, std::micro>(Clock::now() - tEnc0).count();
+  }
+  return totalBytes;
+}
+
+std::vector<uint8_t> RemoteFilamentServer::HandleViewportConfig(
+    const uint8_t *_data, size_t _len)
+{
+  proto::ViewportConfig req;
+  proto::ViewportConfigReply rep;
+  rep.ok = 0;
+
+  if (!proto::Decode(_data, _len, req))
+  {
+    rep.error_message = "Malformed ViewportConfig";
+    return proto::Encode(rep);
+  }
+
+  this->TouchClient(req.client_id);
+  rep.camera_id = req.camera_id;
+
+  const ViewportKey key{req.client_id, req.camera_id};
+  auto &vpPtr = this->viewports_[key];
+  if (!vpPtr)
+  {
+    vpPtr = std::make_unique<ViewportState>();
+    vpPtr->clientId = req.client_id;
+    vpPtr->cameraId = req.camera_id;
+    if (auto cit = this->clients_.find(req.client_id);
+        cit != this->clients_.end())
+    {
+      vpPtr->namespacePrefix = cit->second.namespacePrefix;
+    }
+    else
+    {
+      vpPtr->namespacePrefix = "gui/" + std::to_string(req.client_id);
+    }
+    vpPtr->lastFrameTime = Clock::now();
+  }
+
+  std::string err;
+  if (!this->ConfigureOrResizeViewport(*vpPtr, req, err))
+  {
+    rep.ok = 0;
+    rep.error_message = err;
+    return proto::Encode(rep);
+  }
+
+  if (vpPtr->active)
+  {
+    float renderMs = 0.0f;
+    this->RenderViewport(*vpPtr, renderMs);
+  }
+
+  rep.ok = 1;
+  rep.camera_id = vpPtr->cameraId;
+  rep.generation = vpPtr->generation;
+  rep.width = vpPtr->shmWriter.Width();
+  rep.height = vpPtr->shmWriter.Height();
+  rep.pixel_format = static_cast<uint32_t>(vpPtr->shmWriter.PixelFormat());
+  rep.active_transport = proto::kTransportShm;
+  rep.shm_name = vpPtr->shmWriter.ShmName();
+  return proto::Encode(rep);
+}
+
+std::vector<uint8_t> RemoteFilamentServer::HandleAssetBlob(
+    const uint8_t *_data, size_t _len)
+{
+  proto::AssetBlobRequest req;
+  proto::AssetBlobReply rep;
+  rep.found = 0;
+  if (!proto::Decode(_data, _len, req))
+    return proto::Encode(rep);
+
+  rep.asset_id = req.asset_id;
+  proto::AssetRef ref;
+  ref.asset_id = req.asset_id;
+  ref.uri = req.uri;
+
+  std::vector<std::string> allRoots;
+  for (const auto &[cid, cs] : this->clients_)
+  {
+    allRoots.insert(allRoots.end(), cs.assetRootUris.begin(),
+                    cs.assetRootUris.end());
+  }
+
+  const std::string resolved = this->ResolveAssetUri(ref, allRoots);
+  if (!resolved.empty() && fs::is_regular_file(resolved))
+  {
+    std::ifstream ifs(resolved, std::ios::binary | std::ios::ate);
+    if (ifs)
+    {
+      const std::streamsize sz = ifs.tellg();
+      if (sz > 0 && sz <= 128 * 1024 * 1024)
+      {
+        ifs.seekg(0, std::ios::beg);
+        rep.data.resize(static_cast<size_t>(sz));
+        if (ifs.read(reinterpret_cast<char *>(rep.data.data()), sz))
+        {
+          rep.found = 1;
+          rep.kind = GuessAssetKind(resolved);
+          rep.extension = fs::path(resolved).extension().string();
+        }
+        else
+        {
+          rep.data.clear();
+        }
+      }
+    }
+  }
+  return proto::Encode(rep);
+}
+
+proto::RendererSettings RemoteFilamentServer::BuildRendererSettings() const
+{
+  proto::RendererSettings s;
+  if (!this->engine_)
+    return s;
+  const auto &qs = this->engine_->QualityState();
+  s.quality_tier = static_cast<uint8_t>(qs.tier);
+  s.enabled_features = qs.enabledFeatures;
+  s.supported_features = qs.supportedFeatures;
+  s.exposure_ev = qs.exposureEv;
+  s.ibl_intensity = qs.iblIntensityLux;
+  s.backend_name = this->engine_->BackendDisplayName();
+  return s;
+}
+
+std::vector<uint8_t> RemoteFilamentServer::HandleRendererSettings(
+    const uint8_t *_data, size_t _len)
+{
+  proto::RendererSettingsRequest req;
+  proto::RendererSettingsReply rep;
+  if (!proto::Decode(_data, _len, req) || !this->engine_)
+  {
+    rep.ok = 0;
+    rep.error = "Malformed RendererSettingsRequest";
+    rep.current = this->BuildRendererSettings();
+    return proto::Encode(rep);
+  }
+
+  const auto op = static_cast<proto::RendererSettingsOp>(req.op);
+  switch (op)
+  {
+    case proto::RendererSettingsOp::Get:
+      rep.ok = 1;
+      break;
+    case proto::RendererSettingsOp::SetTier:
+    {
+      const uint8_t clampedTier = std::min<uint8_t>(
+          req.quality_tier, static_cast<uint8_t>(proto::QualityTier::Ultra));
+      this->engine_->SetQualityTier(
+          static_cast<proto::QualityTier>(clampedTier));
+      rep.ok = 1;
+      break;
+    }
+    case proto::RendererSettingsOp::SetFeatures:
+      if (req.feature_mask != 0u)
+        this->engine_->ApplyFeatureMask(req.feature_mask, req.feature_values);
+      if (req.has_exposure_ev != 0u)
+        this->engine_->SetExposureEv(req.exposure_ev);
+      if (req.has_ibl_intensity != 0u)
+        this->engine_->SetIblIntensityLux(req.ibl_intensity);
+      rep.ok = 1;
+      break;
+    case proto::RendererSettingsOp::ResetDefaults:
+      this->engine_->ResetQualityDefaults();
+      rep.ok = 1;
+      break;
+    default:
+      rep.ok = 0;
+      rep.error = "Unsupported RendererSettingsOp: " + std::to_string(req.op);
+      break;
+  }
+
+  rep.current = this->BuildRendererSettings();
+  if (this->opts_.verbose)
+  {
+    std::cerr << "[gz_remote_filament_server] RendererSettings op="
+              << static_cast<int>(req.op) << " tier="
+              << static_cast<int>(rep.current.quality_tier)
+              << " feat=0x" << std::hex << rep.current.enabled_features << std::dec
+              << " ev=" << rep.current.exposure_ev
+              << " ibl=" << rep.current.ibl_intensity << std::endl;
+  }
+  return proto::Encode(rep);
+}
+
+// ===========================================================================
+// Scene Delta Processing & Dual Namespaces
+// ===========================================================================
+
+void RemoteFilamentServer::ApplyDeltaBatch(const proto::SceneDeltaBatch &_batch)
+{
+  if (!this->engine_)
+    return;
+
+  this->TouchClient(_batch.client_id);
+
+  std::string clientNs;
+  if (auto cit = this->clients_.find(_batch.client_id);
+      cit != this->clients_.end())
+  {
+    auto &cs = cit->second;
+    if (_batch.seq > 0)
+    {
+      if (cs.lastSeq > 0 && _batch.seq != cs.lastSeq + 1)
+      {
+        std::cerr << "[gz_remote_filament_server] Sequence gap for client_id="
+                  << _batch.client_id << " ns='" << _batch.namespace_prefix
+                  << "': expected=" << (cs.lastSeq + 1)
+                  << " got=" << _batch.seq << std::endl;
+      }
+      if (_batch.seq > cs.lastSeq)
+        cs.lastSeq = _batch.seq;
+    }
+    cs.lastEpoch = _batch.world_epoch;
+    clientNs = cs.namespacePrefix;
+  }
+
+  std::string nsPrefix = _batch.namespace_prefix;
+  if (nsPrefix.empty())
+    nsPrefix = clientNs.empty() ? "world" : clientNs;
+
+  // Guard against demoted standalone clients sending stale "world" batches
+  if (nsPrefix == "world" && this->authoritativePresent_ &&
+      this->authoritativeClientId_ != 0 &&
+      _batch.client_id != 0 &&
+      _batch.client_id != this->authoritativeClientId_)
+  {
+    nsPrefix = clientNs.empty() ? ("gui/" + std::to_string(_batch.client_id))
+                                : clientNs;
+  }
+
+  const bool isWorld = (nsPrefix == "world");
+  if (isWorld && _batch.seq > this->worldLatestSeq_)
+    this->worldLatestSeq_ = _batch.seq;
+
+  if (_batch.clear_namespace)
+  {
+    this->ClearNamespace(nsPrefix);
+    if (isWorld)
+    {
+      this->worldEpoch_ += 1;
+      this->worldLatestSeq_ = _batch.seq;
+    }
+  }
+
+  NamespaceState &ns = this->GetOrCreateNamespace(nsPrefix);
+  const auto assetRoots = this->AssetRootsForClient(_batch.client_id);
+
+  // Overlay client scene_config guard: only "world" (or standalone when no
+  // authoritative client is present) may modify scene sky/background/ambient!
+  if (_batch.has_scene_config && (isWorld || !this->authoritativePresent_))
+  {
+    this->ApplySceneConfig(_batch.scene_config, assetRoots);
+    if (isWorld)
+    {
+      this->lastWorldSceneConfig_ = _batch.scene_config;
+      this->hasWorldSceneConfig_ = true;
+    }
+  }
+
+  // 1. Destroys first
+  for (uint64_t gid : _batch.destroy_dynamic_geoms)
+    this->DestroyDynamicGeom(ns, gid);
+  for (uint64_t sid : _batch.destroy_sensors)
+    this->DestroySensor(ns, sid);
+  for (uint64_t lid : _batch.destroy_lights)
+    this->DestroyLight(ns, lid);
+  for (uint64_t nid : _batch.destroy_nodes)
+    this->DestroyNode(ns, nid);
+  for (uint64_t mid : _batch.destroy_materials)
+    this->DestroyMaterial(ns, mid);
+
+  // 2. Materials before nodes/dynamic geoms
+  for (const auto &mat : _batch.materials)
+    this->UpsertMaterial(ns, mat, assetRoots);
+
+  // 3. Nodes (two passes for parent-order independence)
+  for (const auto &node : _batch.nodes)
+    this->UpsertNode(ns, node, assetRoots);
+  for (const auto &node : _batch.nodes)
+  {
+    auto it = ns.nodes.find(node.node_id);
+    if (it == ns.nodes.end() || !it->second.visual)
+      continue;
+    const auto parentEnt = this->ResolveParentEntity(ns, node.parent_id);
+    const gz::math::Vector3d effScale(
+        node.local_scale.x * it->second.geomScale.X(),
+        node.local_scale.y * it->second.geomScale.Y(),
+        node.local_scale.z * it->second.geomScale.Z());
+    this->engine_->SetVisualTransform(
+        *it->second.visual, parentEnt, FromWirePose(node.local_pose), effScale);
+  }
+
+  // 4. Transforms
+  for (const auto &tf : _batch.transforms)
+    this->ApplyTransform(ns, tf);
+
+  // 5. Lights
+  for (const auto &light : _batch.lights)
+    this->UpsertLight(ns, light);
+
+  // 6. Sensors
+  for (const auto &sensor : _batch.sensors)
+    this->UpsertSensor(ns, _batch.client_id, sensor);
+
+  // 7. Dynamic overlay geometries
+  for (const auto &dg : _batch.dynamic_geoms)
+    this->UpsertDynamicGeom(ns, dg);
+
+  // 8. Visual flags overrides
+  for (const auto &vf : _batch.visual_flags)
+    this->ApplyVisualFlags(ns, vf);
+
+  if (!_batch.nodes.empty() || !_batch.transforms.empty() ||
+      !_batch.destroy_nodes.empty() || !_batch.visual_flags.empty() ||
+      !_batch.dynamic_geoms.empty() || !_batch.destroy_dynamic_geoms.empty() ||
+      _batch.clear_namespace)
+  {
+    this->tlasDirty_ = true;
+  }
+}
+
+void RemoteFilamentServer::ClearNamespace(const std::string &_nsPrefix)
+{
+  auto it = this->namespaces_.find(_nsPrefix);
+  if (it == this->namespaces_.end())
+    return;
+  auto &ns = it->second;
+
+  std::vector<uint64_t> ids;
+  for (const auto &kv : ns.dynamicGeoms) ids.push_back(kv.first);
+  for (uint64_t id : ids) this->DestroyDynamicGeom(ns, id);
+
+  ids.clear();
+  for (const auto &kv : ns.sensors) ids.push_back(kv.first);
+  for (uint64_t id : ids) this->DestroySensor(ns, id);
+
+  ids.clear();
+  for (const auto &kv : ns.lights) ids.push_back(kv.first);
+  for (uint64_t id : ids) this->DestroyLight(ns, id);
+
+  ids.clear();
+  for (const auto &kv : ns.nodes) ids.push_back(kv.first);
+  for (uint64_t id : ids) this->DestroyNode(ns, id);
+
+  ids.clear();
+  for (const auto &kv : ns.materials) ids.push_back(kv.first);
+  for (uint64_t id : ids) this->DestroyMaterial(ns, id);
+
+  ns.entityToNodes.clear();
+  this->tlasDirty_ = true;
+}
+
+void RemoteFilamentServer::ApplySceneConfig(
+    const proto::SceneConfigDelta &_cfg,
+    const std::vector<std::string> &_assetRoots)
+{
+  if (!this->engine_)
+    return;
+  if (_cfg.has_ambient)
+  {
+    this->engine_->SetAmbientColor(
+        _cfg.ambient[0], _cfg.ambient[1], _cfg.ambient[2]);
+  }
+  if (_cfg.has_background)
+  {
+    this->engine_->SetBackgroundColor(
+        _cfg.background[0], _cfg.background[1], _cfg.background[2],
+        _cfg.background[3]);
+  }
+  if (_cfg.has_sky)
+  {
+    this->engine_->SetSkyEnabled(_cfg.sky_enabled != 0);
+  }
+  for (const auto &kv : _cfg.properties)
+  {
+    if (kv.key == proto::props::kHdriUri &&
+        kv.type == proto::PropertyValueType::String && !kv.str_val.empty())
+    {
+      if (this->opts_.engineOpts.envMapPath.empty() &&
+          !this->opts_.engineOpts.noDefaultIbl)
+      {
+        proto::AssetRef ref;
+        ref.uri = kv.str_val;
+        const std::string resolved = this->ResolveAssetUri(ref, _assetRoots);
+        if (!resolved.empty())
+          this->engine_->LoadEnvironmentHdr(resolved);
+      }
+    }
+    else if (kv.key == proto::props::kHdriIntensity)
+    {
+      float v = 0.0f;
+      if (!this->opts_.engineOpts.hasIblIntensityOverride && TryPropFloat(kv, v))
+        this->engine_->SetIblIntensityLux(v);
+    }
+    else if (kv.key == proto::props::kExposureEv)
+    {
+      float v = 0.0f;
+      if (!this->opts_.engineOpts.hasExposureOverride && TryPropFloat(kv, v))
+        this->engine_->SetExposureEv(v);
+    }
+  }
+}
+
+MaterialParamsCache RemoteFilamentServer::BuildMaterialParams(
+    const proto::MaterialUpsert &_m,
+    const std::vector<std::string> &_assetRoots)
+{
+  MaterialParamsCache p;
+  p.baseColor[0] = _m.diffuse[0];
+  p.baseColor[1] = _m.diffuse[1];
+  p.baseColor[2] = _m.diffuse[2];
+  p.baseColor[3] = _m.diffuse[3];
+  p.emissive[0] = _m.emissive[0];
+  p.emissive[1] = _m.emissive[1];
+  p.emissive[2] = _m.emissive[2];
+  p.roughness = std::clamp(_m.roughness, 0.04f, 1.0f);
+  p.metallic = std::clamp(_m.metallic, 0.0f, 1.0f);
+  p.transparency = std::clamp(_m.transparency, 0.0f, 1.0f);
+  if (_m.alpha_mode == proto::AlphaMode::Blend && _m.diffuse[3] < 0.995f)
+  {
+    p.transparency =
+        std::max(p.transparency, std::clamp(1.0f - _m.diffuse[3], 0.0f, 1.0f));
+  }
+  p.alphaCutoff = _m.alpha_cutoff;
+  p.alphaMode = _m.alpha_mode;
+  p.lightingEnabled = _m.lighting_enabled;
+  p.depthCheckEnabled = _m.depth_check_enabled;
+  p.depthWriteEnabled = _m.depth_write_enabled;
+  p.doubleSided = _m.double_sided;
+  p.castShadows = _m.cast_shadows;
+  p.receiveShadows = _m.receive_shadows;
+
+  if (!_m.albedo_map.Empty())
+    p.albedoPath = this->ResolveAssetUri(_m.albedo_map, _assetRoots);
+  if (!_m.normal_map.Empty())
+    p.normalPath = this->ResolveAssetUri(_m.normal_map, _assetRoots);
+  if (!_m.roughness_map.Empty())
+    p.roughnessPath = this->ResolveAssetUri(_m.roughness_map, _assetRoots);
+  if (!_m.metalness_map.Empty())
+    p.metalnessPath = this->ResolveAssetUri(_m.metalness_map, _assetRoots);
+  if (!_m.emissive_map.Empty())
+    p.emissivePath = this->ResolveAssetUri(_m.emissive_map, _assetRoots);
+  if (!_m.light_map.Empty())
+    p.lightMapPath = this->ResolveAssetUri(_m.light_map, _assetRoots);
+
+  for (const auto &kv : _m.properties)
+  {
+    float fv = 0.0f;
+    if (kv.key == proto::props::kClearcoat && TryPropFloat(kv, fv))
+      p.clearcoat = std::clamp(fv, 0.0f, 1.0f);
+    else if (kv.key == proto::props::kClearcoatRoughness && TryPropFloat(kv, fv))
+      p.clearcoatRoughness = std::clamp(fv, 0.04f, 1.0f);
+    else if (kv.key == proto::props::kAoMap &&
+             kv.type == proto::PropertyValueType::String && !kv.str_val.empty())
+    {
+      proto::AssetRef aoRef;
+      aoRef.uri = kv.str_val;
+      p.aoPath = this->ResolveAssetUri(aoRef, _assetRoots);
+    }
+  }
+  return p;
+}
+
+void RemoteFilamentServer::UpsertMaterial(
+    NamespaceState &_ns,
+    const proto::MaterialUpsert &_m,
+    const std::vector<std::string> &_assetRoots)
+{
+  if (_m.material_id == 0)
+    return;
+  MaterialRecord rec;
+  rec.spec = _m;
+  rec.params = this->BuildMaterialParams(_m, _assetRoots);
+  _ns.materials[_m.material_id] = std::move(rec);
+}
+
+void RemoteFilamentServer::UpsertNode(
+    NamespaceState &_ns,
+    const proto::NodeUpsert &_n,
+    const std::vector<std::string> &_assetRoots)
+{
+  if (_n.node_id == 0 || !this->engine_)
+    return;
+
+  if (_ns.nodes.find(_n.node_id) != _ns.nodes.end())
+    this->DestroyNode(_ns, _n.node_id);
+
+  auto vis = this->engine_->CreateVisual();
+  if (!vis)
+    return;
+
+  vis->visible = _n.visible;
+  vis->visibilityFlags = _n.visibility_flags;
+  vis->wireframe = _n.wireframe;
+  vis->castShadows = _n.cast_shadows;
+  vis->depthCheckEnabled = _n.depth_check_enabled;
+  vis->transparency = std::clamp(_n.transparency, 0.0f, 1.0f);
+  vis->label = _n.label;
+  vis->hasTemperature = _n.has_temperature;
+  vis->temperature = _n.has_temperature ? _n.temperature : 295.0f;
+
+  // Resolve material (if specified)
+  const MaterialRecord *matRec =
+      (_n.material_id != 0) ? this->ResolveMaterial(_ns, _n.material_id)
+                            : nullptr;
+  MaterialParamsCache effMat;
+  effMat.baseColor[0] = effMat.baseColor[1] = effMat.baseColor[2] = 0.72f;
+  effMat.baseColor[3] = 1.0f;
+  effMat.roughness = 0.5f;
+  effMat.metallic = 0.0f;
+  bool hasCustomMat = false;
+  if (matRec)
+  {
+    effMat = matRec->params;
+    hasCustomMat = true;
+  }
+
+  MaterialParamsCache attachMat = effMat;
+  if (_n.transparency > 0.001f)
+    attachMat.transparency = std::max(attachMat.transparency, _n.transparency);
+  if (!_n.depth_check_enabled)
+  {
+    attachMat.depthCheckEnabled = false;
+    attachMat.depthWriteEnabled = false;
+  }
+
+  const gz::math::Vector3d geomScale =
+      ComputeGeomScale(_n.geom_kind, _n.geom_params);
+
+  switch (_n.geom_kind)
+  {
+    case proto::GeometryKind::None:
+      break;
+    case proto::GeometryKind::Box:
+    case proto::GeometryKind::Sphere:
+    case proto::GeometryKind::Cylinder:
+    case proto::GeometryKind::Capsule:
+    case proto::GeometryKind::Cone:
+    case proto::GeometryKind::Plane:
+      this->engine_->AttachPrimitive(
+          *vis, _n.geom_kind, _n.geom_params, &attachMat);
+      break;
+    case proto::GeometryKind::MeshUri:
+    {
+      const std::string resolved =
+          this->ResolveAssetUri(_n.mesh_asset, _assetRoots);
+      if (!resolved.empty())
+      {
+        const MaterialParamsCache *overridePtr =
+            hasCustomMat ? &attachMat : nullptr;
+        if (!this->engine_->AttachMeshFromFile(
+                *vis, resolved, _n.mesh_asset.submesh_name,
+                _n.mesh_asset.center_submesh, overridePtr) &&
+            this->opts_.verbose)
+        {
+          std::cerr << "[gz_remote_filament_server] Failed to load mesh URI: "
+                    << resolved << std::endl;
+        }
+      }
+      else if (this->opts_.verbose)
+      {
+        std::cerr << "[gz_remote_filament_server] Could not resolve mesh URI: '"
+                  << _n.mesh_asset.uri << "'" << std::endl;
+      }
+      break;
+    }
+    case proto::GeometryKind::MeshInline:
+      if (_n.has_inline_mesh && !_n.inline_mesh.positions.empty())
+      {
+        this->engine_->AttachInlineMesh(
+            *vis, _n.inline_mesh.mesh_id, _n.inline_mesh, &attachMat);
+      }
+      break;
+    case proto::GeometryKind::Text:
+    case proto::GeometryKind::Heightmap:
+    default:
+      break;
+  }
+
+  const auto parentEnt = this->ResolveParentEntity(_ns, _n.parent_id);
+  const gz::math::Vector3d effScale(
+      _n.local_scale.x * geomScale.X(),
+      _n.local_scale.y * geomScale.Y(),
+      _n.local_scale.z * geomScale.Z());
+  this->engine_->SetVisualTransform(
+      *vis, parentEnt, FromWirePose(_n.local_pose), effScale);
+
+  this->engine_->ApplyVisualVisualState(
+      *vis, _n.visible, _n.visibility_flags, _n.wireframe, _n.cast_shadows,
+      _n.depth_check_enabled, _n.transparency);
+
+  NodeRecord rec;
+  rec.spec = _n;
+  rec.namespacePrefix = _ns.prefix;
+  rec.visual = std::move(vis);
+  rec.geomScale = geomScale;
+  rec.baseMaterial = effMat;
+  rec.hasCustomMaterial = hasCustomMat;
+
+  if (_n.entity_id != 0)
+  {
+    auto &vec = _ns.entityToNodes[_n.entity_id];
+    if (std::find(vec.begin(), vec.end(), _n.node_id) == vec.end())
+      vec.push_back(_n.node_id);
+  }
+  _ns.nodes[_n.node_id] = std::move(rec);
+}
+
+void RemoteFilamentServer::ApplyTransform(
+    NamespaceState &_ns, const proto::TransformUpdate &_t)
+{
+  const auto pose = FromWirePose(_t.local_pose);
+  const gz::math::Vector3d scale(_t.local_scale.x, _t.local_scale.y,
+                                 _t.local_scale.z);
+
+  if (auto it = _ns.nodes.find(_t.node_id); it != _ns.nodes.end())
+  {
+    auto &rec = it->second;
+    rec.spec.local_pose = _t.local_pose;
+    rec.spec.local_scale = _t.local_scale;
+    if (_t.reparent)
+      rec.spec.parent_id = _t.parent_id;
+
+    const float linMag2 =
+        _t.linear_velocity.x * _t.linear_velocity.x +
+        _t.linear_velocity.y * _t.linear_velocity.y +
+        _t.linear_velocity.z * _t.linear_velocity.z;
+    const float angMag2 =
+        _t.angular_velocity.x * _t.angular_velocity.x +
+        _t.angular_velocity.y * _t.angular_velocity.y +
+        _t.angular_velocity.z * _t.angular_velocity.z;
+    rec.hasVelocity = (linMag2 > 1e-8f || angMag2 > 1e-8f);
+    rec.linearVel.Set(_t.linear_velocity.x, _t.linear_velocity.y,
+                      _t.linear_velocity.z);
+    rec.angularVel.Set(_t.angular_velocity.x, _t.angular_velocity.y,
+                       _t.angular_velocity.z);
+
+    if (rec.visual)
+    {
+      const auto parentEnt = this->ResolveParentEntity(_ns, rec.spec.parent_id);
+      const gz::math::Vector3d effScale(
+          scale.X() * rec.geomScale.X(),
+          scale.Y() * rec.geomScale.Y(),
+          scale.Z() * rec.geomScale.Z());
+      this->engine_->SetVisualTransform(*rec.visual, parentEnt, pose, effScale);
+    }
+    return;
+  }
+
+  if (auto lit = _ns.lights.find(_t.node_id); lit != _ns.lights.end())
+  {
+    lit->second.spec.local_pose = _t.local_pose;
+    if (_t.reparent)
+      lit->second.spec.parent_id = _t.parent_id;
+    if (lit->second.handle)
+    {
+      const auto parentEnt =
+          this->ResolveParentEntity(_ns, lit->second.spec.parent_id);
+      this->engine_->SetLightPose(*lit->second.handle, parentEnt, pose);
+    }
+    return;
+  }
+
+  if (auto sit = _ns.sensors.find(_t.node_id);
+      sit != _ns.sensors.end() && sit->second)
+  {
+    auto &rec = *sit->second;
+    rec.spec.local_pose = _t.local_pose;
+    gz::math::Pose3d wp = pose;
+    if (rec.spec.parent_id != 0)
+      wp = this->ComputeNodeWorldPose(_ns, rec.spec.parent_id) * pose;
+    rec.lastWorldPose = wp;
+    if (rec.camView)
+      this->engine_->SetCameraWorldPose(*rec.camView, wp);
+    return;
+  }
+
+  for (auto &[key, vp] : this->viewports_)
+  {
+    if (vp && vp->namespacePrefix == _ns.prefix &&
+        vp->cameraId == _t.node_id && vp->camView)
+    {
+      vp->config.camera_pose = _t.local_pose;
+      vp->worldPose = pose;
+      this->engine_->SetCameraWorldPose(*vp->camView, pose);
+    }
+  }
+}
+
+void RemoteFilamentServer::UpsertLight(
+    NamespaceState &_ns, const proto::LightUpsert &_l)
+{
+  if (_l.light_id == 0 || !this->engine_)
+    return;
+
+  this->DestroyLight(_ns, _l.light_id);
+
+  const auto parentEnt = this->ResolveParentEntity(_ns, _l.parent_id);
+  auto handle = this->engine_->CreateLight(_l, parentEnt);
+  if (!handle)
+    return;
+
+  LightRecord rec;
+  rec.spec = _l;
+  rec.handle = std::move(handle);
+  _ns.lights[_l.light_id] = std::move(rec);
+}
+
+void RemoteFilamentServer::UpsertSensor(
+    NamespaceState &_ns,
+    uint64_t _clientId,
+    const proto::SensorUpsert &_s)
+{
+  if (_s.sensor_id == 0 || !this->engine_)
+    return;
+
+  gz::math::Pose3d wp = FromWirePose(_s.local_pose);
+  if (_s.parent_id != 0)
+    wp = this->ComputeNodeWorldPose(_ns, _s.parent_id) * wp;
+
+  if (auto it = _ns.sensors.find(_s.sensor_id);
+      it != _ns.sensors.end() && it->second)
+  {
+    auto &existing = *it->second;
+    if (existing.spec.kind == _s.kind)
+    {
+      existing.spec = _s;
+      existing.lastWorldPose = wp;
+      if (existing.camView)
+      {
+        const uint32_t w = std::max(1u, _s.width);
+        const uint32_t h = std::max(1u, _s.height);
+        const double nearC = (_s.near_clip > 0.0) ? _s.near_clip : 0.05;
+        const double farC = (_s.far_clip > nearC) ? _s.far_clip : 100.0;
+        const double hfov = (_s.hfov > 0.01 && _s.hfov < 3.13) ? _s.hfov : 1.0472;
+        const bool needColor =
+            (_s.kind == proto::SensorKind::Camera ||
+             _s.kind == proto::SensorKind::WideAngleCamera ||
+             _s.kind == proto::SensorKind::RgbdCamera ||
+             (_s.kind == proto::SensorKind::DepthCamera &&
+              (_s.output_mask & (proto::kSensorOutRgb | proto::kSensorOutRgba)) != 0));
+        const bool needDepth = (_s.kind == proto::SensorKind::DepthCamera ||
+                                _s.kind == proto::SensorKind::RgbdCamera);
+        const bool needFlat = (_s.kind == proto::SensorKind::ThermalCamera ||
+                               _s.kind == proto::SensorKind::SegmentationCamera);
+        this->engine_->ConfigureCameraView(
+            *existing.camView, w, h, hfov, nearC, farC, _s.is_orthographic,
+            _s.visibility_mask, needColor, needDepth, needFlat);
+        this->engine_->SetCameraWorldPose(*existing.camView, wp);
+      }
+      return;
+    }
+    this->DestroySensor(_ns, _s.sensor_id);
+  }
+
+  auto rec = std::make_unique<SensorRecord>();
+  rec->spec = _s;
+  rec->namespacePrefix = _ns.prefix;
+  rec->lastWorldPose = wp;
+
+  if (_s.kind != proto::SensorKind::GpuRays)
+  {
+    rec->camView = this->engine_->CreateCameraView(_s.is_viewport);
+    if (rec->camView)
+    {
+      const uint32_t w = std::max(1u, _s.width);
+      const uint32_t h = std::max(1u, _s.height);
+      const double nearC = (_s.near_clip > 0.0) ? _s.near_clip : 0.05;
+      const double farC = (_s.far_clip > nearC) ? _s.far_clip : 100.0;
+      const double hfov = (_s.hfov > 0.01 && _s.hfov < 3.13) ? _s.hfov : 1.0472;
+      const bool needColor =
+          (_s.kind == proto::SensorKind::Camera ||
+           _s.kind == proto::SensorKind::WideAngleCamera ||
+           _s.kind == proto::SensorKind::RgbdCamera ||
+           (_s.kind == proto::SensorKind::DepthCamera &&
+            (_s.output_mask & (proto::kSensorOutRgb | proto::kSensorOutRgba)) != 0));
+      const bool needDepth = (_s.kind == proto::SensorKind::DepthCamera ||
+                              _s.kind == proto::SensorKind::RgbdCamera);
+      const bool needFlat = (_s.kind == proto::SensorKind::ThermalCamera ||
+                             _s.kind == proto::SensorKind::SegmentationCamera);
+      this->engine_->ConfigureCameraView(
+          *rec->camView, w, h, hfov, nearC, farC, _s.is_orthographic,
+          _s.visibility_mask, needColor, needDepth, needFlat);
+      this->engine_->SetCameraWorldPose(*rec->camView, wp);
+    }
+  }
+
+  // If a ViewportState already exists for this (clientId, sensor_id), keep its
+  // owned viewport camera synced with the sensor pose.
+  const ViewportKey vkey{_clientId, _s.sensor_id};
+  if (auto vit = this->viewports_.find(vkey);
+      vit != this->viewports_.end() && vit->second && vit->second->camView)
+  {
+    vit->second->worldPose = wp;
+    this->engine_->SetCameraWorldPose(*vit->second->camView, wp);
+  }
+
+  _ns.sensors[_s.sensor_id] = std::move(rec);
+}
+
+void RemoteFilamentServer::UpsertDynamicGeom(
+    NamespaceState &_ns, const proto::DynamicGeometryUpsert &_g)
+{
+  if (_g.geom_id == 0 || !this->engine_)
+    return;
+
+  const auto parentEnt = this->ResolveParentEntity(_ns, _g.parent_visual_id);
+  const MaterialRecord *matRec =
+      (_g.material_id != 0) ? this->ResolveMaterial(_ns, _g.material_id)
+                            : nullptr;
+  bool depthCheck = true;
+  bool visible = true;
+  uint32_t visFlags = 0xFFFFFFFFu;
+  if (_g.parent_visual_id != 0)
+  {
+    if (const auto *pNode = this->FindNodeInScope(_ns, _g.parent_visual_id))
+    {
+      depthCheck = pNode->spec.depth_check_enabled;
+      visible = pNode->spec.visible;
+      visFlags = pNode->spec.visibility_flags;
+    }
+  }
+
+  std::unique_ptr<FilamentDynamicGeomHandle> existing;
+  if (auto it = _ns.dynamicGeoms.find(_g.geom_id); it != _ns.dynamicGeoms.end())
+    existing = std::move(it->second.handle);
+
+  auto handle = this->engine_->CreateOrUpdateDynamicGeom(
+      std::move(existing), parentEnt, _g,
+      matRec ? &matRec->params : nullptr, depthCheck, visible, visFlags);
+
+  DynamicGeomRecord rec;
+  rec.spec = _g;
+  rec.handle = std::move(handle);
+  _ns.dynamicGeoms[_g.geom_id] = std::move(rec);
+}
+
+void RemoteFilamentServer::ApplyVisualFlags(
+    NamespaceState &_ns, const proto::VisualFlagsUpdate &_f)
+{
+  if (_f.mask_bits == 0 || !this->engine_)
+    return;
+
+  struct TargetRef
+  {
+    NamespaceState *space = nullptr;
+    NodeRecord *rec = nullptr;
+  };
+  std::vector<TargetRef> targets;
+  std::unordered_set<NodeRecord *> seen;
+
+  auto addTarget = [&](NamespaceState &_space, NodeRecord *_rec) {
+    if (_rec && seen.insert(_rec).second)
+      targets.push_back({&_space, _rec});
+  };
+
+  if (_f.entity_id != 0)
+  {
+    auto collectByEntity = [&](NamespaceState &_space) {
+      if (auto eit = _space.entityToNodes.find(_f.entity_id);
+          eit != _space.entityToNodes.end())
+      {
+        for (uint64_t nid : eit->second)
+        {
+          if (auto nit = _space.nodes.find(nid); nit != _space.nodes.end())
+            addTarget(_space, &nit->second);
+        }
+      }
+    };
+    collectByEntity(_ns);
+    if (targets.empty() && _ns.prefix != "world")
+    {
+      if (auto *world = this->FindNamespace("world"))
+        collectByEntity(*world);
+    }
+  }
+
+  if (targets.empty() && _f.visual_id != 0)
+  {
+    if (auto nit = _ns.nodes.find(_f.visual_id); nit != _ns.nodes.end())
+    {
+      addTarget(_ns, &nit->second);
+    }
+    else if (_ns.prefix != "world")
+    {
+      if (auto *world = this->FindNamespace("world"))
+      {
+        if (auto wit = world->nodes.find(_f.visual_id);
+            wit != world->nodes.end())
+        {
+          addTarget(*world, &wit->second);
+        }
+      }
+    }
+  }
+
+  // If a target node is a parent model/link container with no renderables of
+  // its own, propagate visual flags down to its descendant visuals as well.
+  const size_t initialCount = targets.size();
+  for (size_t idx = 0; idx < initialCount; ++idx)
+  {
+    NamespaceState *sp = targets[idx].space;
+    NodeRecord *root = targets[idx].rec;
+    if (!sp || !root ||
+        (root->visual && !root->visual->renderableEntities.empty()))
+    {
+      continue;
+    }
+    std::vector<uint64_t> q{root->spec.node_id};
+    while (!q.empty())
+    {
+      const uint64_t pid = q.back();
+      q.pop_back();
+      for (auto &[cid, crec] : sp->nodes)
+      {
+        if (crec.spec.parent_id == pid && seen.insert(&crec).second)
+        {
+          targets.push_back({sp, &crec});
+          q.push_back(cid);
+        }
+      }
+    }
+  }
+
+  for (auto &[sp, rec] : targets)
+  {
+    if (!rec || !rec->visual)
+      continue;
+
+    if (_f.mask_bits & proto::kVisualFlagVisibilityMask)
+      rec->spec.visibility_flags = _f.visibility_mask;
+    if (_f.mask_bits & proto::kVisualFlagVisible)
+      rec->spec.visible = _f.visible;
+    if (_f.mask_bits & proto::kVisualFlagWireframe)
+      rec->spec.wireframe = _f.wireframe;
+
+    bool materialNeedsRebuild = false;
+    if ((_f.mask_bits & proto::kVisualFlagMaterial) && _f.material_id != 0)
+    {
+      if (const auto *matRec = this->ResolveMaterial(_ns, _f.material_id))
+      {
+        rec->baseMaterial = matRec->params;
+        rec->hasCustomMaterial = true;
+        rec->spec.material_id = _f.material_id;
+        materialNeedsRebuild = true;
+      }
+    }
+
+    if (_f.mask_bits & proto::kVisualFlagDepthCheck)
+    {
+      rec->spec.depth_check_enabled = _f.depth_check_enabled;
+      materialNeedsRebuild = true;
+    }
+    if (_f.mask_bits & proto::kVisualFlagTransparency)
+    {
+      rec->spec.transparency = std::clamp(_f.transparency_override, 0.0f, 1.0f);
+      materialNeedsRebuild = true;
+    }
+    if (_f.mask_bits & proto::kVisualFlagCastShadows)
+    {
+      rec->spec.cast_shadows = _f.cast_shadows;
+    }
+
+    if (materialNeedsRebuild && !rec->visual->primSlots.empty())
+    {
+      // Preserve original material color & textures when toggling transparency
+      // or depth-check overrides!
+      if (!rec->visual->gltfInstance || rec->hasCustomMaterial)
+      {
+        MaterialParamsCache eff = rec->baseMaterial;
+        eff.transparency = (rec->spec.transparency > 0.001f)
+                               ? rec->spec.transparency
+                               : rec->baseMaterial.transparency;
+        eff.depthCheckEnabled =
+            rec->spec.depth_check_enabled && rec->baseMaterial.depthCheckEnabled;
+        eff.depthWriteEnabled =
+            eff.depthCheckEnabled && rec->baseMaterial.depthWriteEnabled;
+        this->engine_->SetVisualMaterialOverride(*rec->visual, eff);
+      }
+      else if (rec->visual->gltfInstance)
+      {
+        // For glTF models without a custom material override, update depth
+        // culling in-place on gltfio material instances so textures stay intact.
+        for (auto &slot : rec->visual->primSlots)
+        {
+          if (slot.currentMat)
+          {
+            slot.currentMat->setDepthCulling(rec->spec.depth_check_enabled);
+            slot.currentMat->setDepthWrite(rec->spec.depth_check_enabled);
+          }
+        }
+      }
+    }
+
+    this->engine_->ApplyVisualVisualState(
+        *rec->visual, rec->spec.visible, rec->spec.visibility_flags,
+        rec->spec.wireframe, rec->spec.cast_shadows,
+        rec->spec.depth_check_enabled, rec->spec.transparency);
+
+    // Refresh any DynamicGeoms attached directly to this visual node
+    if (sp && ((_f.mask_bits & (proto::kVisualFlagVisible |
+                                proto::kVisualFlagDepthCheck |
+                                proto::kVisualFlagVisibilityMask)) != 0u))
+    {
+      for (auto &[gid, dgRec] : sp->dynamicGeoms)
+      {
+        if (dgRec.spec.parent_visual_id == rec->spec.node_id)
+        {
+          const auto pEnt = rec->visual->rootEntity;
+          const MaterialRecord *mRec =
+              (dgRec.spec.material_id != 0)
+                  ? this->ResolveMaterial(*sp, dgRec.spec.material_id)
+                  : nullptr;
+          dgRec.handle = this->engine_->CreateOrUpdateDynamicGeom(
+              std::move(dgRec.handle), pEnt, dgRec.spec,
+              mRec ? &mRec->params : nullptr, rec->spec.depth_check_enabled,
+              rec->spec.visible, rec->spec.visibility_flags);
+        }
+      }
+    }
+  }
+}
+
+// ===========================================================================
+// Destroys
+// ===========================================================================
+
+void RemoteFilamentServer::DestroyNode(NamespaceState &_ns, uint64_t _nodeId)
+{
+  auto it = _ns.nodes.find(_nodeId);
+  if (it == _ns.nodes.end())
+    return;
+
+  if (it->second.spec.entity_id != 0)
+  {
+    auto eit = _ns.entityToNodes.find(it->second.spec.entity_id);
+    if (eit != _ns.entityToNodes.end())
+    {
+      auto &vec = eit->second;
+      vec.erase(std::remove(vec.begin(), vec.end(), _nodeId), vec.end());
+      if (vec.empty())
+        _ns.entityToNodes.erase(eit);
+    }
+  }
+
+  if (this->engine_ && it->second.visual)
+    this->engine_->DestroyVisual(it->second.visual);
+  _ns.nodes.erase(it);
+}
+
+void RemoteFilamentServer::DestroyLight(NamespaceState &_ns, uint64_t _lightId)
+{
+  auto it = _ns.lights.find(_lightId);
+  if (it == _ns.lights.end())
+    return;
+  if (this->engine_ && it->second.handle)
+    this->engine_->DestroyLight(it->second.handle);
+  _ns.lights.erase(it);
+}
+
+void RemoteFilamentServer::DestroySensor(
+    NamespaceState &_ns, uint64_t _sensorId)
+{
+  auto it = _ns.sensors.find(_sensorId);
+  if (it == _ns.sensors.end())
+    return;
+  if (auto &s = it->second)
+  {
+    s->bufferWriter.Close(true);
+    for (auto &[key, vp] : this->viewports_)
+    {
+      if (vp && vp->camView && vp->camView == s->camView.get())
+      {
+        vp->camView = nullptr;
+        vp->active = false;
+      }
+    }
+    if (this->engine_ && s->camView)
+      this->engine_->DestroyCameraView(s->camView);
+  }
+  _ns.sensors.erase(it);
+}
+
+void RemoteFilamentServer::DestroyMaterial(
+    NamespaceState &_ns, uint64_t _matId)
+{
+  _ns.materials.erase(_matId);
+}
+
+void RemoteFilamentServer::DestroyDynamicGeom(
+    NamespaceState &_ns, uint64_t _geomId)
+{
+  auto it = _ns.dynamicGeoms.find(_geomId);
+  if (it == _ns.dynamicGeoms.end())
+    return;
+  if (this->engine_ && it->second.handle)
+    this->engine_->DestroyDynamicGeom(it->second.handle);
+  _ns.dynamicGeoms.erase(it);
+}
+
+// ===========================================================================
+// Viewport SHM Ring Producer
+// ===========================================================================
+
+bool RemoteFilamentServer::EnsureDefaultViewport()
+{
+  proto::ViewportConfig cfg;
+  cfg.client_id = 0;
+  cfg.camera_id = 0;
+  cfg.width = this->opts_.width;
+  cfg.height = this->opts_.height;
+  cfg.pixel_format = static_cast<uint32_t>(proto::ShmPixelFormat::RGBA8_SRGB);
+  cfg.requested_transport = proto::kTransportShm;
+  cfg.camera_pose = ToWirePose(this->opts_.cameraPose);
+  cfg.hfov = this->opts_.cameraHfov;
+  cfg.near_clip = 0.05;
+  cfg.far_clip = 1000.0;
+  cfg.active = true;
+
+  const ViewportKey key{0, 0};
+  auto vp = std::make_unique<ViewportState>();
+  vp->clientId = 0;
+  vp->cameraId = 0;
+  vp->namespacePrefix = "world";
+  vp->lastFrameTime = Clock::now();
+
+  std::string err;
+  if (!this->ConfigureOrResizeViewport(*vp, cfg, err))
+  {
+    std::cerr << "[gz_remote_filament_server] Default viewport error: " << err
+              << std::endl;
+    return false;
+  }
+  this->viewports_[key] = std::move(vp);
+  return true;
+}
+
+bool RemoteFilamentServer::ConfigureOrResizeViewport(
+    ViewportState &_vp,
+    const proto::ViewportConfig &_cfg,
+    std::string &_errOut)
+{
+  if (!this->engine_)
+  {
+    _errOut = "Filament engine not initialized";
+    return false;
+  }
+
+  const uint32_t w = std::clamp(_cfg.width, 16u, 4096u);
+  const uint32_t h = std::clamp(_cfg.height, 16u, 4096u);
+  auto pixFmt = static_cast<proto::ShmPixelFormat>(_cfg.pixel_format);
+  if (pixFmt != proto::ShmPixelFormat::RGBA8_SRGB &&
+      pixFmt != proto::ShmPixelFormat::BGRA8_SRGB)
+  {
+    pixFmt = proto::ShmPixelFormat::RGBA8_SRGB;
+  }
+
+  if (!_vp.ownedCamView)
+  {
+    _vp.ownedCamView = this->engine_->CreateCameraView(true);
+    if (!_vp.ownedCamView)
+    {
+      _errOut = "Failed to create Filament viewport camera view";
+      return false;
+    }
+  }
+  _vp.camView = _vp.ownedCamView.get();
+
+  const double hfov =
+      (_cfg.hfov > 0.01 && _cfg.hfov < 3.13) ? _cfg.hfov : 1.0471975511965976;
+  const double nearC = (_cfg.near_clip > 0.0) ? _cfg.near_clip : 0.05;
+  const double farC = (_cfg.far_clip > nearC) ? _cfg.far_clip : 1000.0;
+
+  this->engine_->ConfigureCameraView(
+      *_vp.camView, w, h, hfov, nearC, farC, _cfg.is_orthographic,
+      _cfg.visibility_mask, true, false, false);
+  _vp.worldPose = FromWirePose(_cfg.camera_pose);
+  this->engine_->SetCameraWorldPose(*_vp.camView, _vp.worldPose);
+
+  const bool needNewRing = !_vp.shmWriter.IsOpen() ||
+                           _vp.shmWriter.Width() != w ||
+                           _vp.shmWriter.Height() != h ||
+                           _vp.shmWriter.PixelFormat() != pixFmt;
+  if (needNewRing)
+  {
+    _vp.generation += 1;
+    const std::string shmSessionKey =
+        (_vp.clientId > 0)
+            ? (this->opts_.session + "_c" + std::to_string(_vp.clientId))
+            : this->opts_.session;
+    const std::string shmName = proto::MakeShmViewportName(
+        shmSessionKey, _vp.cameraId, _vp.generation);
+    if (!_vp.shmWriter.Create(shmName, w, h, pixFmt, _vp.generation))
+    {
+      _errOut = "Failed to create SHM viewport ring: " + shmName;
+      return false;
+    }
+    if (this->opts_.verbose)
+    {
+      std::cerr << "[gz_remote_filament_server] SHM viewport ring created: '"
+                << _vp.shmWriter.ShmName() << "' " << w << "x" << h
+                << " stride=" << _vp.shmWriter.StrideBytes()
+                << " gen=" << _vp.generation << std::endl;
+    }
+  }
+
+  if (!_vp.notifyPub)
+  {
+    _vp.notifyPub = this->transport_.DeclarePublisher(
+        proto::topics::ViewportNotifyPub(this->opts_.session, _vp.cameraId),
+        false);
+  }
+
+  _vp.config = _cfg;
+  _vp.config.width = w;
+  _vp.config.height = h;
+  _vp.active = _cfg.active;
+  return true;
+}
+
+void RemoteFilamentServer::RenderDueViewports()
+{
+  for (auto &[key, vp] : this->viewports_)
+  {
+    if (!vp || !vp->active || !vp->camView || !vp->shmWriter.IsOpen())
+      continue;
+
+    {
+      std::lock_guard<std::mutex> lk(this->queueMtx_);
+      if (!this->sensorBatchQueue_.empty())
+        break;
+    }
+
+    float renderMs = 0.0f;
+    if (this->RenderViewport(*vp, renderMs))
+    {
+      this->totalViewportFrames_ += 1;
+      bool hasSceneNodes = false;
+      for (const auto &[nsName, ns] : this->namespaces_)
+      {
+        if (!ns.nodes.empty() || !ns.dynamicGeoms.empty())
+        {
+          hasSceneNodes = true;
+          break;
+        }
+      }
+      if (hasSceneNodes)
+        this->sceneViewportFrames_ += 1;
+      if (!this->opts_.screenshotPath.empty() && !this->screenshotSaved_ &&
+          this->opts_.screenshotAfterFrames > 0 &&
+          this->sceneViewportFrames_ >= this->opts_.screenshotAfterFrames)
+      {
+        if (this->SaveViewportPng(*vp, this->opts_.screenshotPath))
+        {
+          std::cerr << "[gz_remote_filament_server] Saved screenshot: "
+                    << this->opts_.screenshotPath << " (scene frame "
+                    << this->sceneViewportFrames_ << ", total "
+                    << this->totalViewportFrames_ << ")" << std::endl;
+        }
+        this->screenshotSaved_ = true;
+      }
+    }
+  }
+}
+
+bool RemoteFilamentServer::RenderViewport(
+    ViewportState &_vp, float &_outRenderMs)
+{
+  if (!this->engine_ || !_vp.camView || !_vp.camView->colorTarget.target ||
+      !_vp.shmWriter.IsOpen())
+  {
+    return false;
+  }
+
+  const auto t0 = Clock::now();
+  const uint32_t w = _vp.shmWriter.Width();
+  const uint32_t h = _vp.shmWriter.Height();
+  const uint32_t stride = _vp.shmWriter.StrideBytes();
+  const uint32_t packedRowBytes = w * 4u;
+  const auto fmt = _vp.shmWriter.PixelFormat();
+
+  uint32_t slot = 0;
+  uint8_t *dst = _vp.shmWriter.BeginWrite(slot);
+  if (!dst)
+    return false;
+
+  if (!this->engine_->BeginFrame())
+    return false;
+  this->engine_->RenderColorView(*_vp.camView);
+
+  auto *renderer = this->engine_->Renderer();
+  const bool directIntoShm =
+      (stride == packedRowBytes && fmt == proto::ShmPixelFormat::RGBA8_SRGB);
+
+  if (directIntoShm)
+  {
+    renderer->readPixels(
+        _vp.camView->colorTarget.target, 0, 0, w, h,
+        filament::backend::PixelBufferDescriptor(
+            dst, static_cast<size_t>(packedRowBytes) * h,
+            filament::backend::PixelDataFormat::RGBA,
+            filament::backend::PixelDataType::UBYTE));
+    this->engine_->EndFrame();
+    this->engine_->FlushAndWait();
+  }
+  else
+  {
+    const size_t rawBytes = static_cast<size_t>(packedRowBytes) * h;
+    _vp.readbackBuf.resize(rawBytes);
+    renderer->readPixels(
+        _vp.camView->colorTarget.target, 0, 0, w, h,
+        filament::backend::PixelBufferDescriptor(
+            _vp.readbackBuf.data(), rawBytes,
+            filament::backend::PixelDataFormat::RGBA,
+            filament::backend::PixelDataType::UBYTE));
+    this->engine_->EndFrame();
+    this->engine_->FlushAndWait();
+
+    for (uint32_t y = 0; y < h; ++y)
+    {
+      const uint8_t *srcRow =
+          _vp.readbackBuf.data() + static_cast<size_t>(y) * packedRowBytes;
+      uint8_t *dstRow = dst + static_cast<size_t>(y) * stride;
+      if (fmt == proto::ShmPixelFormat::BGRA8_SRGB)
+      {
+        for (uint32_t x = 0; x < w; ++x)
+        {
+          dstRow[x * 4 + 0] = srcRow[x * 4 + 2];
+          dstRow[x * 4 + 1] = srcRow[x * 4 + 1];
+          dstRow[x * 4 + 2] = srcRow[x * 4 + 0];
+          dstRow[x * 4 + 3] = srcRow[x * 4 + 3];
+        }
+      }
+      else
+      {
+        std::memcpy(dstRow, srcRow, packedRowBytes);
+      }
+    }
+  }
+
+  const auto t1 = Clock::now();
+  const float rawRenderMs =
+      std::chrono::duration<float, std::milli>(t1 - t0).count();
+  if (_vp.emaRenderMs <= 0.001)
+    _vp.emaRenderMs = rawRenderMs;
+  else
+    _vp.emaRenderMs = _vp.emaRenderMs * 0.85 + rawRenderMs * 0.15;
+  _outRenderMs = static_cast<float>(_vp.emaRenderMs);
+
+  // Smooth FPS excluding idle gaps (and never counting inter-frame sleep as
+  // render_ms)
+  if (_vp.hasLastFrameTime)
+  {
+    const double dtMs =
+        std::chrono::duration<double, std::milli>(t1 - _vp.lastFrameTime).count();
+    if (dtMs > 0.1 && dtMs < 500.0)
+      _vp.emaFrameMs = _vp.emaFrameMs * 0.9 + dtMs * 0.1;
+  }
+  _vp.lastFrameTime = t1;
+  _vp.hasLastFrameTime = true;
+  const float fps = (_vp.emaFrameMs > 0.05)
+                        ? static_cast<float>(1000.0 / _vp.emaFrameMs)
+                        : 0.0f;
+
+  _vp.frameId += 1;
+  _vp.shmWriter.EndWrite(slot, _vp.frameId, _outRenderMs, fps);
+
+  if (_vp.notifyPub)
+  {
+    proto::ViewportFrameNotify notify;
+    notify.camera_id = _vp.cameraId;
+    notify.generation = _vp.generation;
+    notify.latest_slot = slot;
+    notify.frame_id = _vp.frameId;
+    notify.width = w;
+    notify.height = h;
+    notify.pixel_format = static_cast<uint32_t>(fmt);
+    notify.render_ms = _outRenderMs;
+    notify.fps = fps;
+    notify.shm_name = _vp.shmWriter.ShmName();
+    _vp.notifyPub->Publish(proto::Encode(notify), false);
+  }
+
+  return true;
+}
+
+bool RemoteFilamentServer::SaveViewportPng(
+    const ViewportState &_vp, const std::string &_path)
+{
+  if (!_vp.shmWriter.IsOpen())
+    return false;
+
+  proto::ShmViewportReader reader;
+  if (!reader.Open(_vp.shmWriter.ShmName()))
+    return false;
+
+  auto frame = reader.AcquireScoped(0);
+  if (!frame)
+    return false;
+
+  const auto &v = frame.View();
+  std::vector<uint8_t> rgba(static_cast<size_t>(v.width) * v.height * 4u);
+  for (uint32_t y = 0; y < v.height; ++y)
+  {
+    const uint8_t *srcRow = v.data + static_cast<size_t>(y) * v.stride_bytes;
+    uint8_t *dstRow = rgba.data() + static_cast<size_t>(y) * v.width * 4u;
+    if (v.pixel_format == proto::ShmPixelFormat::BGRA8_SRGB)
+    {
+      for (uint32_t x = 0; x < v.width; ++x)
+      {
+        dstRow[x * 4 + 0] = srcRow[x * 4 + 2];
+        dstRow[x * 4 + 1] = srcRow[x * 4 + 1];
+        dstRow[x * 4 + 2] = srcRow[x * 4 + 0];
+        dstRow[x * 4 + 3] = srcRow[x * 4 + 3];
+      }
+    }
+    else
+    {
+      std::memcpy(dstRow, srcRow, static_cast<size_t>(v.width) * 4u);
+    }
+  }
+
+  gz::common::Image img;
+  img.SetFromData(rgba.data(), v.width, v.height, gz::common::Image::RGBA_INT8);
+  img.SavePNG(_path);
+  return fs::exists(_path);
+}
+
+// ===========================================================================
+// Hierarchy, BVH & Asset Resolution Helpers
+// ===========================================================================
+
+RemoteFilamentServer::NamespaceState &
+RemoteFilamentServer::GetOrCreateNamespace(const std::string &_prefix)
+{
+  auto &ns = this->namespaces_[_prefix];
+  if (ns.prefix.empty())
+    ns.prefix = _prefix;
+  return ns;
+}
+
+RemoteFilamentServer::NamespaceState *RemoteFilamentServer::FindNamespace(
+    const std::string &_prefix)
+{
+  auto it = this->namespaces_.find(_prefix);
+  return (it == this->namespaces_.end()) ? nullptr : &it->second;
+}
+
+const RemoteFilamentServer::NamespaceState *RemoteFilamentServer::FindNamespace(
+    const std::string &_prefix) const
+{
+  auto it = this->namespaces_.find(_prefix);
+  return (it == this->namespaces_.end()) ? nullptr : &it->second;
+}
+
+const RemoteFilamentServer::NodeRecord *RemoteFilamentServer::FindNodeInScope(
+    const NamespaceState &_ns, uint64_t _nodeId) const
+{
+  if (_nodeId == 0)
+    return nullptr;
+  if (auto it = _ns.nodes.find(_nodeId); it != _ns.nodes.end())
+    return &it->second;
+  if (_ns.prefix != "world")
+  {
+    if (const auto *world = this->FindNamespace("world"))
+    {
+      if (auto wit = world->nodes.find(_nodeId); wit != world->nodes.end())
+        return &wit->second;
+    }
+  }
+  return nullptr;
+}
+
+::utils::Entity RemoteFilamentServer::ResolveParentEntity(
+    const NamespaceState &_ns, uint64_t _parentId) const
+{
+  if (_parentId == 0)
+    return ::utils::Entity();
+  if (const auto *p = this->FindNodeInScope(_ns, _parentId); p && p->visual)
+    return p->visual->rootEntity;
+  return ::utils::Entity();
+}
+
+const RemoteFilamentServer::MaterialRecord *
+RemoteFilamentServer::ResolveMaterial(
+    const NamespaceState &_ns, uint64_t _matId) const
+{
+  if (_matId == 0)
+    return nullptr;
+  if (auto it = _ns.materials.find(_matId); it != _ns.materials.end())
+    return &it->second;
+  if (_ns.prefix != "world")
+  {
+    if (const auto *world = this->FindNamespace("world"))
+    {
+      if (auto wit = world->materials.find(_matId); wit != world->materials.end())
+        return &wit->second;
+    }
+  }
+  return nullptr;
+}
+
+gz::math::Matrix4d RemoteFilamentServer::ComputeNodeWorldMatrix(
+    const NamespaceState &_ns, uint64_t _nodeId) const
+{
+  std::vector<const NodeRecord *> chain;
+  uint64_t cur = _nodeId;
+  for (int depth = 0; depth < 64 && cur != 0; ++depth)
+  {
+    const NodeRecord *rec = this->FindNodeInScope(_ns, cur);
+    if (!rec)
+      break;
+    chain.push_back(rec);
+    cur = rec->spec.parent_id;
+  }
+
+  gz::math::Matrix4d mat = gz::math::Matrix4d::Identity;
+  for (auto it = chain.rbegin(); it != chain.rend(); ++it)
+  {
+    const NodeRecord *rec = *it;
+    const gz::math::Vector3d effScale(
+        rec->spec.local_scale.x * rec->geomScale.X(),
+        rec->spec.local_scale.y * rec->geomScale.Y(),
+        rec->spec.local_scale.z * rec->geomScale.Z());
+    mat = mat * MakeTrsMatrix(FromWirePose(rec->spec.local_pose), effScale);
+  }
+  return mat;
+}
+
+gz::math::Pose3d RemoteFilamentServer::ComputeNodeWorldPose(
+    const NamespaceState &_ns, uint64_t _nodeId) const
+{
+  std::vector<const NodeRecord *> chain;
+  uint64_t cur = _nodeId;
+  for (int depth = 0; depth < 64 && cur != 0; ++depth)
+  {
+    const NodeRecord *rec = this->FindNodeInScope(_ns, cur);
+    if (!rec)
+      break;
+    chain.push_back(rec);
+    cur = rec->spec.parent_id;
+  }
+
+  gz::math::Pose3d pose = gz::math::Pose3d::Zero;
+  for (auto it = chain.rbegin(); it != chain.rend(); ++it)
+    pose = pose * FromWirePose((*it)->spec.local_pose);
+  return pose;
+}
+
+uint64_t RemoteFilamentServer::ResolveEffectiveEntityId(
+    const NamespaceState &_ns, uint64_t _nodeId) const
+{
+  uint64_t cur = _nodeId;
+  for (int depth = 0; depth < 64 && cur != 0; ++depth)
+  {
+    const NodeRecord *rec = this->FindNodeInScope(_ns, cur);
+    if (!rec)
+      break;
+    if (rec->spec.entity_id != 0)
+      return rec->spec.entity_id;
+    cur = rec->spec.parent_id;
+  }
+  return 0;
+}
+
+void RemoteFilamentServer::CollectAllActiveVisuals(
+    std::vector<FilamentVisualHandle *> &_out)
+{
+  _out.clear();
+  for (auto &[nsName, ns] : this->namespaces_)
+  {
+    for (auto &[nid, rec] : ns.nodes)
+    {
+      if (rec.visual && rec.visual->inScene && !rec.visual->primSlots.empty())
+        _out.push_back(rec.visual.get());
+    }
+  }
+}
+
+void RemoteFilamentServer::EnsureTlasBuilt()
+{
+  if (!this->tlasDirty_ || !this->engine_)
+    return;
+
+  std::vector<TlasInstance> instances;
+
+  for (auto &[nsName, ns] : this->namespaces_)
+  {
+    for (auto &[nid, rec] : ns.nodes)
+    {
+      if (!rec.visual || !rec.spec.visible)
+        continue;
+      if (rec.visual->gltfBlasPending)
+        this->engine_->EnsureVisualBlas(*rec.visual);
+      if (rec.visual->blasList.empty())
+        continue;
+
+      const gz::math::Matrix4d wm = this->ComputeNodeWorldMatrix(ns, nid);
+      const gz::math::Matrix4d invWm = wm.Inverse();
+      const BvhMat4 bvhWm = BvhMat4::FromGz(wm);
+      const BvhMat4 bvhInv = BvhMat4::FromGz(invWm);
+      const uint64_t effEntId = this->ResolveEffectiveEntityId(ns, nid);
+
+      for (const auto &blas : rec.visual->blasList)
+      {
+        if (!blas || blas->Empty())
+          continue;
+        TlasInstance inst;
+        inst.nodeId = nid;
+        inst.entityId = effEntId;
+        inst.visibilityFlags = rec.spec.visibility_flags;
+        inst.label = rec.spec.label;
+        inst.temperature = rec.visual->temperature;
+        inst.reflectance = rec.visual->reflectance;
+        inst.hasVelocity = rec.hasVelocity;
+        inst.linVel = {static_cast<float>(rec.linearVel.X()),
+                       static_cast<float>(rec.linearVel.Y()),
+                       static_cast<float>(rec.linearVel.Z())};
+        inst.angVel = {static_cast<float>(rec.angularVel.X()),
+                       static_cast<float>(rec.angularVel.Y()),
+                       static_cast<float>(rec.angularVel.Z())};
+        inst.worldFromLocal = bvhWm;
+        inst.localFromWorld = bvhInv;
+        inst.blas = blas;
+        inst.name = rec.spec.name;
+
+        const BvhAabb &lb = blas->LocalAabb();
+        const float xs[2] = {lb.bmin.x, lb.bmax.x};
+        const float ys[2] = {lb.bmin.y, lb.bmax.y};
+        const float zs[2] = {lb.bmin.z, lb.bmax.z};
+        for (int ix = 0; ix < 2; ++ix)
+          for (int iy = 0; iy < 2; ++iy)
+            for (int iz = 0; iz < 2; ++iz)
+              inst.worldAabb.Expand(
+                  bvhWm.TransformPoint({xs[ix], ys[iy], zs[iz]}));
+
+        instances.push_back(std::move(inst));
+      }
+    }
+
+    // Include pickable triangle dynamic geometries
+    for (auto &[gid, dgRec] : ns.dynamicGeoms)
+    {
+      if (!dgRec.handle || !dgRec.handle->visible || !dgRec.handle->triBlas ||
+          dgRec.handle->triBlas->Empty())
+      {
+        continue;
+      }
+      const gz::math::Matrix4d wm =
+          (dgRec.spec.parent_visual_id != 0)
+              ? this->ComputeNodeWorldMatrix(ns, dgRec.spec.parent_visual_id)
+              : gz::math::Matrix4d::Identity;
+      const BvhMat4 bvhWm = BvhMat4::FromGz(wm);
+      const BvhMat4 bvhInv = BvhMat4::FromGz(wm.Inverse());
+
+      TlasInstance inst;
+      inst.nodeId = dgRec.spec.parent_visual_id != 0
+                        ? dgRec.spec.parent_visual_id : gid;
+      inst.entityId = (dgRec.spec.parent_visual_id != 0)
+                          ? this->ResolveEffectiveEntityId(
+                                ns, dgRec.spec.parent_visual_id)
+                          : 0u;
+      inst.visibilityFlags = dgRec.handle->visibilityFlags;
+      inst.worldFromLocal = bvhWm;
+      inst.localFromWorld = bvhInv;
+      inst.blas = dgRec.handle->triBlas;
+      inst.name = "dynamic_geom_" + std::to_string(gid);
+
+      const BvhAabb &lb = inst.blas->LocalAabb();
+      const float xs[2] = {lb.bmin.x, lb.bmax.x};
+      const float ys[2] = {lb.bmin.y, lb.bmax.y};
+      const float zs[2] = {lb.bmin.z, lb.bmax.z};
+      for (int ix = 0; ix < 2; ++ix)
+        for (int iy = 0; iy < 2; ++iy)
+          for (int iz = 0; iz < 2; ++iz)
+            inst.worldAabb.Expand(
+                bvhWm.TransformPoint({xs[ix], ys[iy], zs[iz]}));
+
+      instances.push_back(std::move(inst));
+    }
+  }
+
+  this->tlas_.Build(std::move(instances));
+  this->tlasDirty_ = false;
+}
+
+std::string RemoteFilamentServer::ResolveAssetUri(
+    const proto::AssetRef &_ref,
+    const std::vector<std::string> &_assetRoots) const
+{
+  if (_ref.uri.empty())
+    return {};
+
+  const std::string cleaned = StripUriPrefix(_ref.uri);
+  std::error_code ec;
+  if (fs::exists(cleaned, ec) && fs::is_regular_file(cleaned, ec))
+    return cleaned;
+
+  const std::string rel = StripModelPrefix(cleaned);
+  for (const auto &root : _assetRoots)
+  {
+    const std::string cleanRoot = StripUriPrefix(root);
+    const fs::path cand = fs::path(cleanRoot) / rel;
+    if (fs::exists(cand, ec) && fs::is_regular_file(cand, ec))
+      return cand.string();
+  }
+
+  for (const char *envName :
+       {"GZ_SIM_RESOURCE_PATH", "IGN_GAZEBO_RESOURCE_PATH", "SDF_PATH"})
+  {
+    for (const auto &dir : SplitEnvPaths(envName))
+    {
+      const fs::path cand = fs::path(dir) / rel;
+      if (fs::exists(cand, ec) && fs::is_regular_file(cand, ec))
+        return cand.string();
+    }
+  }
+
+  const std::string found = gz::common::findFilePath(cleaned);
+  if (!found.empty() && fs::exists(found, ec))
+    return found;
+
+  return {};
+}
+
+RemoteFilamentServer::SensorRecord *RemoteFilamentServer::FindSensor(
+    uint64_t _clientId, uint64_t _sensorId)
+{
+  if (auto cit = this->clients_.find(_clientId); cit != this->clients_.end())
+  {
+    if (auto *ns = this->FindNamespace(cit->second.namespacePrefix))
+    {
+      if (auto sit = ns->sensors.find(_sensorId);
+          sit != ns->sensors.end() && sit->second)
+      {
+        return sit->second.get();
+      }
+    }
+  }
+  if (auto *world = this->FindNamespace("world"))
+  {
+    if (auto sit = world->sensors.find(_sensorId);
+        sit != world->sensors.end() && sit->second)
+    {
+      return sit->second.get();
+    }
+  }
+  for (auto &[name, ns] : this->namespaces_)
+  {
+    if (auto sit = ns.sensors.find(_sensorId);
+        sit != ns.sensors.end() && sit->second)
+    {
+      return sit->second.get();
+    }
+  }
+  return nullptr;
+}
+
+bool RemoteFilamentServer::FindCameraForPick(
+    uint64_t _clientId,
+    uint64_t _cameraId,
+    gz::math::Pose3d &_outPose,
+    uint32_t &_outW,
+    uint32_t &_outH,
+    double &_outHfov,
+    bool &_outOrtho)
+{
+  const ViewportKey exact{_clientId, _cameraId};
+  if (auto vit = this->viewports_.find(exact);
+      vit != this->viewports_.end() && vit->second && vit->second->camView)
+  {
+    const auto &vp = *vit->second;
+    _outPose = vp.worldPose;
+    _outW = vp.camView->width;
+    _outH = vp.camView->height;
+    _outHfov = vp.camView->hfov;
+    _outOrtho = vp.camView->isOrthographic;
+    return true;
+  }
+
+  if (auto *rec = this->FindSensor(_clientId, _cameraId); rec && rec->camView)
+  {
+    _outPose = rec->lastWorldPose;
+    _outW = rec->camView->width;
+    _outH = rec->camView->height;
+    _outHfov = rec->camView->hfov;
+    _outOrtho = rec->camView->isOrthographic;
+    return true;
+  }
+
+  for (const auto &[key, vp] : this->viewports_)
+  {
+    if (vp && vp->camView && (_cameraId == 0 || key.cameraId == _cameraId))
+    {
+      _outPose = vp->worldPose;
+      _outW = vp->camView->width;
+      _outH = vp->camView->height;
+      _outHfov = vp->camView->hfov;
+      _outOrtho = vp->camView->isOrthographic;
+      return true;
+    }
+  }
+  for (const auto &[key, vp] : this->viewports_)
+  {
+    if (vp && vp->camView)
+    {
+      _outPose = vp->worldPose;
+      _outW = vp->camView->width;
+      _outH = vp->camView->height;
+      _outHfov = vp->camView->hfov;
+      _outOrtho = vp->camView->isOrthographic;
+      return true;
+    }
+  }
+  return false;
+}
+
+void RemoteFilamentServer::TouchClient(uint64_t _clientId)
+{
+  if (_clientId == 0)
+    return;
+  if (auto it = this->clients_.find(_clientId); it != this->clients_.end())
+    it->second.lastActivity = Clock::now();
+}
+
+std::vector<std::string> RemoteFilamentServer::AssetRootsForClient(
+    uint64_t _clientId) const
+{
+  if (auto it = this->clients_.find(_clientId); it != this->clients_.end())
+    return it->second.assetRootUris;
+  return {};
+}
+
+}  // namespace gz::ext_render::filament_server

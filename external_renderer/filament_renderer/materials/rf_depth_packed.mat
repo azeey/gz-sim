@@ -1,0 +1,18 @@
+// Remote Filament linear view-space depth bit-packed into RGBA8 (Vulkan readPixels fallback)
+material {
+    name : rf_depth_packed,
+    shadingModel : unlit,
+    blending : opaque,
+    depthWrite : true,
+    doubleSided : true
+}
+
+fragment {
+    void material(inout MaterialInputs material) {
+        prepareMaterial(material);
+        vec4 viewPos = getViewFromWorldMatrix() * vec4(getWorldPosition(), 1.0);
+        highp uint bits = floatBitsToUint(-viewPos.z);
+        material.baseColor =
+            vec4((uvec4(bits) >> uvec4(0u, 8u, 16u, 24u)) & 0xffu) / 255.0;
+    }
+}

@@ -1,0 +1,71 @@
+// Remote Filament alpha-tested masked lit PBR material (double-sided)
+material {
+    name : rf_lit_masked,
+    shadingModel : lit,
+    blending : masked,
+    doubleSided : true,
+    quality : high,
+    reflections : screenspace,
+    multiBounceAmbientOcclusion : true,
+    specularAmbientOcclusion : bentNormals,
+    specularAntiAliasing : true,
+    requires : [ uv0, uv1 ],
+    parameters : [
+        { type : float4,    name : baseColor },
+        { type : float,     name : roughness },
+        { type : float,     name : metallic },
+        { type : float,     name : clearcoat },
+        { type : float,     name : clearcoatRoughness },
+        { type : int,       name : hasTexture },
+        { type : sampler2d, name : baseColorMap },
+        { type : int,       name : mapFlags },
+        { type : float3,    name : emissive },
+        { type : float3,    name : emissiveMapTint },
+        { type : sampler2d, name : normalMap },
+        { type : sampler2d, name : roughnessMap },
+        { type : sampler2d, name : metalnessMap },
+        { type : sampler2d, name : emissiveMap },
+        { type : sampler2d, name : lightMap },
+        { type : sampler2d, name : aoMap }
+    ]
+}
+
+fragment {
+    void material(inout MaterialInputs material) {
+        int flags = materialParams.mapFlags;
+        highp vec2 uv = getUV0();
+        if ((flags & 1) != 0) {
+            vec2 xy = texture(materialParams_normalMap, uv).xy * 2.0 - 1.0;
+            material.normal = vec3(xy, sqrt(max(1.0 - dot(xy, xy), 0.0)));
+        }
+        prepareMaterial(material);
+        vec4 c = materialParams.baseColor;
+        if (materialParams.hasTexture != 0) {
+            c *= texture(materialParams_baseColorMap, uv);
+        }
+        material.baseColor = c;
+
+        float roughness = materialParams.roughness;
+        if ((flags & 2) != 0) {
+            roughness *= texture(materialParams_roughnessMap, uv).g;
+        }
+        float metallic = materialParams.metallic;
+        if ((flags & 4) != 0) {
+            metallic *= texture(materialParams_metalnessMap, uv).b;
+        }
+        material.roughness = clamp(roughness, 0.04, 1.0);
+        material.metallic = clamp(metallic, 0.0, 1.0);
+        material.clearCoat = materialParams.clearcoat;
+        material.clearCoatRoughness = materialParams.clearcoatRoughness;
+
+        vec3 emissive = materialParams.emissive;
+        if ((flags & 8) != 0) {
+            emissive = materialParams.emissiveMapTint *
+                texture(materialParams_emissiveMap, uv).rgb;
+        }
+        if ((flags & 32) != 0) {
+            material.ambientOcclusion = texture(materialParams_aoMap, uv).r;
+        }
+        material.emissive = vec4(emissive, 0.0);
+    }
+}

@@ -1,0 +1,36 @@
+// Remote Filament camera-facing point-sprite overlay material
+material {
+    name : rf_overlay_points,
+    shadingModel : unlit,
+    culling : none,
+    blending : opaque,
+    requires : [ color, custom0 ],
+    parameters : [
+        { type : float,  name : pointSize },
+        { type : float4, name : tint }
+    ]
+}
+
+vertex {
+    void materialVertex(inout MaterialVertexInputs material) {
+        vec2 c = getCustom0().xy;
+        mat4 viewToWorld = getWorldFromViewMatrix();
+        vec4 viewPos = getViewFromWorldMatrix() * material.worldPosition;
+        mat4 proj = getClipFromViewMatrix();
+        float pixel = 2.0 / (abs(proj[1][1]) * getResolution().y);
+        if (proj[2][3] != 0.0) {
+            pixel *= abs(viewPos.z);
+        }
+        material.worldPosition.xyz +=
+            (viewToWorld[0].xyz * c.x + viewToWorld[1].xyz * c.y) *
+            (0.5 * materialParams.pointSize * pixel);
+    }
+}
+
+fragment {
+    void material(inout MaterialInputs material) {
+        prepareMaterial(material);
+        vec4 c = getColor() * materialParams.tint;
+        material.baseColor = vec4(c.rgb, 1.0);
+    }
+}

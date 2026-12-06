@@ -1,0 +1,18 @@
+// Remote Filament flat unlit solid color (for Segmentation and Thermal passes)
+material {
+    name : rf_flat,
+    shadingModel : unlit,
+    blending : opaque,
+    depthWrite : true,
+    doubleSided : true,
+    parameters : [
+        { type : float3, name : color }
+    ]
+}
+
+fragment {
+    void material(inout MaterialInputs material) {
+        prepareMaterial(material);
+        material.baseColor = vec4(materialParams.color, 1.0);
+    }
+}

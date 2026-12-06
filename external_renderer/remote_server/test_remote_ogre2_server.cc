@@ -923,36 +923,54 @@ int main(int argc, char **argv)
     CHECK(guiTransport.CallRendererSettings(session, req, rep, 3000),
           "RendererSettings Get failed");
     CHECK(rep.ok == 1, "RendererSettings Get ok != 1");
-    CHECK(rep.current.backend_name == "Ogre2",
-          "RendererSettings expected backend_name == Ogre2");
-    CHECK(rep.current.supported_features == proto::kFeatureShadows,
-          "RendererSettings expected supported_features == kFeatureShadows");
-    CHECK((rep.current.enabled_features & proto::kFeatureShadows) != 0u,
-          "RendererSettings expected shadows initially enabled");
+    CHECK(!rep.current.backend_name.empty(),
+          "RendererSettings expected non-empty backend_name");
+    const bool isOgre2 = (rep.current.backend_name == "Ogre2");
+    const uint32_t origEnabled = rep.current.enabled_features;
+    if (isOgre2)
+    {
+      CHECK(rep.current.supported_features == proto::kFeatureShadows,
+            "RendererSettings expected supported_features == kFeatureShadows");
+      CHECK((rep.current.enabled_features & proto::kFeatureShadows) != 0u,
+            "RendererSettings expected shadows initially enabled");
 
-    // Disable Shadows live
-    proto::RendererSettingsRequest offReq;
-    offReq.op = static_cast<uint8_t>(proto::RendererSettingsOp::SetFeatures);
-    offReq.feature_mask = proto::kFeatureShadows | proto::kFeatureIbl;
-    offReq.feature_values = proto::kFeatureIbl;  // Shadows OFF, unsupported IBL ignored
-    proto::RendererSettingsReply offRep;
-    CHECK(guiTransport.CallRendererSettings(session, offReq, offRep, 3000),
-          "RendererSettings SetFeatures(off) failed");
-    CHECK(offRep.ok == 1, "RendererSettings SetFeatures(off) ok != 1");
-    CHECK((offRep.current.enabled_features & proto::kFeatureShadows) == 0u,
-          "RendererSettings expected shadows disabled");
-    CHECK((offRep.current.enabled_features & proto::kFeatureIbl) == 0u,
-          "RendererSettings must not enable unsupported IBL bit");
+      // Disable Shadows live
+      proto::RendererSettingsRequest offReq;
+      offReq.op = static_cast<uint8_t>(proto::RendererSettingsOp::SetFeatures);
+      offReq.feature_mask = proto::kFeatureShadows | proto::kFeatureIbl;
+      offReq.feature_values = proto::kFeatureIbl;  // Shadows OFF, unsupported IBL ignored
+      proto::RendererSettingsReply offRep;
+      CHECK(guiTransport.CallRendererSettings(session, offReq, offRep, 3000),
+            "RendererSettings SetFeatures(off) failed");
+      CHECK(offRep.ok == 1, "RendererSettings SetFeatures(off) ok != 1");
+      CHECK((offRep.current.enabled_features & proto::kFeatureShadows) == 0u,
+            "RendererSettings expected shadows disabled");
+      CHECK((offRep.current.enabled_features & proto::kFeatureIbl) == 0u,
+            "RendererSettings must not enable unsupported IBL bit");
+    }
+    else if ((rep.current.supported_features & proto::kFeatureShadows) != 0u)
+    {
+      proto::RendererSettingsRequest offReq;
+      offReq.op = static_cast<uint8_t>(proto::RendererSettingsOp::SetFeatures);
+      offReq.feature_mask = proto::kFeatureShadows;
+      offReq.feature_values = 0u;
+      proto::RendererSettingsReply offRep;
+      CHECK(guiTransport.CallRendererSettings(session, offReq, offRep, 3000),
+            "RendererSettings SetFeatures(off) failed");
+      CHECK(offRep.ok == 1, "RendererSettings SetFeatures(off) ok != 1");
+      CHECK((offRep.current.enabled_features & proto::kFeatureShadows) == 0u,
+            "RendererSettings expected shadows disabled");
+    }
 
-    // ResetDefaults restores Shadows ON
+    // ResetDefaults restores original feature mask
     proto::RendererSettingsRequest resetReq;
     resetReq.op = static_cast<uint8_t>(proto::RendererSettingsOp::ResetDefaults);
     proto::RendererSettingsReply resetRep;
     CHECK(guiTransport.CallRendererSettings(session, resetReq, resetRep, 3000),
           "RendererSettings ResetDefaults failed");
     CHECK(resetRep.ok == 1, "RendererSettings ResetDefaults ok != 1");
-    CHECK((resetRep.current.enabled_features & proto::kFeatureShadows) != 0u,
-          "RendererSettings ResetDefaults expected shadows restored");
+    CHECK(resetRep.current.enabled_features == origEnabled,
+          "RendererSettings ResetDefaults expected original features restored");
 
     std::cout << "[PASS] 9. RendererSettingsQueryable (backend="
               << rep.current.backend_name
@@ -1080,12 +1098,33 @@ int main(int argc, char **argv)
     CHECK(camIface->LatestExternalBuffer(proto::SensorPlane::Rgb, camLease) &&
               camLease.Valid() &&
               camLease.Kind() != proto::BufferKind::InlineCpu &&
-              camLease.ByteLength() == 160u * 120u * 3u,
+              camLease.ByteLength() >= 160u * 120u * 3u,
           "RemoteCamera LatestExternalBuffer(Rgb) invalid");
-    CHECK(std::memcmp(camLease.Data(), camImg.Data(), camLease.ByteLength()) == 0,
-          "RemoteCamera external buffer bytes differ from Camera::Copy(Image)");
-    CHECK(HasNonUniformPixels(camLease.Data(), 160, 120, 160 * 3, 3),
-          "RemoteCamera external RGB image looks blank");
+    {
+      const auto &cv = camLease.View();
+      const uint32_t cbpp =
+          (cv.pixel_format == static_cast<uint32_t>(gz::rendering::PF_R8G8B8A8))
+              ? 4u : 3u;
+      const uint32_t cstride =
+          (cv.stride_bytes >= 160u * cbpp) ? cv.stride_bytes : (160u * cbpp);
+      CHECK(static_cast<uint64_t>(cstride) * 120u <= camLease.ByteLength(),
+            "RemoteCamera external buffer stride/length mismatch");
+      const auto *imgData = camImg.Data<uint8_t>();
+      for (uint32_t y = 0; y < 120u; ++y)
+      {
+        const uint8_t *srow = camLease.Data() + static_cast<size_t>(y) * cstride;
+        const uint8_t *drow = imgData + static_cast<size_t>(y) * 160u * 3u;
+        for (uint32_t x = 0; x < 160u; ++x)
+        {
+          CHECK(srow[x * cbpp + 0] == drow[x * 3 + 0] &&
+                    srow[x * cbpp + 1] == drow[x * 3 + 1] &&
+                    srow[x * cbpp + 2] == drow[x * 3 + 2],
+                "RemoteCamera external buffer pixels differ from Camera::Copy(Image)");
+        }
+      }
+      CHECK(HasNonUniformPixels(camLease.Data(), 160, 120, cstride, cbpp),
+            "RemoteCamera external RGB image looks blank");
+    }
 
     CHECK(depthIface->HasExternalBuffer(proto::SensorPlane::Depth),
           "RemoteDepthCamera must report HasExternalBuffer(Depth)");

@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
-"""Apples-to-apples sensor performance benchmark: In-Process Ogre2 vs Remote Ogre2 vs Remote Bevy 0.20.
+"""Apples-to-apples sensor performance benchmark: In-Process Ogre2 vs Remote Ogre2 vs Remote Filament vs Remote Bevy 0.20.
 
 Compares:
-  - inproc_ogre2       : <render_engine>ogre2</render_engine> (in-process Metal Ogre2; 2x scenes with GUI)
-  - remote_ogre2       : <render_engine>remote</render_engine> + gz_remote_ogre2_server (1x shared scene + SHM)
-  - remote_bevy_medium : <render_engine>remote</render_engine> + gz_bevy_renderer --protocol v2 --quality medium
-  - remote_bevy_high   : <render_engine>remote</render_engine> + gz_bevy_renderer --protocol v2 --quality high
-  - remote_bevy_ultra  : <render_engine>remote</render_engine> + gz_bevy_renderer --protocol v2 --quality ultra
+  - inproc_ogre2          : <render_engine>ogre2</render_engine> (in-process Metal Ogre2; 2x scenes with GUI)
+  - remote_ogre2[_mw]     : <render_engine>remote</render_engine> + gz_remote_ogre2_server (1w or multi-worker)
+  - remote_filament_*     : <render_engine>remote</render_engine> + gz_remote_filament_server (low/med/high/ultra, 1w/mw/hybrid)
+  - remote_bevy_*         : <render_engine>remote</render_engine> + gz_bevy_renderer --protocol v2 (low/med/high/ultra, 1w/mw/hybrid)
 
 Workloads (all with identical max_step_size=0.01, warmup, and real active gz-transport subscribers):
   - A_unthrottled : Light multi-sensor (shapes + DamagedHelmet.glb + lights),
@@ -56,6 +55,7 @@ AGX_LUT = CMP_DIR / "tonemap" / "blender_agx_for_bevy.cube"
 
 BEVY_BIN = EXT_DIR / "bevy_renderer" / "target" / "release" / "gz_bevy_renderer"
 REMOTE_OGRE2_BIN = EXT_DIR / "build" / "gz_remote_ogre2_server"
+REMOTE_FILAMENT_BIN = EXT_DIR / "build" / "gz_remote_filament_server"
 GZ_RUBY = WS_ROOT / ".pixi" / "envs" / "default" / "bin" / "ruby"
 GZ_BIN = WS_ROOT / "install" / "bin" / "gz"
 TOPIC_BIN = WS_ROOT / "install" / "libexec" / "gz" / "transport" / "gz-transport-topic"
@@ -64,6 +64,9 @@ ALL_WORKLOADS = ["A_unthrottled", "A_headless", "A_gui", "B_gui"]
 DEFAULT_ENGINES = [
     "inproc_ogre2",
     "remote_ogre2",
+    "remote_filament_medium",
+    "remote_filament_high",
+    "remote_filament_ultra",
     "remote_bevy_medium",
     "remote_bevy_high",
     "remote_bevy_ultra",
@@ -72,21 +75,96 @@ ALL_ENGINES = [
     "inproc_ogre2",
     "remote_ogre2",
     "remote_ogre2_mw",
+    "remote_filament_low",
+    "remote_filament_low_mw",
+    "remote_filament_medium",
+    "remote_filament_medium_mw",
+    "remote_filament_high",
+    "remote_filament_high_mw",
+    "remote_filament_ultra",
+    "remote_filament_ultra_mw",
+    "remote_filament_hybrid_med_low",
+    "remote_filament_hybrid_high_low",
+    "remote_filament_hybrid_ultra_low",
     "remote_bevy_low",
     "remote_bevy_low_mw",
     "remote_bevy_medium",
     "remote_bevy_medium_mw",
     "remote_bevy_high",
+    "remote_bevy_high_mw",
     "remote_bevy_ultra",
+    "remote_bevy_ultra_mw",
     "remote_bevy_hybrid_med_low",
     "remote_bevy_hybrid_ultra_low",
 ]
+
+COMPARE_4_MATRIX: dict[str, list[str]] = {
+    "A_unthrottled": [
+        "inproc_ogre2",
+        "remote_ogre2",
+        "remote_ogre2_mw",
+        "remote_filament_low",
+        "remote_filament_low_mw",
+        "remote_filament_medium",
+        "remote_filament_medium_mw",
+        "remote_filament_high",
+        "remote_filament_high_mw",
+        "remote_filament_ultra",
+        "remote_filament_ultra_mw",
+        "remote_bevy_low",
+        "remote_bevy_low_mw",
+        "remote_bevy_medium",
+        "remote_bevy_medium_mw",
+        "remote_bevy_high",
+        "remote_bevy_ultra",
+    ],
+    "A_headless": [
+        "inproc_ogre2",
+        "remote_ogre2",
+        "remote_ogre2_mw",
+        "remote_filament_medium",
+        "remote_filament_high",
+        "remote_filament_ultra",
+        "remote_bevy_low",
+        "remote_bevy_medium",
+        "remote_bevy_ultra",
+    ],
+    "A_gui": [
+        "inproc_ogre2",
+        "remote_ogre2",
+        "remote_ogre2_mw",
+        "remote_filament_medium",
+        "remote_filament_high",
+        "remote_filament_ultra",
+        "remote_filament_hybrid_ultra_low",
+        "remote_bevy_medium",
+        "remote_bevy_high",
+        "remote_bevy_ultra",
+        "remote_bevy_hybrid_ultra_low",
+    ],
+    "B_gui": [
+        "inproc_ogre2",
+        "remote_ogre2",
+        "remote_filament_low",
+        "remote_filament_medium",
+        "remote_filament_high",
+        "remote_filament_ultra",
+        "remote_filament_hybrid_ultra_low",
+        "remote_bevy_medium",
+        "remote_bevy_ultra",
+        "remote_bevy_hybrid_ultra_low",
+    ],
+}
 
 MULTI_WORKER_MATRIX: dict[str, list[str]] = {
     "A_unthrottled": [
         "inproc_ogre2",
         "remote_ogre2",
         "remote_ogre2_mw",
+        "remote_filament_low",
+        "remote_filament_low_mw",
+        "remote_filament_medium",
+        "remote_filament_medium_mw",
         "remote_bevy_low",
         "remote_bevy_low_mw",
         "remote_bevy_medium",
@@ -96,6 +174,10 @@ MULTI_WORKER_MATRIX: dict[str, list[str]] = {
         "inproc_ogre2",
         "remote_ogre2",
         "remote_ogre2_mw",
+        "remote_filament_low",
+        "remote_filament_low_mw",
+        "remote_filament_medium",
+        "remote_filament_medium_mw",
         "remote_bevy_low",
         "remote_bevy_low_mw",
         "remote_bevy_medium",
@@ -105,6 +187,9 @@ MULTI_WORKER_MATRIX: dict[str, list[str]] = {
         "inproc_ogre2",
         "remote_ogre2",
         "remote_ogre2_mw",
+        "remote_filament_medium",
+        "remote_filament_medium_mw",
+        "remote_filament_hybrid_ultra_low",
         "remote_bevy_low",
         "remote_bevy_low_mw",
         "remote_bevy_medium",
@@ -115,6 +200,9 @@ MULTI_WORKER_MATRIX: dict[str, list[str]] = {
     "B_gui": [
         "inproc_ogre2",
         "remote_ogre2",
+        "remote_filament_medium",
+        "remote_filament_ultra",
+        "remote_filament_hybrid_ultra_low",
         "remote_bevy_medium",
         "remote_bevy_hybrid_med_low",
         "remote_bevy_ultra",
@@ -126,12 +214,25 @@ ENGINE_LABELS = {
     "inproc_ogre2": "In-Process Ogre2",
     "remote_ogre2": "Remote Ogre2 (1w)",
     "remote_ogre2_mw": "Remote Ogre2 (1w/sensor)",
+    "remote_filament_low": "Remote Filament low (1w)",
+    "remote_filament_low_mw": "Remote Filament low (1w/sensor)",
+    "remote_filament_medium": "Remote Filament med (1w)",
+    "remote_filament_medium_mw": "Remote Filament med (1w/sensor)",
+    "remote_filament_high": "Remote Filament high (1w)",
+    "remote_filament_high_mw": "Remote Filament high (1w/sensor)",
+    "remote_filament_ultra": "Remote Filament ultra (1w)",
+    "remote_filament_ultra_mw": "Remote Filament ultra (1w/sensor)",
+    "remote_filament_hybrid_med_low": "Hybrid Filament GUI(med)+Low/s",
+    "remote_filament_hybrid_high_low": "Hybrid Filament GUI(high)+Low/s",
+    "remote_filament_hybrid_ultra_low": "Hybrid Filament GUI(ultra)+Low/s",
     "remote_bevy_low": "Remote Bevy low (1w)",
     "remote_bevy_low_mw": "Remote Bevy low (1w/sensor)",
     "remote_bevy_medium": "Remote Bevy med (1w)",
     "remote_bevy_medium_mw": "Remote Bevy med (1w/sensor)",
     "remote_bevy_high": "Remote Bevy high (1w)",
+    "remote_bevy_high_mw": "Remote Bevy high (1w/sensor)",
     "remote_bevy_ultra": "Remote Bevy ultra (1w)",
+    "remote_bevy_ultra_mw": "Remote Bevy ultra (1w/sensor)",
     "remote_bevy_hybrid_med_low": "Hybrid Bevy GUI(med)+Low/s",
     "remote_bevy_hybrid_ultra_low": "Hybrid Bevy GUI(ultra)+Low/s",
 }
@@ -866,6 +967,23 @@ def build_bevy_cmd(session: str, endpoint: str, quality: str, is_workload_a: boo
     return cmd
 
 
+def build_filament_cmd(session: str, endpoint: str, quality: str, is_workload_a: bool) -> list[str]:
+    cmd = [
+        str(REMOTE_FILAMENT_BIN),
+        "--session", session,
+        "--endpoint", endpoint,
+        "--quality", quality,
+        "--exposure-ev", "9.7",
+    ]
+    if is_workload_a:
+        if STUDIO_HDR.exists():
+            cmd += ["--env-map", str(STUDIO_HDR), "--ibl-intensity", "800.0"]
+    else:
+        if WAREHOUSE_HDR.exists():
+            cmd += ["--env-map", str(WAREHOUSE_HDR), "--ibl-intensity", "450.0"]
+    return cmd
+
+
 def build_ogre2_cmd(session: str, endpoint: str, headless: bool) -> list[str]:
     cmd = [
         str(REMOTE_OGRE2_BIN),
@@ -905,12 +1023,55 @@ def plan_renderer_workers(
         ]
         return primary_ep, sensor_eps, workers
 
+    if engine in ("remote_filament_low", "remote_filament_medium", "remote_filament_high", "remote_filament_ultra"):
+        quality = engine.split("_")[-1]
+        return primary_ep, [], [("primary", build_filament_cmd(session, primary_ep, quality, is_workload_a))]
+
+    if engine in (
+        "remote_filament_low_mw",
+        "remote_filament_medium_mw",
+        "remote_filament_high_mw",
+        "remote_filament_ultra_mw",
+    ):
+        quality = engine.split("_")[2]
+        if not use_gui:
+            eps = [f"tcp/127.0.0.1:{base_port + i}" for i in range(num_sensors)]
+            workers = [
+                (f"filament_{quality}_w{i}", build_filament_cmd(session, ep, quality, is_workload_a))
+                for i, ep in enumerate(eps)
+            ]
+            return primary_ep, eps, workers
+        sensor_eps = [f"tcp/127.0.0.1:{base_port + 1 + i}" for i in range(num_sensors)]
+        workers = [("gui_primary", build_filament_cmd(session, primary_ep, quality, is_workload_a))] + [
+            (f"filament_{quality}_s{i}", build_filament_cmd(session, ep, quality, is_workload_a))
+            for i, ep in enumerate(sensor_eps)
+        ]
+        return primary_ep, sensor_eps, workers
+
+    if engine in (
+        "remote_filament_hybrid_med_low",
+        "remote_filament_hybrid_high_low",
+        "remote_filament_hybrid_ultra_low",
+    ):
+        gui_q_map = {
+            "remote_filament_hybrid_med_low": "medium",
+            "remote_filament_hybrid_high_low": "high",
+            "remote_filament_hybrid_ultra_low": "ultra",
+        }
+        gui_q = gui_q_map[engine]
+        sensor_eps = [f"tcp/127.0.0.1:{base_port + 1 + i}" for i in range(num_sensors)]
+        workers = [(f"gui_{gui_q}", build_filament_cmd(session, primary_ep, gui_q, is_workload_a))] + [
+            (f"sensor_low_{i}", build_filament_cmd(session, ep, "low", is_workload_a))
+            for i, ep in enumerate(sensor_eps)
+        ]
+        return primary_ep, sensor_eps, workers
+
     if engine in ("remote_bevy_low", "remote_bevy_medium", "remote_bevy_high", "remote_bevy_ultra"):
         quality = engine.split("_")[-1]
         return primary_ep, [], [("primary", build_bevy_cmd(session, primary_ep, quality, is_workload_a))]
 
-    if engine in ("remote_bevy_low_mw", "remote_bevy_medium_mw"):
-        quality = "low" if engine == "remote_bevy_low_mw" else "medium"
+    if engine in ("remote_bevy_low_mw", "remote_bevy_medium_mw", "remote_bevy_high_mw", "remote_bevy_ultra_mw"):
+        quality = engine.split("_")[2]
         if not use_gui:
             eps = [f"tcp/127.0.0.1:{base_port + i}" for i in range(num_sensors)]
             workers = [(f"bevy_{quality}_w{i}", build_bevy_cmd(session, ep, quality, is_workload_a)) for i, ep in enumerate(eps)]
@@ -1018,8 +1179,10 @@ def run_single_benchmark(
                 if proc.poll() is not None:
                     return
                 try:
-                    if log_path.exists() and "Ready:" in log_path.read_text(errors="replace"):
-                        return
+                    if log_path.exists():
+                        txt = log_path.read_text(errors="replace")
+                        if "Ready:" in txt or "Listening" in txt:
+                            return
                 except Exception:
                     pass
                 time.sleep(0.02)
@@ -1338,12 +1501,17 @@ def main() -> None:
         nargs="+",
         choices=ALL_ENGINES,
         default=None,
-        help="Engines to benchmark (default: 5 single-worker engines, or multi-worker matrix with --multi-worker)",
+        help="Engines to benchmark (default: 8 single-worker engines, or matrix with --multi-worker / --compare-4)",
     )
     ap.add_argument(
         "--multi-worker",
         action="store_true",
         help="Run the multi-worker & hybrid GUI+sensor benchmark matrix across selected workloads",
+    )
+    ap.add_argument(
+        "--compare-4",
+        action="store_true",
+        help="Run the full 4-engine head-to-head comparison matrix (In-Process Ogre2, Remote Ogre2 1w/3w, Remote Filament 1w/3w/hybrid, Remote Bevy 1w/3w/hybrid)",
     )
     ap.add_argument("--warmup", type=float, default=5.0, help="Warmup seconds after first frame (default: 5.0)")
     ap.add_argument("--warehouse-warmup", type=float, default=7.0, help="Warmup seconds for Workload B (default: 7.0)")
@@ -1367,6 +1535,8 @@ def main() -> None:
     for wl in args.workloads:
         if args.engines is not None:
             wl_engines = args.engines
+        elif args.compare_4:
+            wl_engines = COMPARE_4_MATRIX[wl]
         elif args.multi_worker:
             wl_engines = MULTI_WORKER_MATRIX[wl]
         else:
@@ -1384,6 +1554,7 @@ def main() -> None:
         "workloads": args.workloads,
         "engines": sorted({e for _, e in run_plan}),
         "multi_worker": args.multi_worker,
+        "compare_4": args.compare_4,
     }
 
     results: list[dict] = []

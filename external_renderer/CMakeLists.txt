@@ -314,3 +314,112 @@ target_link_libraries(test_remote_ogre2_server PRIVATE
   Threads::Threads
   ${REMOTE_SERVER_PLATFORM_LIBS}
 )
+
+# ---------------------------------------------------------------------------
+# 7. Native Google Filament Wire Protocol v2 External Renderer Server
+#    (Optional: auto-detects FILAMENT_ROOT or workspace scratch/filament-install;
+#    gracefully skipped if Filament SDK or filament_renderer sources are absent)
+# ---------------------------------------------------------------------------
+if (DEFINED ENV{FILAMENT_ROOT} AND NOT "$ENV{FILAMENT_ROOT}" STREQUAL "")
+  set(_FILAMENT_DEFAULT_ROOT "$ENV{FILAMENT_ROOT}")
+else()
+  set(_FILAMENT_DEFAULT_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../../scratch/filament-install")
+endif()
+set(FILAMENT_ROOT "${_FILAMENT_DEFAULT_ROOT}" CACHE PATH
+  "Google Filament C++ SDK install prefix for gz_remote_filament_server")
+
+if (FILAMENT_ROOT
+    AND EXISTS "${FILAMENT_ROOT}/include/filament/Engine.h"
+    AND EXISTS "${FILAMENT_ROOT}/bin/matc"
+    AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/filament_renderer/main.cc")
+  message(STATUS "Found Google Filament SDK at ${FILAMENT_ROOT} — enabling gz_remote_filament_server")
+
+  set(FILAMENT_MATC "${FILAMENT_ROOT}/bin/matc")
+  set(FILAMENT_MATERIALS_OUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/filament_materials")
+  file(MAKE_DIRECTORY "${FILAMENT_MATERIALS_OUT_DIR}")
+
+  file(GLOB FILAMENT_MAT_SOURCES CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/filament_renderer/materials/*.mat")
+
+  set(FILAMENT_COMPILED_MATERIALS "")
+  foreach(_mat ${FILAMENT_MAT_SOURCES})
+    get_filename_component(_mat_name "${_mat}" NAME_WE)
+    set(_mat_out "${FILAMENT_MATERIALS_OUT_DIR}/${_mat_name}.filamat")
+    if (APPLE)
+      add_custom_command(
+        OUTPUT "${_mat_out}"
+        COMMAND "${FILAMENT_MATC}" --platform=desktop --api=metal --optimize-size
+                -o "${_mat_out}" "${_mat}"
+        DEPENDS "${_mat}" "${FILAMENT_MATC}"
+        COMMENT "Compiling Filament material ${_mat_name}.mat (Metal)"
+      )
+    else()
+      add_custom_command(
+        OUTPUT "${_mat_out}"
+        COMMAND "${FILAMENT_MATC}" --platform=desktop --api=opengl --api=vulkan --optimize-size
+                -o "${_mat_out}" "${_mat}"
+        DEPENDS "${_mat}" "${FILAMENT_MATC}"
+        COMMENT "Compiling Filament material ${_mat_name}.mat (OpenGL/Vulkan)"
+      )
+    endif()
+    list(APPEND FILAMENT_COMPILED_MATERIALS "${_mat_out}")
+  endforeach()
+
+  add_custom_target(gz_remote_filament_materials DEPENDS ${FILAMENT_COMPILED_MATERIALS})
+
+  file(GLOB FILAMENT_ARCHIVES "${FILAMENT_ROOT}/lib/${CMAKE_SYSTEM_PROCESSOR}/*.a")
+  if (NOT FILAMENT_ARCHIVES)
+    file(GLOB FILAMENT_ARCHIVES "${FILAMENT_ROOT}/lib/*/*.a")
+  endif()
+
+  add_executable(gz_remote_filament_server
+    filament_renderer/main.cc
+    filament_renderer/BvhRaytracer.hh
+    filament_renderer/BvhRaytracer.cc
+    filament_renderer/FilamentSceneEngine.hh
+    filament_renderer/FilamentSceneEngine.cc
+    filament_renderer/RemoteFilamentServer.hh
+    filament_renderer/RemoteFilamentServer.cc
+  )
+  add_dependencies(gz_remote_filament_server gz_remote_filament_materials)
+  target_compile_features(gz_remote_filament_server PRIVATE cxx_std_20)
+  target_compile_definitions(gz_remote_filament_server PRIVATE
+    FILAMENT_MATERIALS_DIR="${FILAMENT_MATERIALS_OUT_DIR}"
+  )
+  target_include_directories(gz_remote_filament_server PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/filament_renderer"
+    $<TARGET_PROPERTY:gz-rendering::gz-rendering,INTERFACE_INCLUDE_DIRECTORIES>
+  )
+  target_include_directories(gz_remote_filament_server SYSTEM PRIVATE
+    "${FILAMENT_ROOT}/include"
+  )
+
+  if (APPLE)
+    target_compile_options(gz_remote_filament_server PRIVATE -Wno-nullability-extension)
+    set(FILAMENT_LINK_LIBS
+      ${FILAMENT_ARCHIVES}
+      "-framework Cocoa"
+      "-framework QuartzCore"
+      "-framework Metal"
+      "-framework CoreVideo"
+      "-framework Foundation"
+    )
+  else()
+    set(FILAMENT_LINK_LIBS
+      -Wl,--start-group ${FILAMENT_ARCHIVES} -Wl,--end-group
+      ${CMAKE_DL_LIBS}
+      rt
+    )
+  endif()
+
+  target_link_libraries(gz_remote_filament_server PRIVATE
+    ${FILAMENT_LINK_LIBS}
+    gz-common::gz-common
+    gz-common::graphics
+    gz-math::gz-math
+    zenohc::lib
+    Threads::Threads
+  )
+else()
+  message(STATUS "Skipping gz_remote_filament_server (FILAMENT_ROOT='${FILAMENT_ROOT}' or filament_renderer/main.cc not found)")
+endif()

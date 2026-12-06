@@ -8,6 +8,8 @@ use std::collections::HashMap;
 use std::ffi::CString;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
+#[cfg(target_os = "macos")]
+use std::sync::Arc;
 
 use crate::protocol_v2::{BufferKind, ExternalBufferDescriptor};
 
@@ -227,6 +229,46 @@ mod mac_iosurface {
     }
 }
 
+/// Ref-counted ownership of a macOS global `IOSurface` so GPU-direct `MTLBuffer`
+/// wrappers (`newBufferWithBytesNoCopy`) keep the backing VM pages alive until all
+/// GPU buffers are dropped, even across live pool resizes or shutdown.
+#[cfg(target_os = "macos")]
+pub struct IosurfaceBacking {
+    surf: *mut std::ffi::c_void,
+    base: NonNull<u8>,
+    alloc_bytes: usize,
+}
+
+#[cfg(target_os = "macos")]
+unsafe impl Send for IosurfaceBacking {}
+#[cfg(target_os = "macos")]
+unsafe impl Sync for IosurfaceBacking {}
+
+#[cfg(target_os = "macos")]
+impl IosurfaceBacking {
+    #[inline]
+    pub fn base_ptr(&self) -> *mut u8 {
+        self.base.as_ptr()
+    }
+
+    #[inline]
+    pub fn alloc_bytes(&self) -> usize {
+        self.alloc_bytes
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for IosurfaceBacking {
+    fn drop(&mut self) {
+        if !self.surf.is_null() {
+            unsafe {
+                mac_iosurface::CFRelease(self.surf);
+            }
+            self.surf = std::ptr::null_mut();
+        }
+    }
+}
+
 /// Producer side of a pre-allocated 4-slot external sensor buffer pool.
 pub struct SensorBufferPoolWriter {
     base: Option<NonNull<u8>>,
@@ -240,7 +282,7 @@ pub struct SensorBufferPoolWriter {
     last_written_slot: u32,
     next_frame_seq: u64,
     #[cfg(target_os = "macos")]
-    iosurface: *mut std::ffi::c_void,
+    iosurface: Option<Arc<IosurfaceBacking>>,
     #[cfg(target_os = "macos")]
     surface_locked: bool,
     #[cfg(unix)]
@@ -270,7 +312,7 @@ impl SensorBufferPoolWriter {
             last_written_slot: SENSOR_RING_SLOT_NONE,
             next_frame_seq: 0,
             #[cfg(target_os = "macos")]
-            iosurface: std::ptr::null_mut(),
+            iosurface: None,
             #[cfg(target_os = "macos")]
             surface_locked: false,
             #[cfg(unix)]
@@ -313,7 +355,11 @@ impl SensorBufferPoolWriter {
                     mac_iosurface::IOSurfaceUnlock(surf, 0, std::ptr::null_mut());
                     if let Some(nn) = NonNull::new(base_ptr) {
                         if sid != 0 {
-                            self.iosurface = surf;
+                            self.iosurface = Some(Arc::new(IosurfaceBacking {
+                                surf,
+                                base: nn,
+                                alloc_bytes,
+                            }));
                             self.iosurface_id = sid;
                             self.base = Some(nn);
                             self.mapped_bytes = alloc_bytes;
@@ -414,19 +460,18 @@ impl SensorBufferPoolWriter {
 
     pub fn close(&mut self, unlink: bool) {
         #[cfg(target_os = "macos")]
-        if !self.iosurface.is_null() {
+        if let Some(backing) = self.iosurface.take() {
             unsafe {
                 if self.surface_locked {
                     mac_iosurface::IOSurfaceUnlock(
-                        self.iosurface,
+                        backing.surf,
                         mac_iosurface::K_IOSURFACE_LOCK_AVOID_SYNC,
                         std::ptr::null_mut(),
                     );
                     self.surface_locked = false;
                 }
-                mac_iosurface::CFRelease(self.iosurface);
             }
-            self.iosurface = std::ptr::null_mut();
+            drop(backing);
             self.iosurface_id = 0;
             self.base = None;
             self.mapped_bytes = 0;
@@ -552,9 +597,27 @@ impl SensorBufferPoolWriter {
         }
     }
 
-    /// Lock-free acquire of an unpinned, non-latest write slot.
-    /// Returns `(slot_index, &mut [u8])` covering the entire 16 KiB-aligned slot.
-    pub fn begin_write(&mut self) -> Option<(u32, &mut [u8])> {
+    /// Returns the macOS `IOSurface` backing + 16 KiB-aligned slot offsets for
+    /// zero-copy GPU-direct Metal `newBufferWithBytesNoCopy` writes.
+    #[cfg(target_os = "macos")]
+    pub fn iosurface_gpu_mapping(
+        &self,
+    ) -> Option<(Arc<IosurfaceBacking>, u32, u32, u64, [u64; SENSOR_RING_SLOTS])> {
+        if self.kind != BufferKind::IosurfaceRing {
+            return None;
+        }
+        let backing = self.iosurface.as_ref()?.clone();
+        let hdr = self.header()?;
+        Some((
+            backing,
+            self.pool_id,
+            self.generation,
+            self.slot_size_bytes,
+            hdr.slot_offsets,
+        ))
+    }
+
+    fn acquire_write_slot_index(&mut self) -> Option<u32> {
         let base = self.base?;
         let hdr = unsafe { &*(base.as_ptr() as *const SensorBufferPoolHeader) };
         let latest = hdr.latest_slot.load(Ordering::SeqCst);
@@ -591,17 +654,44 @@ impl SensorBufferPoolWriter {
             hdr.slot_writing[chosen as usize].store(1, Ordering::SeqCst);
             hdr.overwrite_count.fetch_add(1, Ordering::Relaxed);
         }
+        Some(chosen)
+    }
+
+    /// Lock-free acquire of an unpinned, non-latest write slot for GPU-direct writes
+    /// (skips CPU `IOSurfaceLock` since Metal writes directly to unified memory).
+    pub fn begin_write_gpu_slot(&mut self) -> Option<u32> {
+        self.acquire_write_slot_index()
+    }
+
+    /// Abort an in-progress slot write without advancing `latest_slot`.
+    pub fn cancel_write_slot(&mut self, slot: u32) {
+        if let Some(base) = self.base {
+            if (slot as usize) < SENSOR_RING_SLOTS {
+                let hdr = unsafe { &*(base.as_ptr() as *const SensorBufferPoolHeader) };
+                hdr.slot_writing[slot as usize].store(0, Ordering::Release);
+            }
+        }
+    }
+
+    /// Lock-free acquire of an unpinned, non-latest write slot.
+    /// Returns `(slot_index, &mut [u8])` covering the entire 16 KiB-aligned slot.
+    pub fn begin_write(&mut self) -> Option<(u32, &mut [u8])> {
+        let chosen = self.acquire_write_slot_index()?;
+        let base = self.base?;
+        let hdr = unsafe { &*(base.as_ptr() as *const SensorBufferPoolHeader) };
 
         #[cfg(target_os = "macos")]
-        if self.kind == BufferKind::IosurfaceRing && !self.iosurface.is_null() {
-            unsafe {
-                mac_iosurface::IOSurfaceLock(
-                    self.iosurface,
-                    mac_iosurface::K_IOSURFACE_LOCK_AVOID_SYNC,
-                    std::ptr::null_mut(),
-                );
+        if self.kind == BufferKind::IosurfaceRing {
+            if let Some(ref backing) = self.iosurface {
+                unsafe {
+                    mac_iosurface::IOSurfaceLock(
+                        backing.surf,
+                        mac_iosurface::K_IOSURFACE_LOCK_AVOID_SYNC,
+                        std::ptr::null_mut(),
+                    );
+                }
+                self.surface_locked = true;
             }
-            self.surface_locked = true;
         }
 
         let off = hdr.slot_offsets[chosen as usize] as usize;
@@ -629,16 +719,15 @@ impl SensorBufferPoolWriter {
         }
 
         #[cfg(target_os = "macos")]
-        if self.kind == BufferKind::IosurfaceRing
-            && !self.iosurface.is_null()
-            && self.surface_locked
-        {
-            unsafe {
-                mac_iosurface::IOSurfaceUnlock(
-                    self.iosurface,
-                    mac_iosurface::K_IOSURFACE_LOCK_AVOID_SYNC,
-                    std::ptr::null_mut(),
-                );
+        if self.kind == BufferKind::IosurfaceRing && self.surface_locked {
+            if let Some(ref backing) = self.iosurface {
+                unsafe {
+                    mac_iosurface::IOSurfaceUnlock(
+                        backing.surf,
+                        mac_iosurface::K_IOSURFACE_LOCK_AVOID_SYNC,
+                        std::ptr::null_mut(),
+                    );
+                }
             }
             self.surface_locked = false;
         }
@@ -731,6 +820,10 @@ impl SensorPoolManager {
 
     pub fn remove_sensor(&mut self, sensor_id: u64) {
         self.pools.remove(&sensor_id);
+    }
+
+    pub fn get_mut(&mut self, sensor_id: u64) -> Option<&mut SensorBufferPoolWriter> {
+        self.pools.get_mut(&sensor_id)
     }
 
     pub fn clear(&mut self) {
@@ -1170,5 +1263,35 @@ mod tests {
         );
         assert_ne!(name1, other_pid_name);
         assert!(other_pid_name.len() <= 30);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_macos_iosurface_gpu_mapping_alignment_and_slot_lifecycle() {
+        let mut writer = SensorBufferPoolWriter::new();
+        assert!(writer.create(99, 640 * 480 * 4 + 640 * 480 * 4 + 256, "", 1, BufferKind::IosurfaceRing));
+        let (backing, pool_id, gen_id, slot_size, offsets) = writer
+            .iosurface_gpu_mapping()
+            .expect("macOS IOSurface GPU mapping");
+        assert_eq!(pool_id, 99);
+        assert_eq!(gen_id, 1);
+        let page_sz = unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize };
+        assert!(page_sz > 0);
+        assert_eq!((slot_size as usize) % page_sz, 0, "slot_size must be page-aligned");
+        for &off in &offsets {
+            let ptr = unsafe { backing.base_ptr().add(off as usize) } as usize;
+            assert_eq!(ptr % page_sz, 0, "slot pointer must be page-aligned for Metal noCopy");
+            assert!(off as usize + slot_size as usize <= backing.alloc_bytes());
+        }
+        // Verify begin_write_gpu_slot + cancel_write_slot + end_write lifecycle
+        let s0 = writer.begin_write_gpu_slot().expect("gpu slot");
+        writer.cancel_write_slot(s0);
+        let s1 = writer.begin_write_gpu_slot().expect("gpu slot after cancel");
+        let seq = writer.end_write(s1, 0);
+        assert_eq!(seq, 1);
+        // Dropping writer while `backing` Arc is still held keeps backing alive safely
+        drop(writer);
+        assert!(!backing.base_ptr().is_null());
+        drop(backing);
     }
 }

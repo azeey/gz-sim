@@ -5,14 +5,15 @@ Usage:
   ./run_scene.py <scene> [engine] [--dry-run] [-- extra gz sim args...]
 
 Examples:
-  ./run_scene.py 03 remote-bevy    # Sponza in Bevy 0.20 via gz-rendering-remote (Wire v2 + SHM)
-  ./run_scene.py 01 remote-ogre2   # Warehouse in Ogre2 via gz-rendering-remote (Wire v2 + SHM)
-  ./run_scene.py 03 remote-blender # Sponza in Blender 5.0 via gz-rendering-remote (Wire v2 + SHM)
-  ./run_scene.py 03 bevy           # Sponza in Bevy 0.20 (legacy Protocol v1 ExternalRendererGui)
-  ./run_scene.py sponza filament   # Sponza in Filament (Ultra + AgX)
-  ./run_scene.py 01 ogre2          # Warehouse in Ogre2 (in-process baseline)
-  ./run_scene.py 03 blender        # Exact Cycles reference scene directly in Blender 5.0 GUI
-  ./run_scene.py 03 blender-gz     # Sponza in Gazebo GUI via Blender external renderer (legacy v1 Cycles)
+  ./run_scene.py 03 remote-bevy     # Sponza in Bevy 0.20 via gz-rendering-remote (Wire v2 + SHM)
+  ./run_scene.py 03 remote-filament # Sponza in Google Filament via gz-rendering-remote (Wire v2 + SHM)
+  ./run_scene.py 01 remote-ogre2    # Warehouse in Ogre2 via gz-rendering-remote (Wire v2 + SHM)
+  ./run_scene.py 03 remote-blender  # Sponza in Blender 5.0 via gz-rendering-remote (Wire v2 + SHM)
+  ./run_scene.py 03 bevy            # Sponza in Bevy 0.20 (legacy Protocol v1 ExternalRendererGui)
+  ./run_scene.py sponza filament    # Sponza in in-process Filament (Ultra + AgX)
+  ./run_scene.py 01 ogre2           # Warehouse in Ogre2 (in-process baseline)
+  ./run_scene.py 03 blender         # Exact Cycles reference scene directly in Blender 5.0 GUI
+  ./run_scene.py 03 blender-gz      # Sponza in Gazebo GUI via Blender external renderer (legacy v1 Cycles)
 """
 from __future__ import annotations
 
@@ -35,6 +36,7 @@ FIL_PREFIX = Path(os.environ.get("GZ_FILAMENT_PREFIX", str(WS_ROOT.parent / "rot
 OGRE_MAIN_PREFIX = Path(os.environ.get("GZ_OGRE_MAIN_PREFIX", str(WS_ROOT.parent / "rotary-worktrees" / "install_ogre_main")))
 BEVY_BIN = EXT_DIR / "bevy_renderer" / "target" / "release" / "gz_bevy_renderer"
 REMOTE_OGRE2_BIN = EXT_DIR / "build" / "gz_remote_ogre2_server"
+REMOTE_FILAMENT_BIN = EXT_DIR / "build" / "gz_remote_filament_server"
 BLENDER_EXT_BIN = EXT_DIR / "blender_renderer" / "gz_blender_renderer"
 BLENDER_APP = Path(os.environ.get("GZ_BLENDER_BIN", "/Applications/Blender.app/Contents/MacOS/Blender"))
 CYCLES_SCRIPT = ROOT / "render_blender_cycles.py"
@@ -98,6 +100,8 @@ def normalize_engine(engine: str) -> str:
     aliases = {
         "bevy-remote": "remote-bevy",
         "bevy-v2": "remote-bevy",
+        "filament-remote": "remote-filament",
+        "filament-v2": "remote-filament",
         "ogre2-remote": "remote-ogre2",
         "ogre2-v2": "remote-ogre2",
         "blender-remote": "remote-blender",
@@ -281,6 +285,27 @@ def prepare_remote(
             server_cmd += ["--sun-angular-diameter", str(sc["sun_angle_deg"])]
         if "bevy_sun_shadow_samples" in sc:
             server_cmd += ["--sun-shadow-samples", str(sc["bevy_sun_shadow_samples"])]
+    elif backend == "filament":
+        fil_hdr = sc.get("filament_hdr", sc.get("hdr"))
+        if sc.get("remote_filament_ibl_lux") is not None:
+            ibl_lux = float(sc["remote_filament_ibl_lux"])
+        elif sc.get("bevy_env_intensity") is not None:
+            # gz_remote_filament_server uses physical EV100=9.7 lux matching
+            # bevy_env_intensity, capped at 900 lux for high-dynamic-range sky
+            # HDRIs (e.g. autumn_field_puresky_2k.hdr sun spike on Sponza).
+            raw_lux = float(sc["bevy_env_intensity"])
+            ibl_lux = 900.0 if raw_lux > 1200.0 else raw_lux
+        else:
+            ibl_lux = 1000.0
+        server_cmd = [
+            str(REMOTE_FILAMENT_BIN),
+            "--session", session,
+            "--endpoint", endpoint,
+            "--exposure-ev", str(sc.get("bevy_exposure_ev", 9.7)),
+            "--ibl-intensity", str(round(ibl_lux, 1)),
+        ]
+        if fil_hdr:
+            server_cmd += ["--env-map", str(fil_hdr)]
     elif backend == "blender":
         server_cmd = [
             str(BLENDER_EXT_BIN),
@@ -438,18 +463,19 @@ def main() -> None:
         choices=[
             "bevy",
             "remote-bevy", "bevy-remote", "bevy-v2",
+            "remote-filament", "filament-remote", "filament-v2",
             "remote-ogre2", "ogre2-remote", "ogre2-v2",
             "remote-blender", "blender-remote", "blender-v2",
             "filament", "ogre2", "blender", "cycles", "blender-gz",
         ],
-        help="Renderer engine (default: bevy; use remote-bevy, remote-ogre2, or remote-blender for gz-rendering-remote v2)",
+        help="Renderer engine (default: bevy; use remote-bevy, remote-filament, remote-ogre2, or remote-blender for gz-rendering-remote v2)",
     )
-    ap.add_argument("--port", type=int, default=17447, help="Zenoh endpoint port for Bevy/Ogre2/Blender (default: 17447)")
+    ap.add_argument("--port", type=int, default=17447, help="Zenoh endpoint port for Bevy/Filament/Ogre2/Blender (default: 17447)")
     ap.add_argument("--save-blend", default="", help="With 'blender'/'cycles', also save the built scene to a .blend file")
     ap.add_argument(
         "--no-settings-panel",
         action="store_true",
-        help="With remote-bevy/remote-ogre2/remote-blender, omit the docked RemoteRenderSettings GUI plugin",
+        help="With remote-bevy/remote-filament/remote-ogre2/remote-blender, omit the docked RemoteRenderSettings GUI plugin",
     )
     ap.add_argument("--dry-run", action="store_true", help="Print the shell command without running it")
     args, extra = ap.parse_known_args()
@@ -492,6 +518,10 @@ def main() -> None:
         elif engine == "remote-bevy":
             _sdf, _gui, extra_env, gz_args, server_cmd = prepare_remote(
                 sc, "bevy", tmp_dir, args.port, include_settings_panel=include_settings
+            )
+        elif engine == "remote-filament":
+            _sdf, _gui, extra_env, gz_args, server_cmd = prepare_remote(
+                sc, "filament", tmp_dir, args.port, include_settings_panel=include_settings
             )
         elif engine == "remote-ogre2":
             _sdf, _gui, extra_env, gz_args, server_cmd = prepare_remote(

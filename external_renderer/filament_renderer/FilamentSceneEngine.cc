@@ -1,0 +1,4728 @@
+/*
+ * Copyright (C) 2026 Open Source Robotics Foundation
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ */
+#include "FilamentSceneEngine.hh"
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <limits>
+#include <set>
+
+#include <backend/PixelBufferDescriptor.h>
+#include <filament-iblprefilter/IBLPrefilterContext.h>
+#include <filament/Exposure.h>
+#include <filament/RenderableManager.h>
+#include <filament/TextureSampler.h>
+#include <filament/ToneMapper.h>
+#include <filament/Viewport.h>
+#include <geometry/SurfaceOrientation.h>
+#include <gltfio/materials/uberarchive.h>
+#include <math/quat.h>
+#include <math/vec2.h>
+#include <utils/EntityManager.h>
+
+#include <gz/common/Image.hh>
+#include <gz/common/Material.hh>
+#include <gz/common/Mesh.hh>
+#include <gz/common/MeshManager.hh>
+#include <gz/common/SubMesh.hh>
+
+namespace fs = std::filesystem;
+namespace proto = gz::rendering::remote;
+
+namespace gz::ext_render::filament_server
+{
+
+namespace
+{
+
+constexpr float kPi = 3.14159265358979323846f;
+// Reference illuminance at EV100 = 9.7 (1.2 * 2^9.7 = 998.095 lux,
+// matching Bevy Exposure::BLENDER and RemoteRenderSettings default).
+constexpr float kRefLux = 998.095f;
+
+constexpr uint32_t kAllSupportedFeatures =
+    proto::kFeatureIbl | proto::kFeatureSsao | proto::kFeatureBloom |
+    proto::kFeatureAgx | proto::kFeatureShadows | proto::kFeatureMsaa |
+    proto::kFeatureGi | proto::kFeatureExposure |
+    proto::kFeatureIblIntensity | proto::kFeatureQualityTiers;
+
+uint32_t FeaturesForTier(proto::QualityTier _tier)
+{
+  switch (_tier)
+  {
+    case proto::QualityTier::Low:
+      return proto::kFeatureIbl | proto::kFeatureShadows | proto::kFeatureAgx;
+    case proto::QualityTier::Medium:
+      return proto::kFeatureIbl | proto::kFeatureSsao | proto::kFeatureShadows |
+             proto::kFeatureAgx;
+    case proto::QualityTier::High:
+      return proto::kFeatureIbl | proto::kFeatureSsao | proto::kFeatureBloom |
+             proto::kFeatureAgx | proto::kFeatureShadows | proto::kFeatureGi;
+    case proto::QualityTier::Ultra:
+    default:
+      return proto::kFeatureIbl | proto::kFeatureSsao | proto::kFeatureBloom |
+             proto::kFeatureAgx | proto::kFeatureShadows | proto::kFeatureGi |
+             proto::kFeatureMsaa;
+  }
+}
+
+template <typename T>
+void FreeArrayBuffer(void *_ptr, size_t, void *)
+{
+  delete[] static_cast<T *>(_ptr);
+}
+
+void FreeMallocBuffer(void *_ptr, size_t, void *)
+{
+  std::free(_ptr);
+}
+
+std::vector<uint8_t> ReadWholeFile(const std::string &_path)
+{
+  std::ifstream ifs(_path, std::ios::binary | std::ios::ate);
+  if (!ifs)
+    return {};
+  const std::streamsize sz = ifs.tellg();
+  if (sz <= 0)
+    return {};
+  ifs.seekg(0, std::ios::beg);
+  std::vector<uint8_t> out(static_cast<size_t>(sz));
+  if (!ifs.read(reinterpret_cast<char *>(out.data()), sz))
+    return {};
+  return out;
+}
+
+std::string ToLowerStr(std::string _s)
+{
+  std::transform(_s.begin(), _s.end(), _s.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  return _s;
+}
+
+bool IsGltfFile(const std::string &_path)
+{
+  const std::string low = ToLowerStr(_path);
+  return (low.size() >= 4 && low.compare(low.size() - 4, 4, ".glb") == 0) ||
+         (low.size() >= 5 && low.compare(low.size() - 5, 5, ".gltf") == 0);
+}
+
+bool IsHdrFile(const std::string &_path)
+{
+  const std::string low = ToLowerStr(_path);
+  return (low.size() >= 4 && low.compare(low.size() - 4, 4, ".hdr") == 0);
+}
+
+std::string DecodeUriPercent(const char *_uri)
+{
+  if (!_uri)
+    return {};
+  auto hex = [](char c) -> int {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+  };
+  std::string out;
+  for (size_t i = 0; _uri[i] != '\0'; ++i)
+  {
+    if (_uri[i] == '%' && _uri[i + 1] != '\0' && _uri[i + 2] != '\0')
+    {
+      const int hi = hex(_uri[i + 1]);
+      const int lo = hex(_uri[i + 2]);
+      if (hi >= 0 && lo >= 0)
+      {
+        out.push_back(static_cast<char>((hi << 4) | lo));
+        i += 2;
+        continue;
+      }
+    }
+    out.push_back(_uri[i]);
+  }
+  return out;
+}
+
+/// \brief Load Radiance RGBE (.hdr) file into linear float RGBA pixels.
+bool LoadRadianceHdr(
+    const std::string &_path,
+    uint32_t &_width,
+    uint32_t &_height,
+    std::vector<float> &_rgba)
+{
+  std::ifstream in(_path, std::ios::binary);
+  if (!in)
+    return false;
+  std::string line;
+  if (!std::getline(in, line) ||
+      (line.rfind("#?RADIANCE", 0) != 0 && line.rfind("#?RGBE", 0) != 0))
+  {
+    return false;
+  }
+  while (std::getline(in, line))
+  {
+    if (!line.empty() && line.back() == '\r')
+      line.pop_back();
+    if (line.empty())
+      break;
+  }
+  if (!std::getline(in, line))
+    return false;
+  int h = 0, w = 0;
+  if (std::sscanf(line.c_str(), "-Y %d +X %d", &h, &w) != 2 || w <= 0 || h <= 0)
+    return false;
+
+  _width = static_cast<uint32_t>(w);
+  _height = static_cast<uint32_t>(h);
+  _rgba.assign(static_cast<size_t>(_width) * _height * 4u, 1.0f);
+
+  std::vector<uint8_t> scanline(static_cast<size_t>(_width) * 4u);
+  auto rgbeToFloat = [](uint8_t _r, uint8_t _g, uint8_t _b, uint8_t _e,
+                        float *_out) {
+    if (_e == 0u)
+    {
+      _out[0] = _out[1] = _out[2] = 0.0f;
+    }
+    else
+    {
+      const float f = std::ldexp(1.0f, static_cast<int>(_e) - 136);
+      // Clamp to RGBA16F safe finite max
+      _out[0] = std::min(65000.0f, (_r + 0.5f) * f);
+      _out[1] = std::min(65000.0f, (_g + 0.5f) * f);
+      _out[2] = std::min(65000.0f, (_b + 0.5f) * f);
+    }
+    _out[3] = 1.0f;
+  };
+
+  for (uint32_t y = 0; y < _height; ++y)
+  {
+    uint8_t hdr[4];
+    if (!in.read(reinterpret_cast<char *>(hdr), 4))
+      return false;
+    const bool newRle =
+        hdr[0] == 2u && hdr[1] == 2u &&
+        ((static_cast<uint32_t>(hdr[2]) << 8u) | hdr[3]) == _width;
+    if (newRle)
+    {
+      for (int c = 0; c < 4; ++c)
+      {
+        uint32_t x = 0;
+        while (x < _width)
+        {
+          uint8_t code = 0;
+          if (!in.read(reinterpret_cast<char *>(&code), 1))
+            return false;
+          if (code > 128u)
+          {
+            const uint32_t count = code - 128u;
+            uint8_t val = 0;
+            if (!in.read(reinterpret_cast<char *>(&val), 1) || x + count > _width)
+              return false;
+            for (uint32_t k = 0; k < count; ++k)
+              scanline[(x++) * 4u + c] = val;
+          }
+          else
+          {
+            const uint32_t count = code;
+            if (count == 0u || x + count > _width)
+              return false;
+            for (uint32_t k = 0; k < count; ++k)
+            {
+              uint8_t val = 0;
+              if (!in.read(reinterpret_cast<char *>(&val), 1))
+                return false;
+              scanline[(x++) * 4u + c] = val;
+            }
+          }
+        }
+      }
+      for (uint32_t x = 0; x < _width; ++x)
+      {
+        rgbeToFloat(scanline[x * 4u], scanline[x * 4u + 1u],
+                    scanline[x * 4u + 2u], scanline[x * 4u + 3u],
+                    _rgba.data() + (static_cast<size_t>(y) * _width + x) * 4u);
+      }
+    }
+    else
+    {
+      rgbeToFloat(hdr[0], hdr[1], hdr[2], hdr[3],
+                  _rgba.data() + (static_cast<size_t>(y) * _width) * 4u);
+      for (uint32_t x = 1; x < _width; ++x)
+      {
+        if (!in.read(reinterpret_cast<char *>(hdr), 4))
+          return false;
+        rgbeToFloat(hdr[0], hdr[1], hdr[2], hdr[3],
+                    _rgba.data() + (static_cast<size_t>(y) * _width + x) * 4u);
+      }
+    }
+  }
+  return true;
+}
+
+/// \brief Resample equirectangular HDR image into 6 Gazebo Z-up cubemap faces.
+void EquirectToZUpCube(
+    const std::vector<float> &_eq,
+    uint32_t _w,
+    uint32_t _h,
+    uint32_t _size,
+    std::vector<float> &_faces)
+{
+  _faces.resize(6u * _size * _size * 4u);
+  for (int f = 0; f < 6; ++f)
+  {
+    for (uint32_t y = 0; y < _size; ++y)
+    {
+      const double cy = 1.0 - (y + 0.5) * 2.0 / _size;
+      for (uint32_t x = 0; x < _size; ++x)
+      {
+        const double cx = (x + 0.5) * 2.0 / _size - 1.0;
+        const double d[6][3] = {
+            {1, cy, -cx}, {-1, cy, cx}, {cx, 1, -cy},
+            {cx, -1, cy}, {cx, cy, 1},  {-cx, cy, -1}};
+        const double l = std::sqrt(cx * cx + cy * cy + 1.0);
+        const double nx = d[f][0] / l;
+        const double ny = d[f][1] / l;
+        const double nz = std::clamp(d[f][2] / l, -1.0, 1.0);
+        const double u =
+            std::fmod(0.5 - std::atan2(ny, nx) / (2.0 * GZ_PI) + 1.0, 1.0);
+        const double v = std::acos(nz) / GZ_PI;
+        const double fx = u * _w - 0.5;
+        const double fy =
+            std::clamp(v * _h - 0.5, 0.0, static_cast<double>(_h - 1u));
+        const int x0 = ((static_cast<int>(std::floor(fx)) % static_cast<int>(_w)) +
+                        static_cast<int>(_w)) %
+                       static_cast<int>(_w);
+        const int x1 = (x0 + 1) % static_cast<int>(_w);
+        const int y0 = static_cast<int>(std::floor(fy));
+        const int y1 = std::min(y0 + 1, static_cast<int>(_h - 1u));
+        const float tx = static_cast<float>(fx - std::floor(fx));
+        const float ty = static_cast<float>(fy - y0);
+        const float *p00 = _eq.data() + (static_cast<size_t>(y0) * _w + x0) * 4u;
+        const float *p10 = _eq.data() + (static_cast<size_t>(y0) * _w + x1) * 4u;
+        const float *p01 = _eq.data() + (static_cast<size_t>(y1) * _w + x0) * 4u;
+        const float *p11 = _eq.data() + (static_cast<size_t>(y1) * _w + x1) * 4u;
+        float *dst = _faces.data() +
+                     ((static_cast<size_t>(f) * _size + y) * _size + x) * 4u;
+        for (int c = 0; c < 3; ++c)
+        {
+          const float a = p00[c] * (1.0f - tx) + p10[c] * tx;
+          const float b = p01[c] * (1.0f - tx) + p11[c] * tx;
+          dst[c] = a * (1.0f - ty) + b * ty;
+        }
+        dst[3] = 1.0f;
+      }
+    }
+  }
+}
+
+/// \brief Compute 3-band pre-scaled SH irradiance in Filament's shader form.
+void ComputeIrradianceShFloat(
+    const std::vector<float> &_faces,
+    uint32_t _size,
+    filament::math::float3 _sh[9])
+{
+  const double k[9] = {0.282095, 0.488603, 0.488603, 0.488603, 1.092548,
+                       1.092548, 0.315392, 1.092548, 0.546274};
+  const double a[9] = {1.0, 2.0 / 3.0, 2.0 / 3.0, 2.0 / 3.0, 0.25,
+                       0.25, 0.25, 0.25, 0.25};
+  double acc[9][3] = {};
+  double wsum = 0.0;
+  const uint32_t step = std::max(1u, _size / 128u);
+  for (int f = 0; f < 6; ++f)
+  {
+    for (uint32_t y = 0; y < _size; y += step)
+    {
+      const double cy = 1.0 - (y + 0.5) * 2.0 / _size;
+      for (uint32_t x = 0; x < _size; x += step)
+      {
+        const float *t = _faces.data() +
+                         ((static_cast<size_t>(f) * _size + y) * _size + x) * 4u;
+        const double cx = (x + 0.5) * 2.0 / _size - 1.0;
+        const double d[6][3] = {
+            {1, cy, -cx}, {-1, cy, cx}, {cx, 1, -cy},
+            {cx, -1, cy}, {cx, cy, 1},  {-cx, cy, -1}};
+        const double l2 = cx * cx + cy * cy + 1.0;
+        const double l = std::sqrt(l2);
+        const double nx = d[f][0] / l;
+        const double ny = d[f][1] / l;
+        const double nz = d[f][2] / l;
+        const double w = 1.0 / (l2 * l);
+        const double p[9] = {1.0, ny, nz, nx, ny * nx, ny * nz,
+                             3.0 * nz * nz - 1.0, nz * nx, nx * nx - ny * ny};
+        for (int i = 0; i < 9; ++i)
+        {
+          const double wk = w * k[i] * p[i];
+          acc[i][0] += wk * t[0];
+          acc[i][1] += wk * t[1];
+          acc[i][2] += wk * t[2];
+        }
+        wsum += w;
+      }
+    }
+  }
+  const double s = 4.0 * GZ_PI / std::max(1e-9, wsum);
+  for (int i = 0; i < 9; ++i)
+  {
+    const double scale = s * a[i] * k[i];
+    _sh[i] = {static_cast<float>(acc[i][0] * scale),
+              static_cast<float>(acc[i][1] * scale),
+              static_cast<float>(acc[i][2] * scale)};
+  }
+}
+
+/// \brief Clean procedural Z-up studio dome fallback so metals never reflect black.
+void SynthesizeStudioCube(
+    uint32_t _size,
+    const float _ambient[3],
+    std::vector<float> &_faces)
+{
+  _faces.resize(6u * _size * _size * 4u);
+  const float ar = std::max(0.22f, _ambient[0]);
+  const float ag = std::max(0.22f, _ambient[1]);
+  const float ab = std::max(0.22f, _ambient[2]);
+  for (int f = 0; f < 6; ++f)
+  {
+    for (uint32_t y = 0; y < _size; ++y)
+    {
+      const double cy = 1.0 - (y + 0.5) * 2.0 / _size;
+      for (uint32_t x = 0; x < _size; ++x)
+      {
+        const double cx = (x + 0.5) * 2.0 / _size - 1.0;
+        const double d[6][3] = {
+            {1, cy, -cx}, {-1, cy, cx}, {cx, 1, -cy},
+            {cx, -1, cy}, {cx, cy, 1},  {-cx, cy, -1}};
+        const double l = std::sqrt(cx * cx + cy * cy + 1.0);
+        const float nx = static_cast<float>(d[f][0] / l);
+        const float ny = static_cast<float>(d[f][1] / l);
+        const float nz = static_cast<float>(d[f][2] / l);
+
+        // Smooth neutral-cool studio dome + soft key/rim studio softboxes
+        const float gain = (nz >= 0.0f) ? (0.32f + 0.58f * nz) : (0.32f + 0.16f * nz);
+        const float overhead = std::max(0.0f, nz - 0.65f) / 0.35f;
+        const float keyBox =
+            std::pow(std::max(0.0f, 0.55f * nx - 0.55f * ny + 0.63f * nz), 10.0f);
+        const float rimBox =
+            std::pow(std::max(0.0f, -0.65f * nx + 0.50f * ny + 0.57f * nz), 12.0f);
+        const float hi = overhead * overhead * 1.1f + keyBox * 2.4f + rimBox * 1.4f;
+
+        float *dst = _faces.data() +
+                     ((static_cast<size_t>(f) * _size + y) * _size + x) * 4u;
+        dst[0] = ar * gain + 1.00f * hi;
+        dst[1] = ag * gain + 0.99f * hi;
+        dst[2] = ab * gain + 0.97f * hi;
+        dst[3] = 1.0f;
+      }
+    }
+  }
+}
+
+/// \brief Calibrate SDF local light (point/spot) intensity into physical candela
+/// for EV100 = 9.7 (kRefLux = 998.1), handling both pure inverse-square lights
+/// (e.g. Warehouse) and classic SDF polynomial attenuation (e.g. Blender 4.1 Splash).
+float ComputeLocalLightCandela(
+    float _intensity, float _range, float _c, float _l, float _q)
+{
+  const float c = std::max(0.0f, _c);
+  const float l = std::max(0.0f, _l);
+  const float q = std::max(0.0f, _q);
+  const bool pureInvSq = (c < 1e-4f && l < 1e-4f && std::abs(q - 1.0f) < 0.05f);
+  const bool uninit = (c < 1e-6f && l < 1e-6f && q < 1e-6f);
+  if (pureInvSq || uninit)
+  {
+    return kPi * std::max(0.05f, _intensity) * kRefLux;
+  }
+  const float dRef = std::clamp(_range * 0.30f, 0.5f, 12.0f);
+  const float denom = std::max(1e-4f, c + l * dRef + q * dRef * dRef);
+  const float irradAtRef = std::max(0.05f, _intensity) / denom;
+  return std::clamp(kPi * kRefLux * (dRef * dRef) * irradAtRef,
+                    50.0f, 500000.0f);
+}
+
+filament::TextureSampler DefaultColorSampler(bool _mipmapped)
+{
+  using S = filament::TextureSampler;
+  S sampler(_mipmapped ? S::MinFilter::LINEAR_MIPMAP_LINEAR : S::MinFilter::LINEAR,
+            S::MagFilter::LINEAR, S::WrapMode::REPEAT);
+  sampler.setAnisotropy(8.0f);
+  return sampler;
+}
+
+}  // namespace
+
+// ===========================================================================
+// Static Math Conversions
+// ===========================================================================
+
+filament::math::mat4f FilamentSceneEngine::ToFilamentMat4(
+    const gz::math::Pose3d &_pose, const gz::math::Vector3d &_scale)
+{
+  using namespace filament::math;
+  const float3 t{static_cast<float>(_pose.Pos().X()),
+                 static_cast<float>(_pose.Pos().Y()),
+                 static_cast<float>(_pose.Pos().Z())};
+  const quatf q{static_cast<float>(_pose.Rot().W()),
+                static_cast<float>(_pose.Rot().X()),
+                static_cast<float>(_pose.Rot().Y()),
+                static_cast<float>(_pose.Rot().Z())};
+  const float3 s{static_cast<float>(_scale.X()),
+                 static_cast<float>(_scale.Y()),
+                 static_cast<float>(_scale.Z())};
+  return mat4f::translation(t) * mat4f(q) * mat4f::scaling(s);
+}
+
+filament::math::mat4f FilamentSceneEngine::CameraFix()
+{
+  using namespace filament::math;
+  // Gazebo camera (+X forward, +Y left, +Z up) -> Filament camera (-Z forward, +X right, +Y up)
+  return mat4f(
+      float4{0.0f, -1.0f, 0.0f, 0.0f},
+      float4{0.0f, 0.0f, 1.0f, 0.0f},
+      float4{-1.0f, 0.0f, 0.0f, 0.0f},
+      float4{0.0f, 0.0f, 0.0f, 1.0f});
+}
+
+// ===========================================================================
+// Lifecycle
+// ===========================================================================
+
+FilamentSceneEngine::FilamentSceneEngine(FilamentEngineOptions _opts)
+    : opts_(std::move(_opts))
+{
+  this->quality_.tier = this->opts_.quality;
+  this->quality_.supportedFeatures = kAllSupportedFeatures;
+  this->quality_.enabledFeatures = FeaturesForTier(this->opts_.quality);
+  if (this->opts_.noDefaultIbl && this->opts_.envMapPath.empty())
+    this->quality_.enabledFeatures &= ~proto::kFeatureIbl;
+  if (this->opts_.hasGiOverride)
+  {
+    if (this->opts_.giOverride)
+      this->quality_.enabledFeatures |= proto::kFeatureGi;
+    else
+      this->quality_.enabledFeatures &= ~proto::kFeatureGi;
+  }
+  if (this->opts_.hasBloomOverride)
+  {
+    if (this->opts_.bloomOverride)
+      this->quality_.enabledFeatures |= proto::kFeatureBloom;
+    else
+      this->quality_.enabledFeatures &= ~proto::kFeatureBloom;
+  }
+  this->quality_.exposureEv = this->opts_.exposureEv;
+  this->quality_.iblIntensityLux = this->opts_.iblIntensityLux;
+  this->defaultQuality_ = this->quality_;
+}
+
+FilamentSceneEngine::~FilamentSceneEngine()
+{
+  this->Shutdown();
+}
+
+bool FilamentSceneEngine::Init()
+{
+  if (this->engine_)
+    return true;
+
+  const std::string reqBackend = ToLowerStr(this->opts_.backend);
+#ifdef __APPLE__
+  if (reqBackend == "opengl")
+    this->activeBackend_ = filament::Engine::Backend::OPENGL;
+  else if (reqBackend == "vulkan")
+    this->activeBackend_ = filament::Engine::Backend::VULKAN;
+  else
+    this->activeBackend_ = filament::Engine::Backend::METAL;
+#else
+  if (reqBackend == "opengl")
+    this->activeBackend_ = filament::Engine::Backend::OPENGL;
+  else
+    this->activeBackend_ = filament::Engine::Backend::VULKAN;
+#endif
+
+  filament::Engine::Config cfg;
+  cfg.driverHandleArenaSizeMB = 32;
+  cfg.perRenderPassArenaSizeMB = 16;
+  cfg.perFrameCommandsSizeMB = 12;
+  cfg.minCommandBufferSizeMB = 4;
+  cfg.commandBufferSizeMB = 12;
+  cfg.enableMultipleDirectionalLights = true;
+
+  this->engine_ = filament::Engine::Builder()
+                      .backend(this->activeBackend_)
+                      .config(&cfg)
+                      .build();
+  if (!this->engine_ && this->activeBackend_ == filament::Engine::Backend::VULKAN)
+  {
+    std::cerr << "[gz_remote_filament_server] Vulkan unavailable, falling back "
+                 "to OpenGL"
+              << std::endl;
+    this->activeBackend_ = filament::Engine::Backend::OPENGL;
+    this->engine_ = filament::Engine::Builder()
+                        .backend(this->activeBackend_)
+                        .config(&cfg)
+                        .build();
+  }
+  if (!this->engine_)
+  {
+    std::cerr << "[gz_remote_filament_server] Failed to initialize Filament "
+                 "Engine (backend="
+              << this->opts_.backend << ")" << std::endl;
+    return false;
+  }
+
+  const auto maxFl = this->engine_->getSupportedFeatureLevel();
+  if (maxFl > filament::Engine::FeatureLevel::FEATURE_LEVEL_1)
+    this->engine_->setActiveFeatureLevel(maxFl);
+
+  switch (this->activeBackend_)
+  {
+    case filament::Engine::Backend::METAL:
+      this->backendDisplayName_ = "Filament (Metal)";
+      this->backendShortName_ = "metal";
+      this->packedFloatTargets_ = false;
+      break;
+    case filament::Engine::Backend::VULKAN:
+      this->backendDisplayName_ = "Filament (Vulkan)";
+      this->backendShortName_ = "vulkan";
+      this->packedFloatTargets_ = true;
+      break;
+    default:
+      this->backendDisplayName_ = "Filament (OpenGL)";
+      this->backendShortName_ = "opengl";
+      this->packedFloatTargets_ = false;
+      break;
+  }
+
+  this->renderer_ = this->engine_->createRenderer();
+  this->scene_ = this->engine_->createScene();
+  this->headlessSwapChain_ = this->engine_->createSwapChain(1, 1, 0);
+
+  if (!this->renderer_ || !this->scene_ || !this->headlessSwapChain_)
+  {
+    std::cerr << "[gz_remote_filament_server] Failed to create Filament core "
+                 "objects"
+              << std::endl;
+    this->Shutdown();
+    return false;
+  }
+
+  // Resolve materials directory
+  if (this->opts_.materialsDir.empty())
+  {
+    if (const char *env = std::getenv("GZ_FILAMENT_MATERIALS_DIR");
+        env && env[0] != '\0')
+    {
+      this->opts_.materialsDir = env;
+    }
+#ifdef FILAMENT_MATERIALS_DIR
+    else
+    {
+      this->opts_.materialsDir = FILAMENT_MATERIALS_DIR;
+    }
+#endif
+  }
+
+  // Create fallback 1x1 textures (white sRGB, white linear, flat normal, black cube)
+  auto makeSolidTex = [this](uint8_t r, uint8_t g, uint8_t b, uint8_t a,
+                             bool srgb) -> filament::Texture * {
+    auto *tex = filament::Texture::Builder()
+                    .width(1)
+                    .height(1)
+                    .levels(1)
+                    .sampler(filament::Texture::Sampler::SAMPLER_2D)
+                    .format(srgb ? filament::Texture::InternalFormat::SRGB8_A8
+                                 : filament::Texture::InternalFormat::RGBA8)
+                    .build(*this->engine_);
+    auto *buf = new uint8_t[4]{r, g, b, a};
+    tex->setImage(*this->engine_, 0,
+                  filament::Texture::PixelBufferDescriptor(
+                      buf, 4, filament::Texture::Format::RGBA,
+                      filament::Texture::Type::UBYTE, &FreeArrayBuffer<uint8_t>));
+    return tex;
+  };
+  this->whiteSrgbTex_ = makeSolidTex(255, 255, 255, 255, true);
+  this->whiteLinearTex_ = makeSolidTex(255, 255, 255, 255, false);
+  this->flatNormalTex_ = makeSolidTex(128, 128, 255, 255, false);
+
+  this->blackCubeTex_ = filament::Texture::Builder()
+                            .width(1)
+                            .height(1)
+                            .levels(1)
+                            .sampler(filament::Texture::Sampler::SAMPLER_CUBEMAP)
+                            .format(filament::Texture::InternalFormat::RGBA8)
+                            .build(*this->engine_);
+  {
+    auto *buf = new uint8_t[24]{};
+    this->blackCubeTex_->setImage(
+        *this->engine_, 0, 0, 0, 0, 1, 1, 6,
+        filament::Texture::PixelBufferDescriptor(
+            buf, 24, filament::Texture::Format::RGBA,
+            filament::Texture::Type::UBYTE, &FreeArrayBuffer<uint8_t>));
+  }
+
+  // Verify required custom materials load cleanly
+  if (!this->GetMaterial("rf_lit") || !this->GetMaterial("rf_overlay") ||
+      !this->GetMaterial(this->packedFloatTargets_ ? "rf_depth_packed" : "rf_depth") ||
+      !this->GetMaterial("rf_flat"))
+  {
+    std::cerr << "[gz_remote_filament_server] Failed to load Filament "
+                 "materials from '"
+              << this->opts_.materialsDir << "'" << std::endl;
+    this->Shutdown();
+    return false;
+  }
+
+  // Constant-color skybox fallback when sky_enabled == false
+  this->colorSkybox_ = filament::Skybox::Builder()
+                           .color({this->bgColor_[0], this->bgColor_[1],
+                                   this->bgColor_[2], 1.0f})
+                           .build(*this->engine_);
+  this->colorSkybox_->setLayerMask(0xff, kSkyLayer);
+  this->scene_->setSkybox(this->colorSkybox_);
+
+  this->RebuildColorGrading();
+
+  // Initialize environment / IBL (either user HDRI or procedural studio dome)
+  if (!this->opts_.envMapPath.empty() &&
+      ToLowerStr(this->opts_.envMapPath) != "none" &&
+      ToLowerStr(this->opts_.envMapPath) != "auto")
+  {
+    if (!this->LoadEnvironmentHdr(this->opts_.envMapPath, true))
+    {
+      std::cerr << "[gz_remote_filament_server] Warning: failed to load env "
+                   "map '"
+                << this->opts_.envMapPath << "', falling back to studio IBL"
+                << std::endl;
+      this->RebuildIblAndSkybox();
+    }
+  }
+  else
+  {
+    this->RebuildIblAndSkybox();
+  }
+
+  if (this->opts_.verbose)
+  {
+    std::cerr << "[gz_remote_filament_server] Filament initialized: "
+              << this->backendDisplayName_
+              << " FL=" << static_cast<int>(this->engine_->getActiveFeatureLevel())
+              << " materials='" << this->opts_.materialsDir << "'" << std::endl;
+  }
+  return true;
+}
+
+void FilamentSceneEngine::Shutdown()
+{
+  if (!this->engine_)
+    return;
+
+  if (this->inFrame_)
+    this->EndFrame();
+  this->engine_->flushAndWait();
+
+  for (auto &l : this->cliLights_)
+    this->DestroyLight(l);
+  this->cliLights_.clear();
+  this->allLights_.clear();
+  this->viewportViews_.clear();
+  this->activeDynGeoms_.clear();
+
+  // Clear unit primitive and Assimp GPU buffers
+  auto destroySubGpu = [this](SharedSubMeshGpu &_g) {
+    if (_g.vb) this->engine_->destroy(_g.vb);
+    if (_g.ib) this->engine_->destroy(_g.ib);
+    if (_g.wireVb) this->engine_->destroy(_g.wireVb);
+    if (_g.wireIb) this->engine_->destroy(_g.wireIb);
+    _g.vb = nullptr;
+    _g.ib = nullptr;
+    _g.wireVb = nullptr;
+    _g.wireIb = nullptr;
+  };
+  for (auto &[k, g] : this->unitPrimitives_)
+  {
+    if (g) destroySubGpu(*g);
+  }
+  this->unitPrimitives_.clear();
+  for (auto &[k, vec] : this->assimpMeshCache_)
+  {
+    for (auto &g : vec)
+    {
+      if (g) destroySubGpu(*g);
+    }
+  }
+  this->assimpMeshCache_.clear();
+
+  this->DestroyGltfLoader();
+
+  if (this->depthMatInst_)
+  {
+    this->engine_->destroy(this->depthMatInst_);
+    this->depthMatInst_ = nullptr;
+  }
+  for (auto &[rgb, mi] : this->flatMatCache_)
+    this->engine_->destroy(mi);
+  this->flatMatCache_.clear();
+
+  if (this->scene_)
+  {
+    this->scene_->setIndirectLight(nullptr);
+    this->scene_->setSkybox(nullptr);
+  }
+  if (this->iblLight_) { this->engine_->destroy(this->iblLight_); this->iblLight_ = nullptr; }
+  if (this->ambientOnlyLight_) { this->engine_->destroy(this->ambientOnlyLight_); this->ambientOnlyLight_ = nullptr; }
+  if (this->hdrSkybox_) { this->engine_->destroy(this->hdrSkybox_); this->hdrSkybox_ = nullptr; }
+  if (this->colorSkybox_) { this->engine_->destroy(this->colorSkybox_); this->colorSkybox_ = nullptr; }
+  if (this->iblReflectionsTex_) { this->engine_->destroy(this->iblReflectionsTex_); this->iblReflectionsTex_ = nullptr; }
+  if (this->iblIrradianceTex_) { this->engine_->destroy(this->iblIrradianceTex_); this->iblIrradianceTex_ = nullptr; }
+  if (this->envCubeTex_) { this->engine_->destroy(this->envCubeTex_); this->envCubeTex_ = nullptr; }
+  if (this->colorGrading_) { this->engine_->destroy(this->colorGrading_); this->colorGrading_ = nullptr; }
+
+  for (auto &[k, t] : this->textures_)
+    this->engine_->destroy(t);
+  this->textures_.clear();
+
+  if (this->whiteSrgbTex_) { this->engine_->destroy(this->whiteSrgbTex_); this->whiteSrgbTex_ = nullptr; }
+  if (this->whiteLinearTex_) { this->engine_->destroy(this->whiteLinearTex_); this->whiteLinearTex_ = nullptr; }
+  if (this->flatNormalTex_) { this->engine_->destroy(this->flatNormalTex_); this->flatNormalTex_ = nullptr; }
+  if (this->blackCubeTex_) { this->engine_->destroy(this->blackCubeTex_); this->blackCubeTex_ = nullptr; }
+
+  for (auto &[k, m] : this->materials_)
+    this->engine_->destroy(m);
+  this->materials_.clear();
+
+  if (this->scene_) { this->engine_->destroy(this->scene_); this->scene_ = nullptr; }
+  if (this->renderer_) { this->engine_->destroy(this->renderer_); this->renderer_ = nullptr; }
+  if (this->headlessSwapChain_) { this->engine_->destroy(this->headlessSwapChain_); this->headlessSwapChain_ = nullptr; }
+
+  filament::Engine::destroy(&this->engine_);
+  this->engine_ = nullptr;
+}
+
+bool FilamentSceneEngine::BeginFrame()
+{
+  if (this->inFrame_)
+    return true;
+  if (!this->renderer_ || !this->headlessSwapChain_)
+    return false;
+  // Calling beginFrame() even if frame skipper returns false is allowed by
+  // Filament when rendering offscreen targets; we always balance with EndFrame().
+  this->renderer_->beginFrame(this->headlessSwapChain_);
+  this->inFrame_ = true;
+  return true;
+}
+
+void FilamentSceneEngine::EndFrame()
+{
+  if (!this->inFrame_)
+    return;
+  if (this->renderer_)
+    this->renderer_->endFrame();
+  this->inFrame_ = false;
+}
+
+void FilamentSceneEngine::FlushAndWait()
+{
+  if (this->engine_)
+    this->engine_->flushAndWait();
+}
+
+// ===========================================================================
+// gltfio Pipeline
+// ===========================================================================
+
+namespace
+{
+/// \brief Fast ubershader provider with lazy JIT fallback for glTF material
+/// feature combinations unsupported by Filament's ubershader archive (e.g.,
+/// clearcoat + transmission/volume/sheen/IOR such as refractive glass doors).
+class HybridMaterialProvider final : public filament::gltfio::MaterialProvider
+{
+public:
+  explicit HybridMaterialProvider(filament::Engine *_engine)
+    : engine_(_engine),
+      uber_(filament::gltfio::createUbershaderProvider(
+          _engine, UBERARCHIVE_DEFAULT_DATA, UBERARCHIVE_DEFAULT_SIZE))
+  {
+  }
+
+  ~HybridMaterialProvider() override
+  {
+    delete this->jit_;
+    delete this->uber_;
+  }
+
+  filament::MaterialInstance *createMaterialInstance(
+      filament::gltfio::MaterialKey *_config,
+      filament::gltfio::UvMap *_uvmap,
+      const char *_label,
+      const char *_extras) override
+  {
+    if (NeedsJit(_config))
+    {
+      if (auto *j = this->EnsureJit())
+        return j->createMaterialInstance(_config, _uvmap, _label, _extras);
+    }
+    return this->uber_->createMaterialInstance(_config, _uvmap, _label, _extras);
+  }
+
+  filament::Material *getMaterial(
+      filament::gltfio::MaterialKey *_config,
+      filament::gltfio::UvMap *_uvmap,
+      const char *_label) override
+  {
+    if (NeedsJit(_config))
+    {
+      if (auto *j = this->EnsureJit())
+        return j->getMaterial(_config, _uvmap, _label);
+    }
+    return this->uber_->getMaterial(_config, _uvmap, _label);
+  }
+
+  const filament::Material *const *getMaterials() const noexcept override
+  {
+    this->combined_.clear();
+    if (this->uber_)
+    {
+      const auto *m = this->uber_->getMaterials();
+      const size_t n = this->uber_->getMaterialsCount();
+      this->combined_.insert(this->combined_.end(), m, m + n);
+    }
+    if (this->jit_)
+    {
+      const auto *m = this->jit_->getMaterials();
+      const size_t n = this->jit_->getMaterialsCount();
+      this->combined_.insert(this->combined_.end(), m, m + n);
+    }
+    return this->combined_.data();
+  }
+
+  size_t getMaterialsCount() const noexcept override
+  {
+    return (this->uber_ ? this->uber_->getMaterialsCount() : 0u) +
+           (this->jit_ ? this->jit_->getMaterialsCount() : 0u);
+  }
+
+  void destroyMaterials() override
+  {
+    if (this->jit_)
+      this->jit_->destroyMaterials();
+    if (this->uber_)
+      this->uber_->destroyMaterials();
+    this->combined_.clear();
+  }
+
+  bool needsDummyData(filament::VertexAttribute _attrib) const noexcept override
+  {
+    return this->uber_ ? this->uber_->needsDummyData(_attrib) : false;
+  }
+
+private:
+  static bool NeedsJit(const filament::gltfio::MaterialKey *_k) noexcept
+  {
+    if (!_k)
+      return false;
+    if (_k->hasClearCoat &&
+        (_k->hasTransmission || _k->hasVolume || _k->hasSheen || _k->hasIOR ||
+         _k->hasDispersion))
+    {
+      return true;
+    }
+    if (_k->hasSheen && (_k->hasVolume || _k->hasTransmission))
+      return true;
+    return false;
+  }
+
+  filament::gltfio::MaterialProvider *EnsureJit()
+  {
+    if (!this->jit_ && this->engine_)
+    {
+      this->jit_ = filament::gltfio::createJitShaderProvider(
+          this->engine_, /*optimizeShaders=*/false);
+    }
+    return this->jit_;
+  }
+
+  filament::Engine *engine_{nullptr};
+  filament::gltfio::MaterialProvider *uber_{nullptr};
+  filament::gltfio::MaterialProvider *jit_{nullptr};
+  mutable std::vector<const filament::Material *> combined_;
+};
+
+extern "C"
+{
+unsigned char *stbi_load_from_memory(
+    const unsigned char *_buffer, int _len, int *_x, int *_y,
+    int *_channelsInFile, int _desiredChannels);
+void stbi_image_free(void *_retvalFromStbiLoad);
+}
+
+uint64_t HashImageBlob(const uint8_t *_data, size_t _size) noexcept
+{
+  uint64_t h = 14695981039346656037ULL;
+  auto mix = [&h](uint64_t _v) {
+    h ^= _v;
+    h *= 1099511628211ULL;
+  };
+  mix(static_cast<uint64_t>(_size));
+  const size_t head = std::min<size_t>(_size, 256u);
+  for (size_t i = 0; i < head; ++i)
+    mix(_data[i]);
+  if (_size > 512u)
+  {
+    for (size_t i = _size - 256u; i < _size; ++i)
+      mix(_data[i]);
+  }
+  return h;
+}
+
+struct MiniJson
+{
+  enum class Kind { Null, Bool, Num, Str, Arr, Obj };
+  Kind kind = Kind::Null;
+  double num = 0.0;
+  std::string str;
+  std::vector<MiniJson> arr;
+  std::unordered_map<std::string, MiniJson> obj;
+
+  const MiniJson *Get(const std::string &_k) const
+  {
+    if (kind != Kind::Obj)
+      return nullptr;
+    auto it = obj.find(_k);
+    return it == obj.end() ? nullptr : &it->second;
+  }
+  int AsInt(int _def = -1) const
+  {
+    return kind == Kind::Num ? static_cast<int>(num) : _def;
+  }
+};
+
+struct MiniJsonParser
+{
+  const char *p = nullptr;
+  const char *end = nullptr;
+
+  void SkipWs()
+  {
+    while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n'))
+      ++p;
+  }
+
+  bool ParseStr(std::string &_out)
+  {
+    if (p >= end || *p != '"')
+      return false;
+    ++p;
+    _out.clear();
+    while (p < end && *p != '"')
+    {
+      if (*p == '\\' && p + 1 < end)
+      {
+        ++p;
+        if (*p == 'u' && p + 4 < end)
+        {
+          _out.push_back('?');
+          p += 5;
+          continue;
+        }
+        _out.push_back(*p++);
+      }
+      else
+      {
+        _out.push_back(*p++);
+      }
+    }
+    if (p >= end || *p != '"')
+      return false;
+    ++p;
+    return true;
+  }
+
+  bool ParseVal(MiniJson &_out, int _depth = 0)
+  {
+    if (_depth > 64)
+      return false;
+    SkipWs();
+    if (p >= end)
+      return false;
+    const char c = *p;
+    if (c == '{')
+    {
+      ++p;
+      _out.kind = MiniJson::Kind::Obj;
+      SkipWs();
+      if (p < end && *p == '}')
+      {
+        ++p;
+        return true;
+      }
+      while (p < end)
+      {
+        SkipWs();
+        std::string key;
+        if (!ParseStr(key))
+          return false;
+        SkipWs();
+        if (p >= end || *p != ':')
+          return false;
+        ++p;
+        MiniJson val;
+        if (!ParseVal(val, _depth + 1))
+          return false;
+        _out.obj.emplace(std::move(key), std::move(val));
+        SkipWs();
+        if (p < end && *p == ',')
+        {
+          ++p;
+          continue;
+        }
+        if (p < end && *p == '}')
+        {
+          ++p;
+          return true;
+        }
+        return false;
+      }
+      return false;
+    }
+    if (c == '[')
+    {
+      ++p;
+      _out.kind = MiniJson::Kind::Arr;
+      SkipWs();
+      if (p < end && *p == ']')
+      {
+        ++p;
+        return true;
+      }
+      while (p < end)
+      {
+        MiniJson val;
+        if (!ParseVal(val, _depth + 1))
+          return false;
+        _out.arr.push_back(std::move(val));
+        SkipWs();
+        if (p < end && *p == ',')
+        {
+          ++p;
+          continue;
+        }
+        if (p < end && *p == ']')
+        {
+          ++p;
+          return true;
+        }
+        return false;
+      }
+      return false;
+    }
+    if (c == '"')
+    {
+      _out.kind = MiniJson::Kind::Str;
+      return ParseStr(_out.str);
+    }
+    if (c == 't' && end - p >= 4 && std::memcmp(p, "true", 4) == 0)
+    {
+      p += 4;
+      _out.kind = MiniJson::Kind::Bool;
+      return true;
+    }
+    if (c == 'f' && end - p >= 5 && std::memcmp(p, "false", 5) == 0)
+    {
+      p += 5;
+      _out.kind = MiniJson::Kind::Bool;
+      return true;
+    }
+    if (c == 'n' && end - p >= 4 && std::memcmp(p, "null", 4) == 0)
+    {
+      p += 4;
+      _out.kind = MiniJson::Kind::Null;
+      return true;
+    }
+    if (c == '-' || (c >= '0' && c <= '9'))
+    {
+      char *np = nullptr;
+      _out.num = std::strtod(p, &np);
+      if (np == p)
+        return false;
+      p = np;
+      _out.kind = MiniJson::Kind::Num;
+      return true;
+    }
+    return false;
+  }
+};
+
+void CollectGltfNormalOnlyBlobKeys(
+    const std::vector<uint8_t> &_gltfBytes,
+    const std::unordered_map<std::string, std::vector<uint8_t>> &_externalFiles,
+    std::unordered_set<uint64_t> &_outKeys)
+{
+  _outKeys.clear();
+  if (_gltfBytes.size() < 4u)
+    return;
+
+  const char *jsonPtr = nullptr;
+  size_t jsonLen = 0u;
+  const uint8_t *binPtr = nullptr;
+  size_t binLen = 0u;
+
+  if (_gltfBytes.size() >= 20u &&
+      std::memcmp(_gltfBytes.data(), "glTF", 4) == 0)
+  {
+    auto rd32 = [&](size_t off) -> uint32_t {
+      uint32_t v = 0;
+      std::memcpy(&v, _gltfBytes.data() + off, 4);
+      return v;
+    };
+    const uint32_t jLen = rd32(12);
+    const uint32_t jType = rd32(16);
+    if (jType != 0x4E4F534Au || 20u + jLen > _gltfBytes.size())
+      return;
+    jsonPtr = reinterpret_cast<const char *>(_gltfBytes.data() + 20u);
+    jsonLen = jLen;
+    const size_t binOff = 20u + jLen;
+    if (binOff + 8u <= _gltfBytes.size())
+    {
+      const uint32_t bLen = rd32(binOff);
+      const uint32_t bType = rd32(binOff + 4u);
+      if (bType == 0x004E4942u && binOff + 8u + bLen <= _gltfBytes.size())
+      {
+        binPtr = _gltfBytes.data() + binOff + 8u;
+        binLen = bLen;
+      }
+    }
+  }
+  else
+  {
+    jsonPtr = reinterpret_cast<const char *>(_gltfBytes.data());
+    jsonLen = _gltfBytes.size();
+  }
+
+  MiniJson root;
+  MiniJsonParser parser{jsonPtr, jsonPtr + jsonLen};
+  if (!parser.ParseVal(root) || root.kind != MiniJson::Kind::Obj)
+    return;
+
+  const auto *mats = root.Get("materials");
+  const auto *texs = root.Get("textures");
+  const auto *imgs = root.Get("images");
+  if (!mats || !texs || !imgs || mats->kind != MiniJson::Kind::Arr ||
+      texs->kind != MiniJson::Kind::Arr || imgs->kind != MiniJson::Kind::Arr)
+  {
+    return;
+  }
+  const auto *bvs = root.Get("bufferViews");
+
+  auto texToImg = [&](int _tIdx) -> int {
+    if (_tIdx < 0 || static_cast<size_t>(_tIdx) >= texs->arr.size())
+      return -1;
+    const auto *src = texs->arr[static_cast<size_t>(_tIdx)].Get("source");
+    return src ? src->AsInt(-1) : -1;
+  };
+
+  std::unordered_set<int> normalImgs;
+  std::unordered_set<int> otherLinearImgs;
+  for (const auto &m : mats->arr)
+  {
+    if (const auto *nt = m.Get("normalTexture"))
+    {
+      if (const auto *idx = nt->Get("index"))
+      {
+        const int s = texToImg(idx->AsInt(-1));
+        if (s >= 0)
+          normalImgs.insert(s);
+      }
+    }
+    if (const auto *pbr = m.Get("pbrMetallicRoughness"))
+    {
+      if (const auto *mr = pbr->Get("metallicRoughnessTexture"))
+      {
+        if (const auto *idx = mr->Get("index"))
+        {
+          const int s = texToImg(idx->AsInt(-1));
+          if (s >= 0)
+            otherLinearImgs.insert(s);
+        }
+      }
+    }
+    if (const auto *occ = m.Get("occlusionTexture"))
+    {
+      if (const auto *idx = occ->Get("index"))
+      {
+        const int s = texToImg(idx->AsInt(-1));
+        if (s >= 0)
+          otherLinearImgs.insert(s);
+      }
+    }
+    if (const auto *exts = m.Get("extensions");
+        exts && exts->kind == MiniJson::Kind::Obj)
+    {
+      for (const auto &[ek, ev] : exts->obj)
+      {
+        if (ev.kind != MiniJson::Kind::Obj)
+          continue;
+        for (const auto &[fk, fv] : ev.obj)
+        {
+          if (const auto *idx = fv.Get("index"))
+          {
+            const int s = texToImg(idx->AsInt(-1));
+            if (s >= 0)
+              otherLinearImgs.insert(s);
+          }
+        }
+      }
+    }
+  }
+
+  for (const int imgIdx : normalImgs)
+  {
+    if (otherLinearImgs.count(imgIdx) > 0)
+      continue;
+    if (imgIdx < 0 || static_cast<size_t>(imgIdx) >= imgs->arr.size())
+      continue;
+    const auto &im = imgs->arr[static_cast<size_t>(imgIdx)];
+    if (const auto *bvVal = im.Get("bufferView");
+        bvVal && binPtr && bvs && bvs->kind == MiniJson::Kind::Arr)
+    {
+      const int bvIdx = bvVal->AsInt(-1);
+      if (bvIdx >= 0 && static_cast<size_t>(bvIdx) < bvs->arr.size())
+      {
+        const auto &bv = bvs->arr[static_cast<size_t>(bvIdx)];
+        const size_t off =
+            bv.Get("byteOffset")
+                ? static_cast<size_t>(std::max(0, bv.Get("byteOffset")->AsInt(0)))
+                : 0u;
+        const size_t len =
+            bv.Get("byteLength")
+                ? static_cast<size_t>(std::max(0, bv.Get("byteLength")->AsInt(0)))
+                : 0u;
+        if (len > 0u && off + len <= binLen)
+          _outKeys.insert(HashImageBlob(binPtr + off, len));
+      }
+    }
+    else if (const auto *uriVal = im.Get("uri");
+             uriVal && uriVal->kind == MiniJson::Kind::Str)
+    {
+      auto it = _externalFiles.find(uriVal->str);
+      if (it != _externalFiles.end() && !it->second.empty())
+        _outKeys.insert(HashImageBlob(it->second.data(), it->second.size()));
+    }
+  }
+}
+
+/// \brief Wraps Filament's STB TextureProvider to sanitize malformed glTF
+/// normalTexture images (e.g. grayscale diffuse/bump photos exported directly
+/// as normalTexture by Blender, where blue < 128 flips tangent-space normals
+/// inside-out and causes pure-black patches in Filament's PBR shader).
+class NormalSanitizingTextureProvider final
+    : public filament::gltfio::TextureProvider
+{
+public:
+  NormalSanitizingTextureProvider(
+      filament::Engine *_engine,
+      filament::gltfio::TextureProvider *_inner,
+      const std::unordered_set<uint64_t> *_normalKeys)
+    : engine_(_engine), inner_(_inner), normalKeys_(_normalKeys)
+  {
+  }
+
+  ~NormalSanitizingTextureProvider() override
+  {
+    delete this->inner_;
+  }
+
+  Texture *pushTexture(
+      const uint8_t *_data, size_t _byteCount, const char *_mimeType,
+      TextureFlags _flags) override
+  {
+    const bool isLinear =
+        (static_cast<uint64_t>(_flags) &
+         static_cast<uint64_t>(TextureFlags::sRGB)) == 0u;
+    if (isLinear && _data && _byteCount > 16u && this->normalKeys_ &&
+        !this->normalKeys_->empty() &&
+        this->normalKeys_->count(HashImageBlob(_data, _byteCount)) > 0u)
+    {
+      int w = 0, h = 0, comp = 0;
+      unsigned char *px = stbi_load_from_memory(
+          _data, static_cast<int>(_byteCount), &w, &h, &comp, 4);
+      if (px && w > 0 && h > 0)
+      {
+        const size_t total = static_cast<size_t>(w) * static_cast<size_t>(h);
+        const size_t stride = std::max<size_t>(1u, total / 2048u);
+        size_t samples = 0u;
+        size_t badBlue = 0u;
+        for (size_t i = 0; i < total; i += stride)
+        {
+          if (px[i * 4u + 2u] < 128u)
+            ++badBlue;
+          ++samples;
+        }
+
+        if (samples > 0u && badBlue * 100u >= samples * 15u)
+        {
+          // Convert height/albedo luminance into a valid Sobel tangent-space
+          // normal map (guaranteed +Z outward normal, B >= 191 everywhere).
+          auto *normRgba = new uint8_t[total * 4u];
+          auto lumAt = [&](int _x, int _y) -> float {
+            const int cx = (_x + w) % w;
+            const int cy = (_y + h) % h;
+            const size_t idx =
+                (static_cast<size_t>(cy) * static_cast<size_t>(w) +
+                 static_cast<size_t>(cx)) *
+                4u;
+            return (0.299f * px[idx] + 0.587f * px[idx + 1u] +
+                    0.114f * px[idx + 2u]) /
+                   255.0f;
+          };
+          constexpr float kBumpStrength = 1.4f;
+          for (int y = 0; y < h; ++y)
+          {
+            for (int x = 0; x < w; ++x)
+            {
+              const float dx = (lumAt(x + 1, y) - lumAt(x - 1, y)) * kBumpStrength;
+              const float dy = (lumAt(x, y + 1) - lumAt(x, y - 1)) * kBumpStrength;
+              const float nx = -dx;
+              const float ny = -dy;
+              const float nz = 1.0f;
+              const float invL = 1.0f / std::sqrt(nx * nx + ny * ny + nz * nz);
+              const size_t idx =
+                  (static_cast<size_t>(y) * static_cast<size_t>(w) +
+                   static_cast<size_t>(x)) *
+                  4u;
+              normRgba[idx + 0u] = static_cast<uint8_t>(
+                  std::clamp((nx * invL * 0.5f + 0.5f) * 255.0f, 0.0f, 255.0f));
+              normRgba[idx + 1u] = static_cast<uint8_t>(
+                  std::clamp((ny * invL * 0.5f + 0.5f) * 255.0f, 0.0f, 255.0f));
+              normRgba[idx + 2u] = static_cast<uint8_t>(
+                  std::clamp((nz * invL * 0.5f + 0.5f) * 255.0f, 191.0f, 255.0f));
+              normRgba[idx + 3u] = 255u;
+            }
+          }
+          stbi_image_free(px);
+
+          filament::Texture *tex =
+              filament::Texture::Builder()
+                  .width(static_cast<uint32_t>(w))
+                  .height(static_cast<uint32_t>(h))
+                  .levels(0xff)
+                  .sampler(filament::Texture::Sampler::SAMPLER_2D)
+                  .format(filament::Texture::InternalFormat::RGBA8)
+                  .usage(filament::Texture::Usage::DEFAULT |
+                         filament::Texture::Usage::GEN_MIPMAPPABLE)
+                  .build(*this->engine_);
+          tex->setImage(
+              *this->engine_, 0,
+              filament::Texture::PixelBufferDescriptor(
+                  normRgba, total * 4u, filament::Texture::Format::RGBA,
+                  filament::Texture::Type::UBYTE, &FreeArrayBuffer<uint8_t>));
+          tex->generateMipmaps(*this->engine_);
+
+          this->localReady_.push_back(tex);
+          ++this->localPushed_;
+          ++this->localDecoded_;
+          this->lastPushLocal_ = true;
+          return tex;
+        }
+        stbi_image_free(px);
+      }
+      else if (px)
+      {
+        stbi_image_free(px);
+      }
+    }
+
+    this->lastPushLocal_ = false;
+    return this->inner_->pushTexture(_data, _byteCount, _mimeType, _flags);
+  }
+
+  Texture *popTexture() override
+  {
+    if (!this->localReady_.empty())
+    {
+      Texture *t = this->localReady_.front();
+      this->localReady_.pop_front();
+      ++this->localPopped_;
+      this->lastPopLocal_ = true;
+      return t;
+    }
+    this->lastPopLocal_ = false;
+    return this->inner_->popTexture();
+  }
+
+  void updateQueue() override { this->inner_->updateQueue(); }
+
+  const char *getPushMessage() const override
+  {
+    return this->lastPushLocal_ ? nullptr : this->inner_->getPushMessage();
+  }
+
+  const char *getPopMessage() const override
+  {
+    return this->lastPopLocal_ ? nullptr : this->inner_->getPopMessage();
+  }
+
+  void waitForCompletion() override { this->inner_->waitForCompletion(); }
+  void cancelDecoding() override { this->inner_->cancelDecoding(); }
+
+  size_t getPushedCount() const override
+  {
+    return this->inner_->getPushedCount() + this->localPushed_;
+  }
+  size_t getPoppedCount() const override
+  {
+    return this->inner_->getPoppedCount() + this->localPopped_;
+  }
+  size_t getDecodedCount() const override
+  {
+    return this->inner_->getDecodedCount() + this->localDecoded_;
+  }
+
+private:
+  filament::Engine *engine_{nullptr};
+  filament::gltfio::TextureProvider *inner_{nullptr};
+  const std::unordered_set<uint64_t> *normalKeys_{nullptr};
+  std::deque<Texture *> localReady_;
+  size_t localPushed_{0u};
+  size_t localPopped_{0u};
+  size_t localDecoded_{0u};
+  bool lastPushLocal_{false};
+  bool lastPopLocal_{false};
+};
+}  // namespace
+
+void FilamentSceneEngine::InitGltfLoader()
+{
+  if (this->gltfAssetLoader_ || !this->engine_)
+    return;
+
+  this->gltfMaterials_ = new HybridMaterialProvider(this->engine_);
+  this->gltfNames_ =
+      new ::utils::NameComponentManager(::utils::EntityManager::get());
+
+  filament::gltfio::AssetConfiguration cfg{};
+  cfg.engine = this->engine_;
+  cfg.materials = this->gltfMaterials_;
+  cfg.names = this->gltfNames_;
+  this->gltfAssetLoader_ = filament::gltfio::AssetLoader::create(cfg);
+
+  if (auto *rawStb = filament::gltfio::createStbProvider(this->engine_))
+  {
+    this->gltfStbProvider_ = new NormalSanitizingTextureProvider(
+        this->engine_, rawStb, &this->gltfNormalBlobKeys_);
+  }
+  this->gltfKtx2Provider_ = filament::gltfio::createKtx2Provider(this->engine_);
+  if (filament::gltfio::isWebpSupported())
+    this->gltfWebpProvider_ = filament::gltfio::createWebpProvider(this->engine_);
+
+  filament::gltfio::ResourceConfiguration rcfg{};
+  rcfg.engine = this->engine_;
+  rcfg.normalizeSkinningWeights = true;
+  this->gltfResourceLoader_ = new filament::gltfio::ResourceLoader(rcfg);
+  if (this->gltfStbProvider_)
+  {
+    this->gltfResourceLoader_->addTextureProvider("image/png", this->gltfStbProvider_);
+    this->gltfResourceLoader_->addTextureProvider("image/jpeg", this->gltfStbProvider_);
+  }
+  if (this->gltfKtx2Provider_)
+    this->gltfResourceLoader_->addTextureProvider("image/ktx2", this->gltfKtx2Provider_);
+  if (this->gltfWebpProvider_)
+    this->gltfResourceLoader_->addTextureProvider("image/webp", this->gltfWebpProvider_);
+}
+
+void FilamentSceneEngine::DestroyGltfLoader()
+{
+  if (!this->engine_)
+    return;
+  if (this->gltfAssetLoader_)
+  {
+    for (auto &[path, entry] : this->gltfCache_)
+    {
+      if (entry.asset)
+      {
+        if (this->scene_)
+        {
+          this->scene_->removeEntities(
+              entry.asset->getRenderableEntities(),
+              entry.asset->getRenderableEntityCount());
+        }
+        this->gltfAssetLoader_->destroyAsset(entry.asset);
+      }
+    }
+  }
+  this->gltfCache_.clear();
+
+  delete this->gltfResourceLoader_;
+  this->gltfResourceLoader_ = nullptr;
+  delete this->gltfStbProvider_;
+  this->gltfStbProvider_ = nullptr;
+  delete this->gltfKtx2Provider_;
+  this->gltfKtx2Provider_ = nullptr;
+  delete this->gltfWebpProvider_;
+  this->gltfWebpProvider_ = nullptr;
+  if (this->gltfAssetLoader_)
+    filament::gltfio::AssetLoader::destroy(&this->gltfAssetLoader_);
+  if (this->gltfMaterials_)
+  {
+    this->gltfMaterials_->destroyMaterials();
+    delete this->gltfMaterials_;
+    this->gltfMaterials_ = nullptr;
+  }
+  delete this->gltfNames_;
+  this->gltfNames_ = nullptr;
+}
+
+// ===========================================================================
+// Quality Tiers, ColorGrading & Live Settings
+// ===========================================================================
+
+void FilamentSceneEngine::RebuildColorGrading()
+{
+  if (!this->engine_)
+    return;
+  filament::ColorGrading *old = this->colorGrading_;
+
+  const bool useAgx = (this->quality_.enabledFeatures & proto::kFeatureAgx) != 0u;
+  std::unique_ptr<filament::ToneMapper> tm;
+  if (useAgx)
+  {
+    const auto look = (this->quality_.tier >= proto::QualityTier::High)
+                          ? filament::AgxToneMapper::AgxLook::PUNCHY
+                          : filament::AgxToneMapper::AgxLook::NONE;
+    tm = std::make_unique<filament::AgxToneMapper>(look);
+  }
+  else
+  {
+    tm = std::make_unique<filament::PBRNeutralToneMapper>();
+  }
+
+  filament::ColorGrading::Builder b;
+  b.toneMapper(tm.get());
+  if (this->quality_.tier == proto::QualityTier::Ultra)
+  {
+    b.quality(filament::ColorGrading::QualityLevel::ULTRA);
+    b.gamutMapping(true);
+  }
+  else if (this->quality_.tier == proto::QualityTier::High)
+  {
+    b.quality(filament::ColorGrading::QualityLevel::HIGH);
+    b.gamutMapping(true);
+  }
+  else
+  {
+    b.quality(filament::ColorGrading::QualityLevel::MEDIUM);
+  }
+
+  this->colorGrading_ = b.build(*this->engine_);
+  for (auto *cv : this->viewportViews_)
+  {
+    if (cv && cv->view)
+      cv->view->setColorGrading(this->colorGrading_);
+  }
+  if (old)
+    this->engine_->destroy(old);
+}
+
+void FilamentSceneEngine::SetQualityTier(proto::QualityTier _tier)
+{
+  this->quality_.tier = _tier;
+  this->quality_.enabledFeatures = FeaturesForTier(_tier);
+  this->RebuildColorGrading();
+  this->UpdateShadowSettingsForAllLights();
+  this->RebuildIblAndSkybox();
+  for (auto *cv : this->viewportViews_)
+  {
+    if (cv)
+      this->ApplyViewportQualityToView(*cv);
+  }
+}
+
+void FilamentSceneEngine::ApplyFeatureMask(uint32_t _mask, uint32_t _values)
+{
+  const uint32_t validMask = _mask & this->quality_.supportedFeatures;
+  const uint32_t prev = this->quality_.enabledFeatures;
+  this->quality_.enabledFeatures = (prev & ~validMask) | (_values & validMask);
+
+  if ((validMask & proto::kFeatureAgx) != 0u)
+    this->RebuildColorGrading();
+  if ((validMask & proto::kFeatureIbl) != 0u)
+    this->RebuildIblAndSkybox();
+  if ((validMask & proto::kFeatureShadows) != 0u)
+    this->UpdateShadowSettingsForAllLights();
+
+  for (auto *cv : this->viewportViews_)
+  {
+    if (cv)
+      this->ApplyViewportQualityToView(*cv);
+  }
+}
+
+void FilamentSceneEngine::SetExposureEv(float _ev100)
+{
+  this->quality_.exposureEv = std::clamp(_ev100, 0.0f, 20.0f);
+  for (auto *cv : this->viewportViews_)
+  {
+    if (cv && cv->camera)
+      this->ApplyExposureToCamera(cv->camera, this->quality_.exposureEv);
+  }
+}
+
+void FilamentSceneEngine::SetIblIntensityLux(float _lux)
+{
+  this->quality_.iblIntensityLux = std::max(0.0f, _lux);
+  this->opts_.hasIblIntensityOverride = true;
+  if (this->iblLight_)
+    this->iblLight_->setIntensity(this->quality_.iblIntensityLux);
+}
+
+void FilamentSceneEngine::ResetQualityDefaults()
+{
+  this->quality_ = this->defaultQuality_;
+  this->RebuildColorGrading();
+  this->UpdateShadowSettingsForAllLights();
+  this->RebuildIblAndSkybox();
+  for (auto *cv : this->viewportViews_)
+  {
+    if (cv)
+    {
+      this->ApplyViewportQualityToView(*cv);
+      if (cv->camera)
+        this->ApplyExposureToCamera(cv->camera, this->quality_.exposureEv);
+    }
+  }
+}
+
+void FilamentSceneEngine::ApplyExposureToCamera(
+    filament::Camera *_cam, float _ev100) const
+{
+  if (!_cam)
+    return;
+  // EV100 = log2((N^2 / t) * 100 / S). With N=4.0, S=100.0 -> t = 16 / 2^EV100.
+  const float clampedEv = std::clamp(_ev100, 0.0f, 20.0f);
+  const float shutter = 16.0f / std::pow(2.0f, clampedEv);
+  _cam->setExposure(4.0f, std::clamp(shutter, 1.0f / 25000.0f, 60.0f), 100.0f);
+}
+
+void FilamentSceneEngine::ApplyViewportQualityToView(FilamentCameraView &_cv)
+{
+  if (!_cv.view || !_cv.isViewport)
+    return;
+
+  using namespace filament;
+  const auto tier = this->quality_.tier;
+  const uint32_t feat = this->quality_.enabledFeatures;
+
+  View::RenderQuality rq;
+  rq.hdrColorBuffer = (tier >= proto::QualityTier::Medium)
+                          ? View::QualityLevel::HIGH
+                          : View::QualityLevel::MEDIUM;
+  _cv.view->setRenderQuality(rq);
+  _cv.view->setColorGrading(this->colorGrading_);
+  _cv.view->setPostProcessingEnabled(true);
+  _cv.view->setDithering(View::Dithering::TEMPORAL);
+
+  const bool shadowsOn = (feat & proto::kFeatureShadows) != 0u;
+  _cv.view->setShadowingEnabled(shadowsOn);
+  if (shadowsOn)
+  {
+    if (tier >= proto::QualityTier::High)
+    {
+      _cv.view->setShadowType(View::ShadowType::PCSS);
+      View::VsmShadowOptions vsm;
+      vsm.highPrecision = (tier == proto::QualityTier::Ultra);
+      vsm.msaaSamples = (tier == proto::QualityTier::Ultra) ? 4u : 2u;
+      vsm.anisotropy = (tier == proto::QualityTier::Ultra) ? 2u : 1u;
+      vsm.mipmapping = (tier == proto::QualityTier::Ultra);
+      vsm.lightBleedReduction = 0.28f;
+      _cv.view->setVsmShadowOptions(vsm);
+
+      View::SoftShadowOptions soft;
+      soft.penumbraScale = 1.15f;
+      soft.penumbraRatioScale = 1.0f;
+      soft.maxPenumbraRatio = (tier == proto::QualityTier::Ultra) ? 5.0f : 4.0f;
+      soft.maxSearchRadius = (tier == proto::QualityTier::Ultra) ? 0.30f : 0.25f;
+      _cv.view->setSoftShadowOptions(soft);
+    }
+    else
+    {
+      _cv.view->setShadowType(View::ShadowType::PCF);
+    }
+  }
+
+  // Guard band adds +256 px on every edge (>2.3x pixel count); keep disabled
+  // for crisp 60+ FPS viewport throughput without edge-bleed penalty.
+  View::GuardBandOptions gb;
+  gb.enabled = false;
+  _cv.view->setGuardBandOptions(gb);
+
+  // GTAO + SSCT (half-res GTAO + HIGH bilateral upsampling + TAA matches
+  // Filament's recommended desktop quality at 4x lower AO fill-rate)
+  View::AmbientOcclusionOptions ao;
+  const bool ssaoOn = (feat & proto::kFeatureSsao) != 0u;
+  const bool giOn = (feat & proto::kFeatureGi) != 0u;
+  ao.enabled = ssaoOn;
+  ao.aoType = View::AmbientOcclusionOptions::AmbientOcclusionType::GTAO;
+  if (ssaoOn)
+  {
+    if (tier == proto::QualityTier::Ultra)
+    {
+      ao.resolution = 0.5f;
+      ao.radius = 1.05f;
+      ao.intensity = 1.15f;
+      ao.power = 1.15f;
+      ao.quality = View::QualityLevel::HIGH;
+      ao.lowPassFilter = View::QualityLevel::HIGH;
+      ao.upsampling = View::QualityLevel::HIGH;
+      ao.bentNormals = false;
+      ao.gtao.sampleSliceCount = 6u;
+      ao.gtao.sampleStepsPerSlice = 4u;
+      ao.ssct.enabled = giOn;
+      ao.ssct.intensity = 0.40f;
+      ao.ssct.shadowDistance = 0.45f;
+      ao.ssct.contactDistanceMax = 0.9f;
+      // SSCT lightDirection is in Filament view space (-Y = downward)
+      ao.ssct.lightDirection = {0.0f, -1.0f, 0.0f};
+      ao.ssct.sampleCount = 6u;
+      ao.ssct.rayCount = 1u;
+    }
+    else if (tier == proto::QualityTier::High)
+    {
+      ao.resolution = 0.5f;
+      ao.radius = 0.95f;
+      ao.intensity = 1.1f;
+      ao.power = 1.15f;
+      ao.quality = View::QualityLevel::HIGH;
+      ao.lowPassFilter = View::QualityLevel::HIGH;
+      ao.upsampling = View::QualityLevel::HIGH;
+      ao.bentNormals = false;
+      ao.gtao.sampleSliceCount = 4u;
+      ao.gtao.sampleStepsPerSlice = 3u;
+      ao.ssct.enabled = giOn;
+      ao.ssct.intensity = 0.35f;
+      ao.ssct.shadowDistance = 0.40f;
+      ao.ssct.contactDistanceMax = 0.85f;
+      ao.ssct.lightDirection = {0.0f, -1.0f, 0.0f};
+      ao.ssct.sampleCount = 4u;
+      ao.ssct.rayCount = 1u;
+    }
+    else
+    {
+      ao.resolution = 0.5f;
+      ao.radius = 0.75f;
+      ao.intensity = 1.0f;
+      ao.power = 1.0f;
+      ao.quality = View::QualityLevel::MEDIUM;
+      ao.lowPassFilter = View::QualityLevel::HIGH;
+      ao.upsampling = View::QualityLevel::MEDIUM;
+      ao.bentNormals = false;
+    }
+  }
+  _cv.view->setAmbientOcclusionOptions(ao);
+
+  // SSR disabled by default to avoid glossy floor grazing dithering (matches
+  // robotics_render_comparison/run_scene.py GZ_FILAMENT_SSR=0).
+  View::ScreenSpaceReflectionsOptions ssr;
+  ssr.enabled = false;
+  _cv.view->setScreenSpaceReflectionsOptions(ssr);
+
+  // Bloom
+  View::BloomOptions bloom;
+  const bool bloomOn = (feat & proto::kFeatureBloom) != 0u;
+  if (bloomOn)
+  {
+    bloom.enabled = true;
+    bloom.threshold = true;
+    bloom.blendMode = View::BloomOptions::BlendMode::ADD;
+    bloom.strength = (tier == proto::QualityTier::Ultra) ? 0.10f : 0.07f;
+    bloom.levels = (tier == proto::QualityTier::Ultra) ? 6u : 5u;
+    bloom.resolution = (tier >= proto::QualityTier::High) ? 384u : 256u;
+    bloom.quality = (tier == proto::QualityTier::Ultra)
+                        ? View::QualityLevel::HIGH
+                        : View::QualityLevel::MEDIUM;
+  }
+  _cv.view->setBloomOptions(bloom);
+
+  // MSAA + TAA + FXAA: when TAA is active (High/Ultra), cap hardware MSAA at
+  // 2x without customResolve to avoid paying 4x MSAA bandwidth on top of Halton
+  // TAA while still keeping the live MSAA toggle functional.
+  const bool taaOn = ssaoOn && (tier >= proto::QualityTier::High);
+  const bool msaaOn = (feat & proto::kFeatureMsaa) != 0u;
+  View::MultiSampleAntiAliasingOptions msaa;
+  msaa.enabled = msaaOn;
+  msaa.sampleCount = msaaOn ? (taaOn ? 2u : 4u) : 1u;
+  msaa.customResolve = false;
+  _cv.view->setMultiSampleAntiAliasingOptions(msaa);
+  View::TemporalAntiAliasingOptions taa;
+  if (taaOn)
+  {
+    taa.enabled = true;
+    taa.feedback = 0.12f;
+    taa.lodBias = -0.5f;
+    taa.sharpness = (tier == proto::QualityTier::Ultra) ? 0.14f : 0.08f;
+    taa.useYCoCg = true;
+    taa.hdr = true;
+    taa.boxType = View::TemporalAntiAliasingOptions::BoxType::AABB_VARIANCE;
+    taa.boxClipping = View::TemporalAntiAliasingOptions::BoxClipping::ACCURATE;
+    taa.jitterPattern =
+        (tier == proto::QualityTier::Ultra)
+            ? View::TemporalAntiAliasingOptions::JitterPattern::HALTON_23_X16
+            : View::TemporalAntiAliasingOptions::JitterPattern::HALTON_23_X8;
+    taa.preventFlickering = true;
+    taa.depthDisocclusion = true;
+    taa.motionAdaptiveHistory = true;
+  }
+  _cv.view->setTemporalAntiAliasingOptions(taa);
+
+  _cv.view->setAntiAliasing((msaaOn || taaOn) ? View::AntiAliasing::NONE
+                                              : View::AntiAliasing::FXAA);
+
+  // X-ray overlay channel depth clear (channel 6 renders depth_check_enabled=false)
+  _cv.view->setChannelDepthClearEnabled(6u, this->xrayVisualCount_ > 0);
+}
+
+// ===========================================================================
+// Environment, IBL & Skybox
+// ===========================================================================
+
+void FilamentSceneEngine::SetAmbientColor(float _r, float _g, float _b)
+{
+  const bool changed =
+      std::abs(this->ambientColor_[0] - _r) > 1e-4f ||
+      std::abs(this->ambientColor_[1] - _g) > 1e-4f ||
+      std::abs(this->ambientColor_[2] - _b) > 1e-4f;
+  this->ambientColor_[0] = _r;
+  this->ambientColor_[1] = _g;
+  this->ambientColor_[2] = _b;
+  if (changed)
+    this->RebuildIblAndSkybox();
+}
+
+void FilamentSceneEngine::SetBackgroundColor(
+    float _r, float _g, float _b, float _a)
+{
+  this->bgColor_[0] = _r;
+  this->bgColor_[1] = _g;
+  this->bgColor_[2] = _b;
+  this->bgColor_[3] = _a;
+  if (this->colorSkybox_)
+  {
+    this->colorSkybox_->setColor({_r, _g, _b, 1.0f});
+  }
+}
+
+void FilamentSceneEngine::SetSkyEnabled(bool _enabled)
+{
+  this->skyEnabled_ = _enabled;
+  if (!this->scene_)
+    return;
+  if (this->skyEnabled_ && this->hdrSkybox_ &&
+      (this->quality_.enabledFeatures & proto::kFeatureIbl) != 0u)
+  {
+    this->scene_->setSkybox(this->hdrSkybox_);
+  }
+  else
+  {
+    this->scene_->setSkybox(this->colorSkybox_);
+  }
+}
+
+bool FilamentSceneEngine::LoadEnvironmentHdr(
+    const std::string &_path, bool _forceReload)
+{
+  if (!this->engine_ || _path.empty())
+    return false;
+  if (!_forceReload && this->hasHdrSource_ && this->loadedHdrPath_ == _path)
+    return true;
+
+  uint32_t eqW = 0, eqH = 0;
+  std::vector<float> eqRgba;
+  bool loaded = false;
+
+  if (IsHdrFile(_path))
+  {
+    loaded = LoadRadianceHdr(_path, eqW, eqH, eqRgba);
+  }
+  else
+  {
+    // Fallback for LDR equirectangular images (.png / .jpg)
+    gz::common::Image img;
+    if (img.Load(_path) == 0 && img.Width() > 0 && img.Height() > 0)
+    {
+      eqW = img.Width();
+      eqH = img.Height();
+      const auto rgba = img.RGBAData();
+      if (rgba.size() == static_cast<size_t>(eqW) * eqH * 4u)
+      {
+        eqRgba.resize(rgba.size());
+        for (size_t i = 0; i < rgba.size(); i += 4u)
+        {
+          // sRGB -> linear approximation
+          eqRgba[i + 0] = std::pow(rgba[i + 0] / 255.0f, 2.2f);
+          eqRgba[i + 1] = std::pow(rgba[i + 1] / 255.0f, 2.2f);
+          eqRgba[i + 2] = std::pow(rgba[i + 2] / 255.0f, 2.2f);
+          eqRgba[i + 3] = 1.0f;
+        }
+        loaded = true;
+      }
+    }
+  }
+
+  if (!loaded)
+    return false;
+
+  const uint32_t cubeSize =
+      (this->quality_.tier >= proto::QualityTier::High) ? 512u : 256u;
+  std::vector<float> faces;
+  EquirectToZUpCube(eqRgba, eqW, eqH, cubeSize, faces);
+  ComputeIrradianceShFloat(faces, cubeSize, this->iblSh_);
+
+  if (this->scene_)
+  {
+    this->scene_->setIndirectLight(nullptr);
+    this->scene_->setSkybox(this->colorSkybox_);
+  }
+  if (this->iblLight_) { this->engine_->destroy(this->iblLight_); this->iblLight_ = nullptr; }
+  if (this->hdrSkybox_) { this->engine_->destroy(this->hdrSkybox_); this->hdrSkybox_ = nullptr; }
+  if (this->iblReflectionsTex_) { this->engine_->destroy(this->iblReflectionsTex_); this->iblReflectionsTex_ = nullptr; }
+  if (this->iblIrradianceTex_) { this->engine_->destroy(this->iblIrradianceTex_); this->iblIrradianceTex_ = nullptr; }
+  if (this->envCubeTex_) { this->engine_->destroy(this->envCubeTex_); this->envCubeTex_ = nullptr; }
+
+  uint8_t levels = 1u;
+  while ((cubeSize >> levels) > 0u)
+    ++levels;
+  this->envCubeTex_ = filament::Texture::Builder()
+                          .width(cubeSize)
+                          .height(cubeSize)
+                          .levels(levels)
+                          .sampler(filament::Texture::Sampler::SAMPLER_CUBEMAP)
+                          .format(filament::Texture::InternalFormat::RGBA16F)
+                          .usage(filament::Texture::Usage::DEFAULT |
+                                 filament::Texture::Usage::GEN_MIPMAPPABLE)
+                          .build(*this->engine_);
+  auto *buf = new float[faces.size()];
+  std::memcpy(buf, faces.data(), faces.size() * sizeof(float));
+  this->envCubeTex_->setImage(
+      *this->engine_, 0, 0, 0, 0, cubeSize, cubeSize, 6,
+      filament::Texture::PixelBufferDescriptor(
+          buf, faces.size() * sizeof(float), filament::Texture::Format::RGBA,
+          filament::Texture::Type::FLOAT, &FreeArrayBuffer<float>));
+  this->envCubeTex_->generateMipmaps(*this->engine_);
+
+  {
+    IBLPrefilterContext ctx(*this->engine_);
+    IBLPrefilterContext::SpecularFilter::Config cfg;
+    cfg.sampleCount =
+        (this->quality_.tier >= proto::QualityTier::High) ? 1024u : 512u;
+    cfg.levelCount = 6u;
+    IBLPrefilterContext::SpecularFilter filter(ctx, cfg);
+    IBLPrefilterContext::SpecularFilter::Options opt;
+    opt.generateMipmap = false;
+    this->iblReflectionsTex_ = filter(opt, this->envCubeTex_);
+
+    IBLPrefilterContext::IrradianceFilter::Config irrCfg;
+    irrCfg.sampleCount = 1024u;
+    IBLPrefilterContext::IrradianceFilter irrFilter(ctx, irrCfg);
+    IBLPrefilterContext::IrradianceFilter::Options irrOpt;
+    irrOpt.generateMipmap = false;
+    this->iblIrradianceTex_ = irrFilter(irrOpt, this->envCubeTex_);
+  }
+  this->engine_->flushAndWait();
+
+  this->loadedHdrPath_ = _path;
+  this->hasHdrSource_ = true;
+
+  this->hdrSkybox_ = filament::Skybox::Builder()
+                         .environment(this->envCubeTex_)
+                         .intensity(this->quality_.iblIntensityLux)
+                         .build(*this->engine_);
+  this->hdrSkybox_->setLayerMask(0xff, kSkyLayer);
+
+  this->RebuildIblAndSkybox();
+
+  if (this->opts_.verbose)
+  {
+    std::cerr << "[gz_remote_filament_server] Prefiltered HDRI IBL+Skybox: '"
+              << _path << "' (" << eqW << "x" << eqH << " -> cube " << cubeSize
+              << ", intensity=" << this->quality_.iblIntensityLux << " lux)"
+              << std::endl;
+  }
+  return true;
+}
+
+void FilamentSceneEngine::RebuildIblAndSkybox()
+{
+  if (!this->engine_ || !this->scene_)
+    return;
+
+  // Always maintain a pure constant-ambient fallback for when IBL is disabled.
+  if (this->ambientOnlyLight_)
+  {
+    if (this->scene_->getIndirectLight() == this->ambientOnlyLight_)
+      this->scene_->setIndirectLight(nullptr);
+    this->engine_->destroy(this->ambientOnlyLight_);
+    this->ambientOnlyLight_ = nullptr;
+  }
+  {
+    // Constant 1-band ambient SH calibrated to kRefLux (1/3 matches Ogre2 ambient)
+    filament::math::float3 sh1[1] = {{
+        this->ambientColor_[0] * (1.0f / 3.0f),
+        this->ambientColor_[1] * (1.0f / 3.0f),
+        this->ambientColor_[2] * (1.0f / 3.0f)}};
+    this->ambientOnlyLight_ = filament::IndirectLight::Builder()
+                                  .irradiance(1, sh1)
+                                  .reflections(this->blackCubeTex_)
+                                  .intensity(kRefLux)
+                                  .build(*this->engine_);
+  }
+
+  const bool iblOn = (this->quality_.enabledFeatures & proto::kFeatureIbl) != 0u;
+  if (!iblOn)
+  {
+    this->scene_->setIndirectLight(this->ambientOnlyLight_);
+    this->scene_->setSkybox(this->colorSkybox_);
+    return;
+  }
+
+  // If no explicit HDRI was loaded, synthesize procedural studio IBL dome
+  if (!this->hasHdrSource_)
+  {
+    if (this->iblLight_)
+    {
+      if (this->scene_->getIndirectLight() == this->iblLight_)
+        this->scene_->setIndirectLight(nullptr);
+      this->engine_->destroy(this->iblLight_);
+      this->iblLight_ = nullptr;
+    }
+    if (this->iblReflectionsTex_)
+    {
+      this->engine_->destroy(this->iblReflectionsTex_);
+      this->iblReflectionsTex_ = nullptr;
+    }
+    if (this->iblIrradianceTex_)
+    {
+      this->engine_->destroy(this->iblIrradianceTex_);
+      this->iblIrradianceTex_ = nullptr;
+    }
+    if (this->hdrSkybox_)
+    {
+      if (this->scene_->getSkybox() == this->hdrSkybox_)
+        this->scene_->setSkybox(this->colorSkybox_);
+      this->engine_->destroy(this->hdrSkybox_);
+      this->hdrSkybox_ = nullptr;
+    }
+    if (this->envCubeTex_)
+    {
+      this->engine_->destroy(this->envCubeTex_);
+      this->envCubeTex_ = nullptr;
+    }
+
+    constexpr uint32_t kStudioSize = 64u;
+    std::vector<float> faces;
+    SynthesizeStudioCube(kStudioSize, this->ambientColor_, faces);
+    ComputeIrradianceShFloat(faces, kStudioSize, this->iblSh_);
+
+    uint8_t levels = 1u;
+    while ((kStudioSize >> levels) > 0u)
+      ++levels;
+    this->envCubeTex_ = filament::Texture::Builder()
+                            .width(kStudioSize)
+                            .height(kStudioSize)
+                            .levels(levels)
+                            .sampler(filament::Texture::Sampler::SAMPLER_CUBEMAP)
+                            .format(filament::Texture::InternalFormat::RGBA16F)
+                            .usage(filament::Texture::Usage::DEFAULT |
+                                   filament::Texture::Usage::GEN_MIPMAPPABLE)
+                            .build(*this->engine_);
+    auto *buf = new float[faces.size()];
+    std::memcpy(buf, faces.data(), faces.size() * sizeof(float));
+    this->envCubeTex_->setImage(
+        *this->engine_, 0, 0, 0, 0, kStudioSize, kStudioSize, 6,
+        filament::Texture::PixelBufferDescriptor(
+            buf, faces.size() * sizeof(float), filament::Texture::Format::RGBA,
+            filament::Texture::Type::FLOAT, &FreeArrayBuffer<float>));
+    this->envCubeTex_->generateMipmaps(*this->engine_);
+
+    {
+      IBLPrefilterContext ctx(*this->engine_);
+      IBLPrefilterContext::SpecularFilter::Config cfg;
+      cfg.sampleCount = 256u;
+      cfg.levelCount = 6u;
+      IBLPrefilterContext::SpecularFilter filter(ctx, cfg);
+      IBLPrefilterContext::SpecularFilter::Options opt;
+      opt.generateMipmap = false;
+      this->iblReflectionsTex_ = filter(opt, this->envCubeTex_);
+
+      IBLPrefilterContext::IrradianceFilter::Config irrCfg;
+      irrCfg.sampleCount = 256u;
+      IBLPrefilterContext::IrradianceFilter irrFilter(ctx, irrCfg);
+      IBLPrefilterContext::IrradianceFilter::Options irrOpt;
+      irrOpt.generateMipmap = false;
+      this->iblIrradianceTex_ = irrFilter(irrOpt, this->envCubeTex_);
+    }
+    this->engine_->flushAndWait();
+
+    // Scale studio IBL intensity cleanly from ambient unless user set explicit lux
+    if (!this->opts_.hasIblIntensityOverride)
+    {
+      const float avgAmb =
+          (this->ambientColor_[0] + this->ambientColor_[1] + this->ambientColor_[2]) /
+          3.0f;
+      this->quality_.iblIntensityLux = std::clamp(avgAmb * 1100.0f, 180.0f, 650.0f);
+    }
+
+    this->hdrSkybox_ = filament::Skybox::Builder()
+                           .environment(this->envCubeTex_)
+                           .intensity(this->quality_.iblIntensityLux)
+                           .build(*this->engine_);
+    this->hdrSkybox_->setLayerMask(0xff, kSkyLayer);
+  }
+
+  if (!this->iblLight_ && this->iblReflectionsTex_)
+  {
+    auto builder = filament::IndirectLight::Builder()
+                       .reflections(this->iblReflectionsTex_)
+                       .intensity(this->quality_.iblIntensityLux);
+    if (this->iblIrradianceTex_)
+      builder.irradiance(this->iblIrradianceTex_);
+    else
+      builder.irradiance(3, this->iblSh_);
+    this->iblLight_ = builder.build(*this->engine_);
+  }
+  else if (this->iblLight_)
+  {
+    this->iblLight_->setIntensity(this->quality_.iblIntensityLux);
+  }
+
+  this->scene_->setIndirectLight(this->iblLight_ ? this->iblLight_
+                                                 : this->ambientOnlyLight_);
+  this->scene_->setSkybox((this->skyEnabled_ && this->hdrSkybox_)
+                              ? this->hdrSkybox_
+                              : this->colorSkybox_);
+}
+
+// ===========================================================================
+// Visibility Layer Allocation
+// ===========================================================================
+
+uint8_t FilamentSceneEngine::AllocVisualLayer(uint32_t _gzFlags)
+{
+  if (_gzFlags == 0u)
+    return 0u;
+  for (int i = 0; i < 7; ++i)
+  {
+    if (this->layerFlagValues_[i] == _gzFlags)
+      return static_cast<uint8_t>(1u << i);
+    if (this->layerFlagValues_[i] == 0u)
+    {
+      this->layerFlagValues_[i] = _gzFlags;
+      return static_cast<uint8_t>(1u << i);
+    }
+  }
+  this->layerFlagValues_[6] |= _gzFlags;
+  return static_cast<uint8_t>(1u << 6);
+}
+
+uint8_t FilamentSceneEngine::MaskToColorLayers(uint32_t _gzMask) const
+{
+  return static_cast<uint8_t>(this->MaskToSensorLayers(_gzMask) | kSkyLayer);
+}
+
+uint8_t FilamentSceneEngine::MaskToSensorLayers(uint32_t _gzMask) const
+{
+  uint8_t layers = 0u;
+  for (int i = 0; i < 7; ++i)
+  {
+    if ((this->layerFlagValues_[i] & _gzMask) != 0u)
+      layers |= static_cast<uint8_t>(1u << i);
+  }
+  return layers;
+}
+
+// ===========================================================================
+// Materials & Textures
+// ===========================================================================
+
+filament::Material *FilamentSceneEngine::GetMaterial(const std::string &_name)
+{
+  if (!this->engine_)
+    return nullptr;
+  if (auto it = this->materials_.find(_name); it != this->materials_.end())
+    return it->second;
+
+  std::vector<fs::path> candidates;
+  if (!this->opts_.materialsDir.empty())
+    candidates.push_back(fs::path(this->opts_.materialsDir) / (_name + ".filamat"));
+  candidates.push_back(fs::path("filament_materials") / (_name + ".filamat"));
+
+  std::vector<uint8_t> bytes;
+  for (const auto &p : candidates)
+  {
+    bytes = ReadWholeFile(p.string());
+    if (!bytes.empty())
+      break;
+  }
+  if (bytes.empty())
+  {
+    std::cerr << "[gz_remote_filament_server] Could not load material '"
+              << _name << ".filamat' from '" << this->opts_.materialsDir << "'"
+              << std::endl;
+    return nullptr;
+  }
+
+  filament::Material *mat = filament::Material::Builder()
+                                .package(bytes.data(), bytes.size())
+                                .build(*this->engine_);
+  if (!mat)
+  {
+    std::cerr << "[gz_remote_filament_server] Material::Builder failed for '"
+              << _name << "'" << std::endl;
+    return nullptr;
+  }
+
+  // Bind safe 1x1 default samplers so strict Metal validation never faults
+  const auto linSamp = DefaultColorSampler(false);
+  if (mat->hasParameter("baseColorMap") && mat->isSampler("baseColorMap"))
+    mat->setDefaultParameter("baseColorMap", this->whiteSrgbTex_, linSamp);
+  if (mat->hasParameter("normalMap") && mat->isSampler("normalMap"))
+    mat->setDefaultParameter("normalMap", this->flatNormalTex_, linSamp);
+  if (mat->hasParameter("roughnessMap") && mat->isSampler("roughnessMap"))
+    mat->setDefaultParameter("roughnessMap", this->whiteLinearTex_, linSamp);
+  if (mat->hasParameter("metalnessMap") && mat->isSampler("metalnessMap"))
+    mat->setDefaultParameter("metalnessMap", this->whiteLinearTex_, linSamp);
+  if (mat->hasParameter("emissiveMap") && mat->isSampler("emissiveMap"))
+    mat->setDefaultParameter("emissiveMap", this->whiteSrgbTex_, linSamp);
+  if (mat->hasParameter("lightMap") && mat->isSampler("lightMap"))
+    mat->setDefaultParameter("lightMap", this->whiteSrgbTex_, linSamp);
+  if (mat->hasParameter("aoMap") && mat->isSampler("aoMap"))
+    mat->setDefaultParameter("aoMap", this->whiteLinearTex_, linSamp);
+
+  this->materials_[_name] = mat;
+  return mat;
+}
+
+filament::Texture *FilamentSceneEngine::LoadTexture2D(
+    const std::string &_path, bool _srgb)
+{
+  if (!this->engine_ || _path.empty())
+    return nullptr;
+  const std::string key = (_srgb ? "S:" : "L:") + _path;
+  if (auto it = this->textures_.find(key); it != this->textures_.end())
+    return it->second;
+
+  gz::common::Image img;
+  if (img.Load(_path) != 0 || img.Width() == 0 || img.Height() == 0)
+    return nullptr;
+
+  const uint32_t w = img.Width();
+  const uint32_t h = img.Height();
+  const auto rgba = img.RGBAData();
+  const size_t expected = static_cast<size_t>(w) * h * 4u;
+  if (rgba.size() != expected)
+    return nullptr;
+
+  // Flip vertically (gz::common::Image is top-down; Filament expects bottom-up with flipUV=true)
+  auto *buf = new uint8_t[expected];
+  const size_t rowBytes = static_cast<size_t>(w) * 4u;
+  for (uint32_t y = 0; y < h; ++y)
+  {
+    std::memcpy(buf + static_cast<size_t>(y) * rowBytes,
+                rgba.data() + static_cast<size_t>(h - 1u - y) * rowBytes,
+                rowBytes);
+  }
+
+  const auto fmt = _srgb ? filament::Texture::InternalFormat::SRGB8_A8
+                         : filament::Texture::InternalFormat::RGBA8;
+  const bool mips = filament::Texture::isTextureFormatMipmappable(*this->engine_, fmt);
+  uint8_t levels = 1u;
+  while (mips && (std::max(w, h) >> levels) > 0u)
+    ++levels;
+
+  filament::Texture *tex =
+      filament::Texture::Builder()
+          .width(w)
+          .height(h)
+          .levels(levels)
+          .sampler(filament::Texture::Sampler::SAMPLER_2D)
+          .format(fmt)
+          .usage(filament::Texture::Usage::DEFAULT |
+                 (levels > 1u ? filament::Texture::Usage::GEN_MIPMAPPABLE
+                              : filament::Texture::Usage::NONE))
+          .build(*this->engine_);
+  tex->setImage(*this->engine_, 0,
+                filament::Texture::PixelBufferDescriptor(
+                    buf, expected, filament::Texture::Format::RGBA,
+                    filament::Texture::Type::UBYTE, &FreeArrayBuffer<uint8_t>));
+  if (levels > 1u)
+    tex->generateMipmaps(*this->engine_);
+
+  this->textures_[key] = tex;
+  return tex;
+}
+
+filament::MaterialInstance *FilamentSceneEngine::CreatePbrMaterialInstance(
+    const MaterialParamsCache &_p,
+    bool _forceTransparent,
+    float _transparencyOverride)
+{
+  const float transp = (_transparencyOverride >= 0.0f)
+                           ? std::clamp(_transparencyOverride, 0.0f, 1.0f)
+                           : std::clamp(_p.transparency, 0.0f, 1.0f);
+  const float alpha = std::clamp(
+      (_transparencyOverride >= 0.0f)
+          ? (1.0f - transp)
+          : std::min(_p.baseColor[3], 1.0f - transp),
+      0.0f, 1.0f);
+  const bool wantTransparent =
+      _forceTransparent || (alpha < 0.995f) ||
+      (_p.alphaMode == proto::AlphaMode::Blend && alpha < 0.999f);
+  const bool wantMasked =
+      !wantTransparent && (_p.alphaMode == proto::AlphaMode::Mask);
+
+  std::string matName;
+  if (!_p.lightingEnabled)
+  {
+    matName = wantTransparent ? "rf_unlit_transparent" : "rf_unlit";
+  }
+  else if (wantTransparent)
+  {
+    matName = "rf_lit_transparent";
+  }
+  else if (wantMasked)
+  {
+    matName = "rf_lit_masked";
+  }
+  else
+  {
+    matName = "rf_lit";
+  }
+
+  filament::Material *baseMat = this->GetMaterial(matName);
+  if (!baseMat)
+    return nullptr;
+
+  filament::MaterialInstance *mi = baseMat->createInstance();
+  mi->setParameter("baseColor", filament::math::float4{
+                                    _p.baseColor[0], _p.baseColor[1],
+                                    _p.baseColor[2], alpha});
+  if (_p.doubleSided)
+    mi->setDoubleSided(true);
+  if (!_p.depthCheckEnabled)
+  {
+    mi->setDepthCulling(false);
+    mi->setDepthWrite(false);
+  }
+  else if (!_p.depthWriteEnabled)
+  {
+    mi->setDepthWrite(false);
+  }
+  if (wantMasked)
+    mi->setMaskThreshold(_p.alphaCutoff);
+
+  filament::Texture *albedoTex = this->LoadTexture2D(_p.albedoPath, true);
+  mi->setParameter("hasTexture", albedoTex ? 1 : 0);
+  if (albedoTex)
+    mi->setParameter("baseColorMap", albedoTex, DefaultColorSampler(true));
+
+  if (_p.lightingEnabled)
+  {
+    mi->setParameter("roughness", std::clamp(_p.roughness, 0.04f, 1.0f));
+    mi->setParameter("metallic", std::clamp(_p.metallic, 0.0f, 1.0f));
+    mi->setParameter("clearcoat", std::clamp(_p.clearcoat, 0.0f, 1.0f));
+    mi->setParameter("clearcoatRoughness",
+                     std::clamp(_p.clearcoatRoughness, 0.04f, 1.0f));
+
+    int flags = 0;
+    if (auto *t = this->LoadTexture2D(_p.normalPath, false))
+    {
+      flags |= 1;
+      mi->setParameter("normalMap", t, DefaultColorSampler(true));
+    }
+    if (auto *t = this->LoadTexture2D(_p.roughnessPath, false))
+    {
+      flags |= 2;
+      mi->setParameter("roughnessMap", t, DefaultColorSampler(true));
+    }
+    if (auto *t = this->LoadTexture2D(_p.metalnessPath, false))
+    {
+      flags |= 4;
+      mi->setParameter("metalnessMap", t, DefaultColorSampler(true));
+    }
+    const filament::math::float3 em{_p.emissive[0], _p.emissive[1], _p.emissive[2]};
+    const bool hasEmConst = (em.x > 0.0f || em.y > 0.0f || em.z > 0.0f);
+    if (auto *t = this->LoadTexture2D(_p.emissivePath, true))
+    {
+      flags |= 8;
+      mi->setParameter("emissiveMap", t, DefaultColorSampler(true));
+    }
+    if (auto *t = this->LoadTexture2D(_p.lightMapPath, true))
+    {
+      flags |= 16;
+      mi->setParameter("lightMap", t, DefaultColorSampler(true));
+    }
+    if (auto *t = this->LoadTexture2D(_p.aoPath, false))
+    {
+      flags |= 32;
+      mi->setParameter("aoMap", t, DefaultColorSampler(true));
+    }
+    mi->setParameter("mapFlags", flags);
+    mi->setParameter("emissive", em);
+    mi->setParameter("emissiveMapTint",
+                     hasEmConst ? em : filament::math::float3{1.0f, 1.0f, 1.0f});
+  }
+  return mi;
+}
+
+filament::MaterialInstance *FilamentSceneEngine::GetDepthMaterialInstance()
+{
+  if (!this->depthMatInst_)
+  {
+    auto *mat = this->GetMaterial(
+        this->packedFloatTargets_ ? "rf_depth_packed" : "rf_depth");
+    if (mat)
+      this->depthMatInst_ = mat->createInstance();
+  }
+  return this->depthMatInst_;
+}
+
+filament::MaterialInstance *FilamentSceneEngine::GetFlatMaterialInstance(
+    uint32_t _rgb24)
+{
+  const uint32_t key = _rgb24 & 0xFFFFFFu;
+  if (auto it = this->flatMatCache_.find(key); it != this->flatMatCache_.end())
+    return it->second;
+  auto *mat = this->GetMaterial("rf_flat");
+  if (!mat)
+    return nullptr;
+  auto *mi = mat->createInstance();
+  mi->setParameter("color", filament::math::float3{
+                                ((key >> 0) & 0xFFu) / 255.0f,
+                                ((key >> 8) & 0xFFu) / 255.0f,
+                                ((key >> 16) & 0xFFu) / 255.0f});
+  this->flatMatCache_[key] = mi;
+  return mi;
+}
+
+// ===========================================================================
+// Shared GPU Meshes & Unit Primitives
+// ===========================================================================
+
+std::shared_ptr<SharedSubMeshGpu> FilamentSceneEngine::BuildSharedGpuMesh(
+    const CpuMeshData &_cpu, bool _buildWire)
+{
+  if (!this->engine_ || _cpu.positions.empty() || _cpu.indices.empty())
+    return nullptr;
+
+  using namespace filament::math;
+  const uint32_t nv = static_cast<uint32_t>(_cpu.positions.size());
+  const uint32_t ni = static_cast<uint32_t>(_cpu.indices.size());
+
+  auto gpu = std::make_shared<SharedSubMeshGpu>();
+  gpu->indexCount = ni;
+
+  auto *pos = new float3[nv];
+  for (uint32_t i = 0; i < nv; ++i)
+  {
+    pos[i] = {_cpu.positions[i].x, _cpu.positions[i].y, _cpu.positions[i].z};
+    gpu->localAabb.Expand(_cpu.positions[i]);
+  }
+
+  auto *idx = new uint32_t[ni];
+  std::memcpy(idx, _cpu.indices.data(), sizeof(uint32_t) * ni);
+
+  auto *uv = new float4[nv];
+  const bool hasUv = (_cpu.uvs.size() >= static_cast<size_t>(nv) * 2u);
+  for (uint32_t i = 0; i < nv; ++i)
+  {
+    const float u = hasUv ? _cpu.uvs[i * 2u + 0u] : 0.0f;
+    const float v = hasUv ? _cpu.uvs[i * 2u + 1u] : 0.0f;
+    uv[i] = {u, v, u, v};
+  }
+
+  auto *tangents = new float4[nv];
+  {
+    filament::geometry::SurfaceOrientation::Builder ob;
+    ob.vertexCount(nv);
+    std::vector<float3> norms;
+    std::vector<float2> uv0;
+    if (_cpu.normals.size() == nv)
+    {
+      norms.resize(nv);
+      for (uint32_t i = 0; i < nv; ++i)
+        norms[i] = {_cpu.normals[i].x, _cpu.normals[i].y, _cpu.normals[i].z};
+      ob.normals(norms.data());
+      if (hasUv && ni >= 3u)
+      {
+        uv0.resize(nv);
+        for (uint32_t i = 0; i < nv; ++i)
+          uv0[i] = {uv[i].x, uv[i].y};
+        ob.uvs(uv0.data());
+        ob.positions(pos);
+        ob.triangleCount(ni / 3u);
+        ob.triangles(reinterpret_cast<const uint3 *>(idx));
+      }
+    }
+    else if (ni >= 3u)
+    {
+      ob.positions(pos);
+      ob.triangleCount(ni / 3u);
+      ob.triangles(reinterpret_cast<const uint3 *>(idx));
+    }
+    else
+    {
+      norms.assign(nv, float3{0.0f, 0.0f, 1.0f});
+      ob.normals(norms.data());
+    }
+    auto *orient = ob.build();
+    std::vector<quatf> quats(nv);
+    orient->getQuats(quats.data(), nv);
+    delete orient;
+    for (uint32_t i = 0; i < nv; ++i)
+      tangents[i] = {quats[i].x, quats[i].y, quats[i].z, quats[i].w};
+  }
+
+  using AT = filament::VertexBuffer::AttributeType;
+  using VA = filament::VertexAttribute;
+  gpu->vb = filament::VertexBuffer::Builder()
+                .vertexCount(nv)
+                .bufferCount(3)
+                .attribute(VA::POSITION, 0, AT::FLOAT3)
+                .attribute(VA::TANGENTS, 1, AT::FLOAT4)
+                .attribute(VA::UV0, 2, AT::FLOAT2, 0, sizeof(float4))
+                .attribute(VA::UV1, 2, AT::FLOAT2, sizeof(float2), sizeof(float4))
+                .build(*this->engine_);
+  gpu->vb->setBufferAt(*this->engine_, 0,
+                       filament::VertexBuffer::BufferDescriptor(
+                           pos, sizeof(float3) * nv, &FreeArrayBuffer<float3>));
+  gpu->vb->setBufferAt(*this->engine_, 1,
+                       filament::VertexBuffer::BufferDescriptor(
+                           tangents, sizeof(float4) * nv, &FreeArrayBuffer<float4>));
+  gpu->vb->setBufferAt(*this->engine_, 2,
+                       filament::VertexBuffer::BufferDescriptor(
+                           uv, sizeof(float4) * nv, &FreeArrayBuffer<float4>));
+
+  gpu->ib = filament::IndexBuffer::Builder()
+                .indexCount(ni)
+                .bufferType(filament::IndexBuffer::IndexType::UINT)
+                .build(*this->engine_);
+  gpu->ib->setBuffer(*this->engine_,
+                     filament::IndexBuffer::BufferDescriptor(
+                         idx, sizeof(uint32_t) * ni, &FreeArrayBuffer<uint32_t>));
+
+  // Build CPU SAH BLAS directly from the same positions & indices
+  gpu->blas = std::make_shared<MeshBlas>();
+  gpu->blas->Build(_cpu.positions, _cpu.indices);
+
+  if (_buildWire)
+  {
+    // Extract unique triangle edges for wireframe display
+    std::vector<uint32_t> edges;
+    edges.reserve(ni * 2u);
+    std::set<uint64_t> seen;
+    auto addEdge = [&](uint32_t a, uint32_t b) {
+      const uint32_t lo = std::min(a, b);
+      const uint32_t hi = std::max(a, b);
+      const uint64_t k = (static_cast<uint64_t>(lo) << 32) | hi;
+      if (seen.insert(k).second)
+      {
+        edges.push_back(lo);
+        edges.push_back(hi);
+      }
+    };
+    for (uint32_t i = 0; i + 2u < ni; i += 3u)
+    {
+      addEdge(_cpu.indices[i], _cpu.indices[i + 1]);
+      addEdge(_cpu.indices[i + 1], _cpu.indices[i + 2]);
+      addEdge(_cpu.indices[i + 2], _cpu.indices[i]);
+    }
+    if (!edges.empty())
+    {
+      auto *wpos = new float3[nv];
+      auto *wcol = new float4[nv];
+      for (uint32_t i = 0; i < nv; ++i)
+      {
+        wpos[i] = {_cpu.positions[i].x, _cpu.positions[i].y, _cpu.positions[i].z};
+        wcol[i] = {1.0f, 1.0f, 1.0f, 1.0f};
+      }
+      auto *widx = new uint32_t[edges.size()];
+      std::memcpy(widx, edges.data(), sizeof(uint32_t) * edges.size());
+      gpu->wireIndexCount = static_cast<uint32_t>(edges.size());
+      gpu->wireVb = filament::VertexBuffer::Builder()
+                        .vertexCount(nv)
+                        .bufferCount(2)
+                        .attribute(VA::POSITION, 0, AT::FLOAT3)
+                        .attribute(VA::COLOR, 1, AT::FLOAT4)
+                        .build(*this->engine_);
+      gpu->wireVb->setBufferAt(
+          *this->engine_, 0,
+          filament::VertexBuffer::BufferDescriptor(
+              wpos, sizeof(float3) * nv, &FreeArrayBuffer<float3>));
+      gpu->wireVb->setBufferAt(
+          *this->engine_, 1,
+          filament::VertexBuffer::BufferDescriptor(
+              wcol, sizeof(float4) * nv, &FreeArrayBuffer<float4>));
+      gpu->wireIb = filament::IndexBuffer::Builder()
+                        .indexCount(gpu->wireIndexCount)
+                        .bufferType(filament::IndexBuffer::IndexType::UINT)
+                        .build(*this->engine_);
+      gpu->wireIb->setBuffer(
+          *this->engine_,
+          filament::IndexBuffer::BufferDescriptor(
+              widx, sizeof(uint32_t) * gpu->wireIndexCount,
+              &FreeArrayBuffer<uint32_t>));
+    }
+  }
+
+  return gpu;
+}
+
+std::shared_ptr<SharedSubMeshGpu> FilamentSceneEngine::GetUnitPrimitive(
+    proto::GeometryKind _kind)
+{
+  const int key = static_cast<int>(_kind);
+  if (auto it = this->unitPrimitives_.find(key); it != this->unitPrimitives_.end())
+    return it->second;
+
+  CpuMeshData cpu;
+  switch (_kind)
+  {
+    case proto::GeometryKind::Box: cpu = MakeUnitBoxMesh(); break;
+    case proto::GeometryKind::Sphere: cpu = MakeUnitSphereMesh(); break;
+    case proto::GeometryKind::Cylinder: cpu = MakeUnitCylinderMesh(); break;
+    case proto::GeometryKind::Cone: cpu = MakeUnitConeMesh(); break;
+    case proto::GeometryKind::Plane: cpu = MakeUnitPlaneMesh(); break;
+    default: return nullptr;
+  }
+  auto gpu = this->BuildSharedGpuMesh(cpu, true);
+  if (gpu)
+    this->unitPrimitives_[key] = gpu;
+  return gpu;
+}
+
+// ===========================================================================
+// Visual Lifecycle & Geometry Attachment
+// ===========================================================================
+
+std::unique_ptr<FilamentVisualHandle> FilamentSceneEngine::CreateVisual()
+{
+  if (!this->engine_)
+    return nullptr;
+  auto vis = std::make_unique<FilamentVisualHandle>();
+  vis->rootEntity = ::utils::EntityManager::get().create();
+  this->engine_->getTransformManager().create(vis->rootEntity);
+  return vis;
+}
+
+void FilamentSceneEngine::UpdateXrayChannelCount(int _delta)
+{
+  const bool wasActive = (this->xrayVisualCount_ > 0);
+  this->xrayVisualCount_ = std::max(0, this->xrayVisualCount_ + _delta);
+  const bool isActive = (this->xrayVisualCount_ > 0);
+  if (wasActive != isActive)
+  {
+    for (auto *cv : this->viewportViews_)
+    {
+      if (cv && cv->view)
+        cv->view->setChannelDepthClearEnabled(6u, isActive);
+    }
+  }
+}
+
+void FilamentSceneEngine::DestroyVisual(std::unique_ptr<FilamentVisualHandle> &_vis)
+{
+  if (!_vis || !this->engine_)
+  {
+    _vis.reset();
+    return;
+  }
+
+  if (!_vis->depthCheckEnabled && _vis->visible && _vis->inScene)
+    this->UpdateXrayChannelCount(-1);
+
+  auto &tm = this->engine_->getTransformManager();
+  auto &rm = this->engine_->getRenderableManager();
+
+  if (_vis->gltfInstance)
+  {
+    if (_vis->inScene && this->scene_ && !_vis->renderableEntities.empty())
+    {
+      this->scene_->removeEntities(
+          _vis->renderableEntities.data(), _vis->renderableEntities.size());
+    }
+    // Restore original gltfio material instances before recycling
+    for (auto &slot : _vis->primSlots)
+    {
+      if (slot.originalMat && rm.hasComponent(slot.entity))
+      {
+        rm.setMaterialInstanceAt(
+            rm.getInstance(slot.entity), slot.primitiveIndex, slot.originalMat);
+      }
+      if (slot.ownsOverrideMat && slot.overrideMat)
+        this->engine_->destroy(slot.overrideMat);
+      slot.overrideMat = nullptr;
+      slot.ownsOverrideMat = false;
+    }
+    const ::utils::Entity instRoot = _vis->gltfInstance->getRoot();
+    if (tm.hasComponent(instRoot))
+      tm.setParent(tm.getInstance(instRoot), {});
+
+    if (auto it = this->gltfCache_.find(_vis->gltfCacheKey);
+        it != this->gltfCache_.end())
+    {
+      it->second.freeInstances.push_back(_vis->gltfInstance);
+    }
+    _vis->gltfInstance = nullptr;
+  }
+  else
+  {
+    if (_vis->inScene && this->scene_ && !_vis->renderableEntities.empty())
+    {
+      this->scene_->removeEntities(
+          _vis->renderableEntities.data(), _vis->renderableEntities.size());
+    }
+    for (const ::utils::Entity e : _vis->renderableEntities)
+    {
+      if (rm.hasComponent(e))
+        rm.destroy(e);
+      if (tm.hasComponent(e))
+        tm.destroy(e);
+      ::utils::EntityManager::get().destroy(e);
+    }
+    for (auto &slot : _vis->primSlots)
+    {
+      if (slot.ownsOriginalMat && slot.originalMat)
+        this->engine_->destroy(slot.originalMat);
+      if (slot.ownsOverrideMat && slot.overrideMat)
+        this->engine_->destroy(slot.overrideMat);
+    }
+  }
+
+  if (!_vis->wireEntity.isNull())
+  {
+    if (this->scene_)
+      this->scene_->remove(_vis->wireEntity);
+    if (rm.hasComponent(_vis->wireEntity))
+      rm.destroy(_vis->wireEntity);
+    if (tm.hasComponent(_vis->wireEntity))
+      tm.destroy(_vis->wireEntity);
+    ::utils::EntityManager::get().destroy(_vis->wireEntity);
+    _vis->wireEntity = ::utils::Entity();
+  }
+  if (_vis->wireMat)
+  {
+    this->engine_->destroy(_vis->wireMat);
+    _vis->wireMat = nullptr;
+  }
+
+  if (!_vis->rootEntity.isNull())
+  {
+    if (tm.hasComponent(_vis->rootEntity))
+      tm.destroy(_vis->rootEntity);
+    ::utils::EntityManager::get().destroy(_vis->rootEntity);
+    _vis->rootEntity = ::utils::Entity();
+  }
+
+  _vis.reset();
+}
+
+void FilamentSceneEngine::AttachPrimitive(
+    FilamentVisualHandle &_vis,
+    proto::GeometryKind _kind,
+    const float _params[4],
+    const MaterialParamsCache *_mat)
+{
+  if (!this->engine_)
+    return;
+
+  std::shared_ptr<SharedSubMeshGpu> gpu;
+  if (_kind == proto::GeometryKind::Capsule)
+  {
+    const float r = (_params[0] > 0.0f) ? _params[0] : 0.5f;
+    const float l = (_params[1] > 0.0f) ? _params[1] : 1.0f;
+    gpu = this->BuildSharedGpuMesh(MakeCapsuleMesh(r, l), true);
+  }
+  else
+  {
+    gpu = this->GetUnitPrimitive(_kind);
+  }
+  if (!gpu)
+    return;
+
+  MaterialParamsCache defMat;
+  defMat.baseColor[0] = defMat.baseColor[1] = defMat.baseColor[2] = 0.72f;
+  defMat.baseColor[3] = 1.0f;
+  defMat.roughness = 0.5f;
+  defMat.metallic = 0.0f;
+  const MaterialParamsCache &useMat = _mat ? *_mat : defMat;
+  filament::MaterialInstance *mi = this->CreatePbrMaterialInstance(useMat);
+  if (!mi)
+    return;
+
+  const ::utils::Entity ent = ::utils::EntityManager::get().create();
+  auto &tm = this->engine_->getTransformManager();
+  tm.create(ent, tm.getInstance(_vis.rootEntity));
+
+  const uint8_t layer = this->AllocVisualLayer(_vis.visibilityFlags);
+  const filament::Box fbox = filament::Box().set(
+      {gpu->localAabb.bmin.x, gpu->localAabb.bmin.y, gpu->localAabb.bmin.z},
+      {gpu->localAabb.bmax.x, gpu->localAabb.bmax.y, gpu->localAabb.bmax.z});
+
+  filament::RenderableManager::Builder(1)
+      .boundingBox(fbox)
+      .geometry(0, filament::RenderableManager::PrimitiveType::TRIANGLES,
+                gpu->vb, gpu->ib, 0, gpu->indexCount)
+      .material(0, mi)
+      .culling(true)
+      .receiveShadows(useMat.receiveShadows)
+      .castShadows(_vis.castShadows && useMat.castShadows)
+      .layerMask(0xff, layer)
+      .build(*this->engine_, ent);
+
+  _vis.renderableEntities.push_back(ent);
+  _vis.primSlots.push_back({ent, 0, mi, nullptr, mi, true, false});
+  _vis.subMeshRefs.push_back(gpu);
+  _vis.unscaledLocalAabb.Expand(gpu->localAabb);
+  if (gpu->blas)
+    _vis.blasList.push_back(gpu->blas);
+
+  if (_vis.visible && this->scene_)
+  {
+    this->scene_->addEntity(ent);
+    _vis.inScene = true;
+  }
+}
+
+void FilamentSceneEngine::AttachInlineMesh(
+    FilamentVisualHandle &_vis,
+    uint64_t /*_meshId*/,
+    const proto::InlineMeshData &_mesh,
+    const MaterialParamsCache *_mat)
+{
+  if (!this->engine_ || _mesh.positions.size() < 9u)
+    return;
+
+  CpuMeshData cpu;
+  const size_t nv = _mesh.positions.size() / 3u;
+  cpu.positions.resize(nv);
+  for (size_t i = 0; i < nv; ++i)
+  {
+    cpu.positions[i] = {_mesh.positions[i * 3 + 0], _mesh.positions[i * 3 + 1],
+                        _mesh.positions[i * 3 + 2]};
+  }
+  if (_mesh.normals.size() >= nv * 3u)
+  {
+    cpu.normals.resize(nv);
+    for (size_t i = 0; i < nv; ++i)
+    {
+      cpu.normals[i] = {_mesh.normals[i * 3 + 0], _mesh.normals[i * 3 + 1],
+                        _mesh.normals[i * 3 + 2]};
+    }
+  }
+  if (_mesh.uvs.size() >= nv * 2u)
+    cpu.uvs = _mesh.uvs;
+  if (!_mesh.indices.empty())
+  {
+    cpu.indices = _mesh.indices;
+  }
+  else
+  {
+    cpu.indices.resize(nv);
+    for (size_t i = 0; i < nv; ++i)
+      cpu.indices[i] = static_cast<uint32_t>(i);
+  }
+
+  auto gpu = this->BuildSharedGpuMesh(cpu, false);
+  if (!gpu)
+    return;
+
+  MaterialParamsCache defMat;
+  const MaterialParamsCache &useMat = _mat ? *_mat : defMat;
+  filament::MaterialInstance *mi = this->CreatePbrMaterialInstance(useMat);
+  if (!mi)
+    return;
+
+  const ::utils::Entity ent = ::utils::EntityManager::get().create();
+  auto &tm = this->engine_->getTransformManager();
+  tm.create(ent, tm.getInstance(_vis.rootEntity));
+
+  const uint8_t layer = this->AllocVisualLayer(_vis.visibilityFlags);
+  const filament::Box fbox = filament::Box().set(
+      {gpu->localAabb.bmin.x, gpu->localAabb.bmin.y, gpu->localAabb.bmin.z},
+      {gpu->localAabb.bmax.x, gpu->localAabb.bmax.y, gpu->localAabb.bmax.z});
+
+  filament::RenderableManager::Builder(1)
+      .boundingBox(fbox)
+      .geometry(0, filament::RenderableManager::PrimitiveType::TRIANGLES,
+                gpu->vb, gpu->ib, 0, gpu->indexCount)
+      .material(0, mi)
+      .culling(true)
+      .receiveShadows(useMat.receiveShadows)
+      .castShadows(_vis.castShadows && useMat.castShadows)
+      .layerMask(0xff, layer)
+      .build(*this->engine_, ent);
+
+  _vis.renderableEntities.push_back(ent);
+  _vis.primSlots.push_back({ent, 0, mi, nullptr, mi, true, false});
+  _vis.subMeshRefs.push_back(gpu);
+  _vis.unscaledLocalAabb.Expand(gpu->localAabb);
+  if (gpu->blas)
+    _vis.blasList.push_back(gpu->blas);
+
+  if (_vis.visible && this->scene_)
+  {
+    this->scene_->addEntity(ent);
+    _vis.inScene = true;
+  }
+}
+
+bool FilamentSceneEngine::AttachMeshFromFile(
+    FilamentVisualHandle &_vis,
+    const std::string &_resolvedPath,
+    const std::string &_submeshName,
+    bool _centerSubmesh,
+    const MaterialParamsCache *_matOverride)
+{
+  if (!this->engine_ || _resolvedPath.empty())
+    return false;
+
+  // Fast path: Native glTF 2.0 via gltfio (instanced across shared URIs!)
+  if (IsGltfFile(_resolvedPath) && _submeshName.empty() && !_centerSubmesh)
+  {
+    this->InitGltfLoader();
+    if (this->gltfAssetLoader_)
+    {
+      auto it = this->gltfCache_.find(_resolvedPath);
+      filament::gltfio::FilamentInstance *inst = nullptr;
+
+      if (it == this->gltfCache_.end())
+      {
+        const auto bytes = ReadWholeFile(_resolvedPath);
+        if (!bytes.empty())
+        {
+          filament::gltfio::FilamentInstance *firstInst = nullptr;
+          filament::gltfio::FilamentAsset *asset =
+              this->gltfAssetLoader_->createInstancedAsset(
+                  bytes.data(), static_cast<uint32_t>(bytes.size()),
+                  &firstInst, 1);
+          if (asset && firstInst && asset->getRenderableEntityCount() > 0u)
+          {
+            // Load external buffers/images (.gltf JSON files)
+            const size_t uriCount = asset->getResourceUriCount();
+            const char *const *uris = asset->getResourceUris();
+            const fs::path baseDir = fs::path(_resolvedPath).parent_path();
+            std::unordered_map<std::string, std::vector<uint8_t>> externalFiles;
+            bool addedExternal = false;
+            bool extOk = true;
+            for (size_t i = 0; i < uriCount; ++i)
+            {
+              const char *uri = uris[i];
+              if (!uri || uri[0] == '\0' || std::strncmp(uri, "data:", 5) == 0)
+                continue;
+              const std::string decoded = DecodeUriPercent(uri);
+              fs::path fullPath = baseDir / decoded;
+              auto extBytes = ReadWholeFile(fullPath.string());
+              if (extBytes.empty())
+              {
+                extOk = false;
+                break;
+              }
+              void *copy = std::malloc(extBytes.size());
+              if (!copy)
+              {
+                extOk = false;
+                break;
+              }
+              std::memcpy(copy, extBytes.data(), extBytes.size());
+              this->gltfResourceLoader_->addResourceData(
+                  uri, filament::gltfio::ResourceLoader::BufferDescriptor(
+                           copy, extBytes.size(), &FreeMallocBuffer));
+              externalFiles.emplace(uri, std::move(extBytes));
+              addedExternal = true;
+            }
+
+            bool loadedOk = false;
+            if (extOk)
+            {
+              CollectGltfNormalOnlyBlobKeys(
+                  bytes, externalFiles, this->gltfNormalBlobKeys_);
+              filament::gltfio::ResourceConfiguration rcfg{};
+              rcfg.engine = this->engine_;
+#if defined(__clang__) || defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
+              rcfg.gltfPath = _resolvedPath.c_str();
+#if defined(__clang__) || defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
+              rcfg.normalizeSkinningWeights = true;
+              this->gltfResourceLoader_->setConfiguration(rcfg);
+              loadedOk = this->gltfResourceLoader_->loadResources(asset);
+              this->gltfNormalBlobKeys_.clear();
+            }
+            if (!loadedOk && this->opts_.verbose)
+            {
+              std::cerr << "[gz_remote_filament_server] gltfio loadResources failed for '"
+                        << _resolvedPath << "' (extOk=" << extOk
+                        << ", uriCount=" << uriCount
+                        << "); falling back to Assimp" << std::endl;
+            }
+            if (addedExternal)
+            {
+              this->engine_->flushAndWait();
+              this->gltfResourceLoader_->evictResourceData();
+            }
+
+            if (loadedOk)
+            {
+              CachedGltfAsset entry;
+              entry.asset = asset;
+              const filament::Aabb ab = asset->getBoundingBox();
+              if (!ab.isEmpty())
+              {
+                entry.localAabb.bmin = {ab.min.x, ab.min.y, ab.min.z};
+                entry.localAabb.bmax = {ab.max.x, ab.max.y, ab.max.z};
+              }
+              it = this->gltfCache_.emplace(_resolvedPath, std::move(entry)).first;
+              inst = firstInst;
+            }
+            else
+            {
+              this->gltfAssetLoader_->destroyAsset(asset);
+            }
+          }
+          else if (asset)
+          {
+            this->gltfAssetLoader_->destroyAsset(asset);
+          }
+        }
+      }
+      else
+      {
+        if (!it->second.freeInstances.empty())
+        {
+          inst = it->second.freeInstances.back();
+          it->second.freeInstances.pop_back();
+        }
+        else if (it->second.asset)
+        {
+          inst = this->gltfAssetLoader_->createInstance(it->second.asset);
+        }
+      }
+
+      if (inst && it != this->gltfCache_.end())
+      {
+        // Fix Filament upstream gltfio bug: emissiveStrength gets squared when
+        // KHR_materials_emissive_strength is present.
+        {
+          filament::MaterialInstance *const *mats = inst->getMaterialInstances();
+          const size_t mc = inst->getMaterialInstanceCount();
+          for (size_t i = 0; i < mc; ++i)
+          {
+            if (mats[i] && mats[i]->getMaterial()->hasParameter("emissiveStrength"))
+              mats[i]->setParameter("emissiveStrength", 1.0f);
+          }
+        }
+
+        auto &tm = this->engine_->getTransformManager();
+        auto &rm = this->engine_->getRenderableManager();
+
+        const ::utils::Entity instRoot = inst->getRoot();
+        if (tm.hasComponent(instRoot) && tm.hasComponent(_vis.rootEntity))
+          tm.setParent(tm.getInstance(instRoot), tm.getInstance(_vis.rootEntity));
+
+        const uint8_t layer = this->AllocVisualLayer(_vis.visibilityFlags);
+        const ::utils::Entity *ents = inst->getEntities();
+        const size_t ecount = inst->getEntityCount();
+
+        filament::MaterialInstance *customOverride = nullptr;
+        if (_matOverride)
+          customOverride = this->CreatePbrMaterialInstance(*_matOverride);
+
+        for (size_t i = 0; i < ecount; ++i)
+        {
+          const ::utils::Entity e = ents[i];
+          if (!rm.hasComponent(e))
+            continue;
+          const auto ri = rm.getInstance(e);
+          rm.setCastShadows(ri, _vis.castShadows);
+          rm.setReceiveShadows(ri, true);
+          rm.setLayerMask(ri, 0xff, layer);
+          _vis.renderableEntities.push_back(e);
+
+          const size_t pcount = rm.getPrimitiveCount(ri);
+          for (size_t p = 0; p < pcount; ++p)
+          {
+            filament::MaterialInstance *orig = rm.getMaterialInstanceAt(ri, p);
+            filament::MaterialInstance *bound = orig;
+            if (customOverride)
+            {
+              rm.setMaterialInstanceAt(ri, p, customOverride);
+              bound = customOverride;
+            }
+            _vis.primSlots.push_back(
+                {e, p, orig, customOverride, bound, false,
+                 (customOverride && _vis.primSlots.empty())});
+          }
+        }
+        // Track ownership of customOverride cleanly on first slot if created
+        if (customOverride && _vis.primSlots.empty())
+          this->engine_->destroy(customOverride);
+
+        _vis.gltfCacheKey = _resolvedPath;
+        _vis.gltfInstance = inst;
+        _vis.unscaledLocalAabb = it->second.localAabb;
+        _vis.gltfResolvedPath = _resolvedPath;
+        if (it->second.blas)
+        {
+          _vis.blasList.push_back(it->second.blas);
+          _vis.gltfBlasPending = false;
+        }
+        else
+        {
+          _vis.gltfBlasPending = true;
+        }
+
+        if (_vis.visible && this->scene_ && !_vis.renderableEntities.empty())
+        {
+          this->scene_->addEntities(
+              _vis.renderableEntities.data(), _vis.renderableEntities.size());
+          _vis.inScene = true;
+        }
+        return true;
+      }
+    }
+  }
+
+  // Fallback path: Assimp / gz::common::MeshManager (.dae, .obj, .stl, submeshes)
+  const gz::common::Mesh *cmesh =
+      gz::common::MeshManager::Instance()->Load(_resolvedPath);
+  if (!cmesh)
+    return false;
+
+  const std::string cacheKey =
+      _resolvedPath + "|" + _submeshName + "|" + (_centerSubmesh ? "1" : "0");
+  auto cit = this->assimpMeshCache_.find(cacheKey);
+  std::vector<std::shared_ptr<SharedSubMeshGpu>> subGpus;
+  std::vector<MaterialParamsCache> subMats;
+  const fs::path meshDir = fs::path(_resolvedPath).parent_path();
+
+  auto extractSubMat = [&](const gz::common::SubMesh &_sub) -> MaterialParamsCache {
+    MaterialParamsCache mp;
+    const auto matIdx = _sub.GetMaterialIndex();
+    if (matIdx.has_value())
+    {
+      if (const auto gm = cmesh->MaterialByIndex(matIdx.value()))
+      {
+        const auto diff = gm->Diffuse();
+        const auto em = gm->Emissive();
+        mp.baseColor[0] = diff.R();
+        mp.baseColor[1] = diff.G();
+        mp.baseColor[2] = diff.B();
+        mp.baseColor[3] = diff.A();
+        mp.emissive[0] = em.R();
+        mp.emissive[1] = em.G();
+        mp.emissive[2] = em.B();
+        mp.transparency = static_cast<float>(gm->Transparency());
+        mp.lightingEnabled = gm->Lighting();
+
+        auto resolveTex = [&](const std::string &_t) -> std::string {
+          if (_t.empty())
+            return {};
+          if (fs::exists(_t))
+            return _t;
+          const fs::path cand = meshDir / _t;
+          if (fs::exists(cand))
+            return cand.string();
+          return {};
+        };
+
+        if (const auto *pbr = gm->PbrMaterial())
+        {
+          mp.roughness = static_cast<float>(pbr->Roughness());
+          mp.metallic = static_cast<float>(pbr->Metalness());
+          mp.albedoPath = resolveTex(pbr->AlbedoMap());
+          mp.normalPath = resolveTex(pbr->NormalMap());
+          mp.roughnessPath = resolveTex(pbr->RoughnessMap());
+          mp.metalnessPath = resolveTex(pbr->MetalnessMap());
+          mp.emissivePath = resolveTex(pbr->EmissiveMap());
+          mp.lightMapPath = resolveTex(pbr->LightMap());
+        }
+        if (mp.albedoPath.empty() && !gm->TextureImage().empty())
+          mp.albedoPath = resolveTex(gm->TextureImage());
+      }
+    }
+    return mp;
+  };
+
+  for (unsigned int i = 0; i < cmesh->SubMeshCount(); ++i)
+  {
+    auto sub = cmesh->SubMeshByIndex(i).lock();
+    if (!sub)
+      continue;
+    if (!_submeshName.empty() && sub->Name() != _submeshName)
+      continue;
+    if (sub->SubMeshPrimitiveType() != gz::common::SubMesh::TRIANGLES)
+      continue;
+    subMats.push_back(_matOverride ? *_matOverride : extractSubMat(*sub));
+  }
+
+  if (cit != this->assimpMeshCache_.end())
+  {
+    subGpus = cit->second;
+  }
+  else
+  {
+    for (unsigned int i = 0; i < cmesh->SubMeshCount(); ++i)
+    {
+      auto sub = cmesh->SubMeshByIndex(i).lock();
+      if (!sub)
+        continue;
+      if (!_submeshName.empty() && sub->Name() != _submeshName)
+        continue;
+      if (sub->SubMeshPrimitiveType() != gz::common::SubMesh::TRIANGLES)
+        continue;
+      const unsigned int nv = sub->VertexCount();
+      const unsigned int ni = sub->IndexCount();
+      if (nv == 0 || ni == 0)
+        continue;
+
+      gz::math::Vector3d center(0, 0, 0);
+      if (_centerSubmesh)
+        center = (sub->Min() + sub->Max()) * 0.5;
+
+      CpuMeshData cpu;
+      cpu.positions.resize(nv);
+      for (unsigned int j = 0; j < nv; ++j)
+      {
+        const auto v = sub->Vertex(j) - center;
+        cpu.positions[j] = {static_cast<float>(v.X()), static_cast<float>(v.Y()),
+                            static_cast<float>(v.Z())};
+      }
+      if (sub->NormalCount() == nv)
+      {
+        cpu.normals.resize(nv);
+        for (unsigned int j = 0; j < nv; ++j)
+        {
+          const auto n = sub->Normal(j);
+          cpu.normals[j] = {static_cast<float>(n.X()), static_cast<float>(n.Y()),
+                            static_cast<float>(n.Z())};
+        }
+      }
+      if (sub->TexCoordCountBySet(0u) == nv)
+      {
+        cpu.uvs.resize(nv * 2u);
+        for (unsigned int j = 0; j < nv; ++j)
+        {
+          const auto uv = sub->TexCoordBySet(j, 0u);
+          cpu.uvs[j * 2u + 0u] = static_cast<float>(uv.X());
+          cpu.uvs[j * 2u + 1u] = static_cast<float>(uv.Y());
+        }
+      }
+      cpu.indices.resize(ni);
+      for (unsigned int j = 0; j < ni; ++j)
+        cpu.indices[j] = static_cast<uint32_t>(sub->Index(j));
+
+      if (auto gpu = this->BuildSharedGpuMesh(cpu, false))
+        subGpus.push_back(std::move(gpu));
+    }
+    this->assimpMeshCache_[cacheKey] = subGpus;
+  }
+
+  if (subGpus.empty())
+    return false;
+
+  auto &tm = this->engine_->getTransformManager();
+  const uint8_t layer = this->AllocVisualLayer(_vis.visibilityFlags);
+
+  for (size_t i = 0; i < subGpus.size(); ++i)
+  {
+    const auto &gpu = subGpus[i];
+    const MaterialParamsCache &mp =
+        (i < subMats.size()) ? subMats[i] : MaterialParamsCache{};
+    filament::MaterialInstance *mi = this->CreatePbrMaterialInstance(mp);
+    if (!mi)
+      continue;
+
+    const ::utils::Entity ent = ::utils::EntityManager::get().create();
+    tm.create(ent, tm.getInstance(_vis.rootEntity));
+
+    const filament::Box fbox = filament::Box().set(
+        {gpu->localAabb.bmin.x, gpu->localAabb.bmin.y, gpu->localAabb.bmin.z},
+        {gpu->localAabb.bmax.x, gpu->localAabb.bmax.y, gpu->localAabb.bmax.z});
+
+    filament::RenderableManager::Builder(1)
+        .boundingBox(fbox)
+        .geometry(0, filament::RenderableManager::PrimitiveType::TRIANGLES,
+                  gpu->vb, gpu->ib, 0, gpu->indexCount)
+        .material(0, mi)
+        .culling(true)
+        .receiveShadows(mp.receiveShadows)
+        .castShadows(_vis.castShadows && mp.castShadows)
+        .layerMask(0xff, layer)
+        .build(*this->engine_, ent);
+
+    _vis.renderableEntities.push_back(ent);
+    _vis.primSlots.push_back({ent, 0, mi, nullptr, mi, true, false});
+    _vis.subMeshRefs.push_back(gpu);
+    _vis.unscaledLocalAabb.Expand(gpu->localAabb);
+    if (gpu->blas)
+      _vis.blasList.push_back(gpu->blas);
+  }
+
+  if (_vis.visible && this->scene_ && !_vis.renderableEntities.empty())
+  {
+    this->scene_->addEntities(
+        _vis.renderableEntities.data(), _vis.renderableEntities.size());
+    _vis.inScene = true;
+  }
+  return !_vis.renderableEntities.empty();
+}
+
+void FilamentSceneEngine::SetVisualTransform(
+    FilamentVisualHandle &_vis,
+    ::utils::Entity _parentEntity,
+    const gz::math::Pose3d &_localPose,
+    const gz::math::Vector3d &_localScale)
+{
+  if (!this->engine_ || _vis.rootEntity.isNull())
+    return;
+  auto &tm = this->engine_->getTransformManager();
+  const auto inst = tm.getInstance(_vis.rootEntity);
+  if (!_parentEntity.isNull() && tm.hasComponent(_parentEntity))
+    tm.setParent(inst, tm.getInstance(_parentEntity));
+  else
+    tm.setParent(inst, {});
+  tm.setTransform(inst, ToFilamentMat4(_localPose, _localScale));
+}
+
+void FilamentSceneEngine::SetVisualMaterialOverride(
+    FilamentVisualHandle &_vis, const MaterialParamsCache &_mat)
+{
+  if (!this->engine_)
+    return;
+  auto &rm = this->engine_->getRenderableManager();
+  filament::MaterialInstance *mi = this->CreatePbrMaterialInstance(
+      _mat, _vis.transparency > 0.001f,
+      (_vis.transparency > 0.001f) ? _vis.transparency : -1.0f);
+  if (!mi)
+    return;
+
+  std::vector<filament::MaterialInstance *> toDestroy;
+  for (size_t i = 0; i < _vis.primSlots.size(); ++i)
+  {
+    auto &slot = _vis.primSlots[i];
+    if (slot.ownsOverrideMat && slot.overrideMat)
+      toDestroy.push_back(slot.overrideMat);
+    slot.overrideMat = mi;
+    slot.ownsOverrideMat = (i == 0);
+    slot.currentMat = mi;
+    if (rm.hasComponent(slot.entity))
+      rm.setMaterialInstanceAt(rm.getInstance(slot.entity), slot.primitiveIndex, mi);
+  }
+  for (auto *oldMi : toDestroy)
+    this->engine_->destroy(oldMi);
+  if (_vis.primSlots.empty())
+    this->engine_->destroy(mi);
+}
+
+void FilamentSceneEngine::EnsureVisualWireframe(FilamentVisualHandle &_vis)
+{
+  if (!this->engine_ || !_vis.wireEntity.isNull())
+    return;
+
+  auto *overlayMat = this->GetMaterial("rf_overlay");
+  if (!overlayMat)
+    return;
+  _vis.wireMat = overlayMat->createInstance();
+  _vis.wireMat->setParameter("tint", filament::math::float4{1.0f, 1.0f, 1.0f, 1.0f});
+
+  // Use submesh's prebuilt wire buffers if available, else build AABB 12-edge box
+  filament::VertexBuffer *vb = nullptr;
+  filament::IndexBuffer *ib = nullptr;
+  uint32_t idxCount = 0;
+
+  if (!_vis.subMeshRefs.empty() && _vis.subMeshRefs[0] &&
+      _vis.subMeshRefs[0]->wireVb && _vis.subMeshRefs[0]->wireIb)
+  {
+    vb = _vis.subMeshRefs[0]->wireVb;
+    ib = _vis.subMeshRefs[0]->wireIb;
+    idxCount = _vis.subMeshRefs[0]->wireIndexCount;
+  }
+  else
+  {
+    BvhAabb b = _vis.unscaledLocalAabb;
+    if (!b.Valid())
+    {
+      b.bmin = {-0.5f, -0.5f, -0.5f};
+      b.bmax = {0.5f, 0.5f, 0.5f};
+    }
+    using namespace filament::math;
+    auto *p = new float3[8]{
+        {b.bmin.x, b.bmin.y, b.bmin.z}, {b.bmax.x, b.bmin.y, b.bmin.z},
+        {b.bmax.x, b.bmax.y, b.bmin.z}, {b.bmin.x, b.bmax.y, b.bmin.z},
+        {b.bmin.x, b.bmin.y, b.bmax.z}, {b.bmax.x, b.bmin.y, b.bmax.z},
+        {b.bmax.x, b.bmax.y, b.bmax.z}, {b.bmin.x, b.bmax.y, b.bmax.z}};
+    auto *c = new float4[8];
+    for (int i = 0; i < 8; ++i)
+      c[i] = {1.0f, 1.0f, 1.0f, 1.0f};
+    auto *idx = new uint32_t[24]{
+        0, 1, 1, 2, 2, 3, 3, 0,
+        4, 5, 5, 6, 6, 7, 7, 4,
+        0, 4, 1, 5, 2, 6, 3, 7};
+    auto wireGpu = std::make_shared<SharedSubMeshGpu>();
+    wireGpu->wireVb = filament::VertexBuffer::Builder()
+                          .vertexCount(8)
+                          .bufferCount(2)
+                          .attribute(filament::VertexAttribute::POSITION, 0,
+                                     filament::VertexBuffer::AttributeType::FLOAT3)
+                          .attribute(filament::VertexAttribute::COLOR, 1,
+                                     filament::VertexBuffer::AttributeType::FLOAT4)
+                          .build(*this->engine_);
+    wireGpu->wireVb->setBufferAt(
+        *this->engine_, 0,
+        filament::VertexBuffer::BufferDescriptor(
+            p, sizeof(float3) * 8, &FreeArrayBuffer<float3>));
+    wireGpu->wireVb->setBufferAt(
+        *this->engine_, 1,
+        filament::VertexBuffer::BufferDescriptor(
+            c, sizeof(float4) * 8, &FreeArrayBuffer<float4>));
+    wireGpu->wireIb = filament::IndexBuffer::Builder()
+                          .indexCount(24)
+                          .bufferType(filament::IndexBuffer::IndexType::UINT)
+                          .build(*this->engine_);
+    wireGpu->wireIb->setBuffer(
+        *this->engine_,
+        filament::IndexBuffer::BufferDescriptor(
+            idx, sizeof(uint32_t) * 24, &FreeArrayBuffer<uint32_t>));
+    wireGpu->wireIndexCount = 24;
+    vb = wireGpu->wireVb;
+    ib = wireGpu->wireIb;
+    idxCount = 24;
+    _vis.subMeshRefs.push_back(std::move(wireGpu));
+  }
+
+  _vis.wireEntity = ::utils::EntityManager::get().create();
+  auto &tm = this->engine_->getTransformManager();
+  tm.create(_vis.wireEntity, tm.getInstance(_vis.rootEntity));
+  const filament::Box fbox = filament::Box().set(
+      {_vis.unscaledLocalAabb.bmin.x, _vis.unscaledLocalAabb.bmin.y,
+       _vis.unscaledLocalAabb.bmin.z},
+      {_vis.unscaledLocalAabb.bmax.x, _vis.unscaledLocalAabb.bmax.y,
+       _vis.unscaledLocalAabb.bmax.z});
+  filament::RenderableManager::Builder(1)
+      .boundingBox(fbox)
+      .geometry(0, filament::RenderableManager::PrimitiveType::LINES,
+                vb, ib, 0, idxCount)
+      .material(0, _vis.wireMat)
+      .culling(false)
+      .castShadows(false)
+      .receiveShadows(false)
+      .layerMask(0xff, this->AllocVisualLayer(_vis.visibilityFlags))
+      .build(*this->engine_, _vis.wireEntity);
+}
+
+void FilamentSceneEngine::ApplyVisualVisualState(
+    FilamentVisualHandle &_vis,
+    bool _visible,
+    uint32_t _visFlags,
+    bool _wireframe,
+    bool _castShadows,
+    bool _depthCheck,
+    float _transparency)
+{
+  if (!this->engine_ || !this->scene_)
+    return;
+
+  const bool oldXrayActive = (!_vis.depthCheckEnabled && _vis.visible && _vis.inScene);
+
+  _vis.visible = _visible;
+  _vis.visibilityFlags = _visFlags;
+  _vis.wireframe = _wireframe;
+  _vis.castShadows = _castShadows;
+  _vis.depthCheckEnabled = _depthCheck;
+  _vis.transparency = std::clamp(_transparency, 0.0f, 1.0f);
+
+  auto &rm = this->engine_->getRenderableManager();
+  const uint8_t layer = this->AllocVisualLayer(_visFlags);
+  const uint8_t channel = _depthCheck ? 2u : 6u;
+  const bool globalShadows =
+      (this->quality_.enabledFeatures & proto::kFeatureShadows) != 0u;
+
+  for (const ::utils::Entity e : _vis.renderableEntities)
+  {
+    if (!rm.hasComponent(e))
+      continue;
+    const auto ri = rm.getInstance(e);
+    rm.setLayerMask(ri, 0xff, layer);
+    rm.setCastShadows(ri, globalShadows && _castShadows && _vis.transparency < 0.5f);
+    rm.setChannel(ri, channel);
+  }
+
+  // Handle wireframe vs solid visibility in scene
+  if (_wireframe && _visible)
+  {
+    this->EnsureVisualWireframe(_vis);
+    if (_vis.inScene && !_vis.renderableEntities.empty())
+    {
+      this->scene_->removeEntities(
+          _vis.renderableEntities.data(), _vis.renderableEntities.size());
+      _vis.inScene = false;
+    }
+    if (!_vis.wireEntity.isNull())
+    {
+      if (rm.hasComponent(_vis.wireEntity))
+      {
+        const auto wi = rm.getInstance(_vis.wireEntity);
+        rm.setLayerMask(wi, 0xff, layer);
+        rm.setChannel(wi, channel);
+      }
+      this->scene_->addEntity(_vis.wireEntity);
+    }
+  }
+  else
+  {
+    if (!_vis.wireEntity.isNull())
+      this->scene_->remove(_vis.wireEntity);
+    if (_visible && !_vis.inScene && !_vis.renderableEntities.empty())
+    {
+      this->scene_->addEntities(
+          _vis.renderableEntities.data(), _vis.renderableEntities.size());
+      _vis.inScene = true;
+    }
+    else if (!_visible && _vis.inScene && !_vis.renderableEntities.empty())
+    {
+      this->scene_->removeEntities(
+          _vis.renderableEntities.data(), _vis.renderableEntities.size());
+      _vis.inScene = false;
+    }
+  }
+
+  const bool newXrayActive = (!_vis.depthCheckEnabled && _vis.visible && _vis.inScene);
+  if (newXrayActive != oldXrayActive)
+    this->UpdateXrayChannelCount(newXrayActive ? +1 : -1);
+}
+
+void FilamentSceneEngine::EnsureVisualBlas(FilamentVisualHandle &_vis)
+{
+  if (!_vis.gltfBlasPending || _vis.gltfResolvedPath.empty())
+    return;
+  _vis.gltfBlasPending = false;
+
+  auto it = this->gltfCache_.find(_vis.gltfResolvedPath);
+  if (it == this->gltfCache_.end())
+    return;
+
+  if (!it->second.blasAttempted)
+  {
+    it->second.blasAttempted = true;
+    std::vector<BvhVec3> pos;
+    std::vector<uint32_t> idx;
+    if (ExtractGltfTriangles(_vis.gltfResolvedPath, pos, idx) && !idx.empty())
+    {
+      auto blas = std::make_shared<MeshBlas>();
+      blas->Build(pos, idx);
+      if (!blas->Empty())
+        it->second.blas = std::move(blas);
+    }
+    else
+    {
+      // Draco or complex glTF fallback: load via gz::common::MeshManager
+      if (const gz::common::Mesh *cm =
+              gz::common::MeshManager::Instance()->Load(_vis.gltfResolvedPath))
+      {
+        for (unsigned int s = 0; s < cm->SubMeshCount(); ++s)
+        {
+          auto sub = cm->SubMeshByIndex(s).lock();
+          if (!sub || sub->SubMeshPrimitiveType() != gz::common::SubMesh::TRIANGLES)
+            continue;
+          const uint32_t base = static_cast<uint32_t>(pos.size());
+          for (unsigned int v = 0; v < sub->VertexCount(); ++v)
+          {
+            const auto p = sub->Vertex(v);
+            pos.push_back({static_cast<float>(p.X()), static_cast<float>(p.Y()),
+                           static_cast<float>(p.Z())});
+          }
+          for (unsigned int ii = 0; ii < sub->IndexCount(); ++ii)
+            idx.push_back(base + static_cast<uint32_t>(sub->Index(ii)));
+        }
+        if (!idx.empty())
+        {
+          auto blas = std::make_shared<MeshBlas>();
+          blas->Build(pos, idx);
+          if (!blas->Empty())
+            it->second.blas = std::move(blas);
+        }
+      }
+    }
+  }
+
+  if (it->second.blas)
+  {
+    _vis.blasList.clear();
+    _vis.blasList.push_back(it->second.blas);
+  }
+}
+
+// ===========================================================================
+// Dynamic Overlay Geometry
+// ===========================================================================
+
+void FilamentSceneEngine::DestroyDynamicGeom(
+    std::unique_ptr<FilamentDynamicGeomHandle> &_dg)
+{
+  if (!_dg || !this->engine_)
+  {
+    _dg.reset();
+    return;
+  }
+  this->activeDynGeoms_.erase(
+      std::remove(this->activeDynGeoms_.begin(), this->activeDynGeoms_.end(),
+                  _dg.get()),
+      this->activeDynGeoms_.end());
+  if (_dg->isXray && _dg->inScene)
+    this->UpdateXrayChannelCount(-1);
+  if (_dg->inScene && this->scene_ && !_dg->entity.isNull())
+    this->scene_->remove(_dg->entity);
+  if (!_dg->entity.isNull())
+  {
+    this->engine_->getRenderableManager().destroy(_dg->entity);
+    this->engine_->getTransformManager().destroy(_dg->entity);
+    ::utils::EntityManager::get().destroy(_dg->entity);
+  }
+  if (_dg->mat) this->engine_->destroy(_dg->mat);
+  if (_dg->vb) this->engine_->destroy(_dg->vb);
+  if (_dg->ib) this->engine_->destroy(_dg->ib);
+  _dg.reset();
+}
+
+std::unique_ptr<FilamentDynamicGeomHandle>
+FilamentSceneEngine::CreateOrUpdateDynamicGeom(
+    std::unique_ptr<FilamentDynamicGeomHandle> _existing,
+    ::utils::Entity _parentEntity,
+    const proto::DynamicGeometryUpsert &_g,
+    const MaterialParamsCache *_mat,
+    bool _depthCheckEnabled,
+    bool _visible,
+    uint32_t _visFlags)
+{
+  if (_existing)
+    this->DestroyDynamicGeom(_existing);
+  if (!this->engine_ || _g.positions.size() < 3u)
+    return nullptr;
+
+  using namespace filament::math;
+  const size_t vcount = _g.positions.size() / 3u;
+  const bool hasColors = (_g.colors.size() >= vcount * 4u);
+  const bool isXray = !_depthCheckEnabled || (_mat && !_mat->depthCheckEnabled);
+
+  float tint[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+  if (_mat)
+  {
+    tint[0] = _mat->baseColor[0];
+    tint[1] = _mat->baseColor[1];
+    tint[2] = _mat->baseColor[2];
+    tint[3] = std::min(_mat->baseColor[3], 1.0f - _mat->transparency);
+  }
+
+  auto dg = std::make_unique<FilamentDynamicGeomHandle>();
+  dg->isXray = isXray;
+  dg->visible = _visible;
+  dg->visibilityFlags = _visFlags;
+
+  std::vector<uint32_t> rawIdx;
+  if (!_g.indices.empty())
+  {
+    rawIdx = _g.indices;
+  }
+  else
+  {
+    rawIdx.resize(vcount);
+    for (size_t i = 0; i < vcount; ++i)
+      rawIdx[i] = static_cast<uint32_t>(i);
+  }
+
+  BvhAabb bounds;
+  for (size_t i = 0; i < vcount; ++i)
+  {
+    bounds.Expand({_g.positions[i * 3 + 0], _g.positions[i * 3 + 1],
+                   _g.positions[i * 3 + 2]});
+  }
+  if (!bounds.Valid())
+    return nullptr;
+
+  auto &tm = this->engine_->getTransformManager();
+  dg->entity = ::utils::EntityManager::get().create();
+  if (!_parentEntity.isNull() && tm.hasComponent(_parentEntity))
+    tm.create(dg->entity, tm.getInstance(_parentEntity));
+  else
+    tm.create(dg->entity);
+
+  const uint8_t layer = this->AllocVisualLayer(_visFlags);
+  const filament::Box fbox = filament::Box().set(
+      {bounds.bmin.x - 0.1f, bounds.bmin.y - 0.1f, bounds.bmin.z - 0.1f},
+      {bounds.bmax.x + 0.1f, bounds.bmax.y + 0.1f, bounds.bmax.z + 0.1f});
+
+  if (_g.prim_type == proto::DynamicPrimType::Points)
+  {
+    // Expand each point into a camera-facing quad (4 verts, 6 indices)
+    dg->isPoints = true;
+    auto *mat = this->GetMaterial("rf_overlay_points");
+    if (!mat)
+      return nullptr;
+    dg->mat = mat->createInstance();
+    dg->mat->setParameter("pointSize", std::max(2.0f, _g.line_width * 2.0f));
+    dg->mat->setParameter("tint", float4{tint[0], tint[1], tint[2], tint[3]});
+    if (isXray)
+    {
+      dg->mat->setDepthCulling(false);
+      dg->mat->setDepthWrite(false);
+    }
+
+    const size_t np = rawIdx.size();
+    const uint32_t qv = static_cast<uint32_t>(np * 4u);
+    const uint32_t qi = static_cast<uint32_t>(np * 6u);
+    auto *pos = new float3[qv];
+    auto *col = new float4[qv];
+    auto *corners = new float2[qv];
+    auto *idx = new uint32_t[qi];
+    const float2 ctab[4] = {{-1, -1}, {1, -1}, {1, 1}, {-1, 1}};
+    for (size_t i = 0; i < np; ++i)
+    {
+      const uint32_t vi = std::min<uint32_t>(rawIdx[i], static_cast<uint32_t>(vcount - 1));
+      const float3 p{_g.positions[vi * 3], _g.positions[vi * 3 + 1],
+                     _g.positions[vi * 3 + 2]};
+      const float4 c = hasColors
+                           ? float4{_g.colors[vi * 4], _g.colors[vi * 4 + 1],
+                                    _g.colors[vi * 4 + 2], _g.colors[vi * 4 + 3]}
+                           : float4{1, 1, 1, 1};
+      const uint32_t b = static_cast<uint32_t>(i * 4u);
+      for (int k = 0; k < 4; ++k)
+      {
+        pos[b + k] = p;
+        col[b + k] = c;
+        corners[b + k] = ctab[k];
+      }
+      idx[i * 6 + 0] = b + 0;
+      idx[i * 6 + 1] = b + 1;
+      idx[i * 6 + 2] = b + 2;
+      idx[i * 6 + 3] = b + 0;
+      idx[i * 6 + 4] = b + 2;
+      idx[i * 6 + 5] = b + 3;
+    }
+    using AT = filament::VertexBuffer::AttributeType;
+    using VA = filament::VertexAttribute;
+    dg->vb = filament::VertexBuffer::Builder()
+                 .vertexCount(qv)
+                 .bufferCount(3)
+                 .attribute(VA::POSITION, 0, AT::FLOAT3)
+                 .attribute(VA::COLOR, 1, AT::FLOAT4)
+                 .attribute(VA::CUSTOM0, 2, AT::FLOAT2)
+                 .build(*this->engine_);
+    dg->vb->setBufferAt(*this->engine_, 0,
+                        filament::VertexBuffer::BufferDescriptor(
+                            pos, sizeof(float3) * qv, &FreeArrayBuffer<float3>));
+    dg->vb->setBufferAt(*this->engine_, 1,
+                        filament::VertexBuffer::BufferDescriptor(
+                            col, sizeof(float4) * qv, &FreeArrayBuffer<float4>));
+    dg->vb->setBufferAt(*this->engine_, 2,
+                        filament::VertexBuffer::BufferDescriptor(
+                            corners, sizeof(float2) * qv, &FreeArrayBuffer<float2>));
+    dg->ib = filament::IndexBuffer::Builder()
+                 .indexCount(qi)
+                 .bufferType(filament::IndexBuffer::IndexType::UINT)
+                 .build(*this->engine_);
+    dg->ib->setBuffer(*this->engine_,
+                      filament::IndexBuffer::BufferDescriptor(
+                          idx, sizeof(uint32_t) * qi, &FreeArrayBuffer<uint32_t>));
+
+    filament::RenderableManager::Builder(1)
+        .boundingBox(fbox)
+        .geometry(0, filament::RenderableManager::PrimitiveType::TRIANGLES,
+                  dg->vb, dg->ib, 0, qi)
+        .material(0, dg->mat)
+        .culling(false)
+        .castShadows(false)
+        .receiveShadows(false)
+        .layerMask(0xff, layer)
+        .channel(isXray ? 6u : 2u)
+        .priority(7u)
+        .build(*this->engine_, dg->entity);
+  }
+  else
+  {
+    // Convert LineStrip / TriangleStrip / TriangleFan into explicit LINES or TRIANGLES
+    filament::RenderableManager::PrimitiveType fpt =
+        filament::RenderableManager::PrimitiveType::LINES;
+    std::vector<uint32_t> expanded;
+
+    if (_g.prim_type == proto::DynamicPrimType::Lines)
+    {
+      fpt = filament::RenderableManager::PrimitiveType::LINES;
+      const size_t pairs = rawIdx.size() / 2u;
+      expanded.assign(rawIdx.begin(), rawIdx.begin() + pairs * 2u);
+    }
+    else if (_g.prim_type == proto::DynamicPrimType::LineStrip)
+    {
+      fpt = filament::RenderableManager::PrimitiveType::LINES;
+      for (size_t i = 0; i + 1 < rawIdx.size(); ++i)
+      {
+        expanded.push_back(rawIdx[i]);
+        expanded.push_back(rawIdx[i + 1]);
+      }
+    }
+    else if (_g.prim_type == proto::DynamicPrimType::Triangles)
+    {
+      fpt = filament::RenderableManager::PrimitiveType::TRIANGLES;
+      const size_t tris = rawIdx.size() / 3u;
+      expanded.assign(rawIdx.begin(), rawIdx.begin() + tris * 3u);
+    }
+    else if (_g.prim_type == proto::DynamicPrimType::TriangleStrip)
+    {
+      fpt = filament::RenderableManager::PrimitiveType::TRIANGLES;
+      for (size_t i = 0; i + 2 < rawIdx.size(); ++i)
+      {
+        expanded.push_back(rawIdx[i]);
+        expanded.push_back(rawIdx[(i & 1u) ? (i + 2) : (i + 1)]);
+        expanded.push_back(rawIdx[(i & 1u) ? (i + 1) : (i + 2)]);
+      }
+    }
+    else if (_g.prim_type == proto::DynamicPrimType::TriangleFan)
+    {
+      fpt = filament::RenderableManager::PrimitiveType::TRIANGLES;
+      for (size_t i = 1; i + 1 < rawIdx.size(); ++i)
+      {
+        expanded.push_back(rawIdx[0]);
+        expanded.push_back(rawIdx[i]);
+        expanded.push_back(rawIdx[i + 1]);
+      }
+    }
+
+    if (expanded.empty())
+    {
+      this->DestroyDynamicGeom(dg);
+      return nullptr;
+    }
+
+    auto *mat = this->GetMaterial(isXray ? "rf_overlay_xray" : "rf_overlay");
+    if (!mat)
+    {
+      this->DestroyDynamicGeom(dg);
+      return nullptr;
+    }
+    dg->mat = mat->createInstance();
+    dg->mat->setParameter("tint", float4{tint[0], tint[1], tint[2], tint[3]});
+
+    const uint32_t nv = static_cast<uint32_t>(vcount);
+    const uint32_t ni = static_cast<uint32_t>(expanded.size());
+    auto *pos = new float3[nv];
+    auto *col = new float4[nv];
+    for (uint32_t i = 0; i < nv; ++i)
+    {
+      pos[i] = {_g.positions[i * 3], _g.positions[i * 3 + 1],
+                _g.positions[i * 3 + 2]};
+      col[i] = hasColors
+                   ? float4{_g.colors[i * 4], _g.colors[i * 4 + 1],
+                            _g.colors[i * 4 + 2], _g.colors[i * 4 + 3]}
+                   : float4{1, 1, 1, 1};
+    }
+    auto *idx = new uint32_t[ni];
+    std::memcpy(idx, expanded.data(), sizeof(uint32_t) * ni);
+
+    using AT = filament::VertexBuffer::AttributeType;
+    using VA = filament::VertexAttribute;
+    dg->vb = filament::VertexBuffer::Builder()
+                 .vertexCount(nv)
+                 .bufferCount(2)
+                 .attribute(VA::POSITION, 0, AT::FLOAT3)
+                 .attribute(VA::COLOR, 1, AT::FLOAT4)
+                 .build(*this->engine_);
+    dg->vb->setBufferAt(*this->engine_, 0,
+                        filament::VertexBuffer::BufferDescriptor(
+                            pos, sizeof(float3) * nv, &FreeArrayBuffer<float3>));
+    dg->vb->setBufferAt(*this->engine_, 1,
+                        filament::VertexBuffer::BufferDescriptor(
+                            col, sizeof(float4) * nv, &FreeArrayBuffer<float4>));
+    dg->ib = filament::IndexBuffer::Builder()
+                 .indexCount(ni)
+                 .bufferType(filament::IndexBuffer::IndexType::UINT)
+                 .build(*this->engine_);
+    dg->ib->setBuffer(*this->engine_,
+                      filament::IndexBuffer::BufferDescriptor(
+                          idx, sizeof(uint32_t) * ni, &FreeArrayBuffer<uint32_t>));
+
+    filament::RenderableManager::Builder(1)
+        .boundingBox(fbox)
+        .geometry(0, fpt, dg->vb, dg->ib, 0, ni)
+        .material(0, dg->mat)
+        .culling(false)
+        .castShadows(false)
+        .receiveShadows(false)
+        .layerMask(0xff, layer)
+        .channel(isXray ? 6u : 2u)
+        .priority(7u)
+        .build(*this->engine_, dg->entity);
+
+    if (fpt == filament::RenderableManager::PrimitiveType::TRIANGLES)
+    {
+      dg->triBlas = std::make_shared<MeshBlas>();
+      dg->triBlas->Build(_g.positions.data(), vcount, expanded.data(), ni);
+    }
+  }
+
+  if (_visible && this->scene_)
+  {
+    this->scene_->addEntity(dg->entity);
+    dg->inScene = true;
+    if (isXray)
+      this->UpdateXrayChannelCount(+1);
+  }
+  this->activeDynGeoms_.push_back(dg.get());
+  return dg;
+}
+
+// ===========================================================================
+// Lights & Shadow Configuration
+// ===========================================================================
+
+void FilamentSceneEngine::ConfigureLightShadows(
+    filament::LightManager::ShadowOptions &_opts,
+    filament::LightManager::Type _type,
+    float _bulbRadius) const
+{
+  const auto tier = this->quality_.tier;
+  const bool pcss = (tier >= proto::QualityTier::High);
+
+  size_t localShadowCasters = 0u;
+  for (const auto *l : this->allLights_)
+  {
+    if (l && l->specCastShadows &&
+        l->type != filament::LightManager::Type::DIRECTIONAL &&
+        l->type != filament::LightManager::Type::SUN)
+    {
+      ++localShadowCasters;
+    }
+  }
+  const bool manyLocalShadows = (localShadowCasters > 4u);
+
+  const bool isDir = (_type == filament::LightManager::Type::DIRECTIONAL ||
+                      _type == filament::LightManager::Type::SUN);
+  if (isDir)
+  {
+    _opts.mapSize = (tier >= proto::QualityTier::Medium) ? 2048u : 1024u;
+    _opts.shadowCascades = (tier >= proto::QualityTier::High)
+                               ? 4u
+                               : ((tier == proto::QualityTier::Medium) ? 3u : 2u);
+    filament::LightManager::ShadowCascades::computePracticalSplits(
+        _opts.cascadeSplitPositions, _opts.shadowCascades, 0.1f, 120.0f, 0.92f);
+    _opts.shadowFar = 120.0f;
+    _opts.shadowBulbRadius = std::max(0.02f, _bulbRadius);
+  }
+  else if (_type == filament::LightManager::Type::SPOT ||
+           _type == filament::LightManager::Type::FOCUSED_SPOT)
+  {
+    if (tier == proto::QualityTier::Low)
+      _opts.mapSize = 512u;
+    else if (manyLocalShadows && tier < proto::QualityTier::Ultra)
+      _opts.mapSize = 512u;
+    else
+      _opts.mapSize = 1024u;
+    _opts.shadowBulbRadius = std::max(0.25f, _bulbRadius);
+  }
+  else
+  {
+    if (tier >= proto::QualityTier::High && !manyLocalShadows)
+      _opts.mapSize = 1024u;
+    else
+      _opts.mapSize = 512u;
+    _opts.shadowBulbRadius = std::max(0.12f, _bulbRadius);
+  }
+
+  if (tier >= proto::QualityTier::Medium)
+  {
+    // Contact shadows only on directional/sun light so multi-spot interiors
+    // (e.g. 8-bay warehouse) don't run 80-160 depth ray-marches per pixel.
+    _opts.screenSpaceContactShadows = isDir;
+    _opts.stepCount = 8u;
+    _opts.maxShadowDistance = (tier == proto::QualityTier::Ultra) ? 0.55f : 0.45f;
+    _opts.lispsm = !pcss;
+    _opts.vsm.elvsm = true;
+    _opts.vsm.blurWidth = 0.0f;
+    _opts.penumbraScale = 1.15f;
+    _opts.maxPenumbraRatio = (tier == proto::QualityTier::Ultra) ? 5.0f : 4.0f;
+    _opts.maxSearchRadius = (tier == proto::QualityTier::Ultra) ? 0.30f : 0.25f;
+  }
+  else
+  {
+    _opts.screenSpaceContactShadows = false;
+  }
+}
+
+void FilamentSceneEngine::UpdateShadowSettingsForAllLights()
+{
+  if (!this->engine_)
+    return;
+  auto &lm = this->engine_->getLightManager();
+  const bool globalShadows =
+      (this->quality_.enabledFeatures & proto::kFeatureShadows) != 0u;
+  for (auto *l : this->allLights_)
+  {
+    if (!l || l->entity.isNull() || !lm.hasComponent(l->entity))
+      continue;
+    const auto inst = lm.getInstance(l->entity);
+    lm.setShadowCaster(inst, globalShadows && l->specCastShadows);
+    filament::LightManager::ShadowOptions so;
+    this->ConfigureLightShadows(so, l->type, l->bulbRadius);
+    lm.setShadowOptions(inst, so);
+  }
+}
+
+std::unique_ptr<FilamentLightHandle> FilamentSceneEngine::CreateLight(
+    const proto::LightUpsert &_l, ::utils::Entity _parentEntity)
+{
+  if (!this->engine_ || !this->scene_)
+    return nullptr;
+
+  auto rec = std::make_unique<FilamentLightHandle>();
+  rec->entity = ::utils::EntityManager::get().create();
+  rec->specCastShadows = _l.cast_shadows;
+  rec->baseIntensity = _l.intensity;
+  rec->range = std::max(0.1f, _l.range);
+  rec->attenC = _l.atten_constant;
+  rec->attenL = _l.atten_linear;
+  rec->attenQ = _l.atten_quadratic;
+  rec->direction = gz::math::Vector3d(_l.direction.x, _l.direction.y, _l.direction.z);
+  if (rec->direction.SquaredLength() < 1e-9)
+    rec->direction.Set(0, 0, -1);
+  rec->direction.Normalize();
+  rec->spotInner = _l.spot_inner_angle;
+  rec->spotOuter = _l.spot_outer_angle;
+  rec->diffuse[0] = _l.diffuse[0];
+  rec->diffuse[1] = _l.diffuse[1];
+  rec->diffuse[2] = _l.diffuse[2];
+
+  switch (_l.kind)
+  {
+    case proto::LightKind::Directional:
+      rec->type = filament::LightManager::Type::DIRECTIONAL;
+      rec->bulbRadius = 0.02f;
+      break;
+    case proto::LightKind::Spot:
+      rec->type = filament::LightManager::Type::SPOT;
+      rec->bulbRadius = 0.35f;
+      break;
+    case proto::LightKind::RectArea:
+    case proto::LightKind::DiskArea:
+      rec->type = filament::LightManager::Type::SPOT;
+      rec->spotInner = 2.0f;
+      rec->spotOuter = 2.95f;
+      rec->bulbRadius = 0.45f;
+      break;
+    case proto::LightKind::Point:
+    case proto::LightKind::SphereArea:
+    default:
+      rec->type = filament::LightManager::Type::POINT;
+      rec->bulbRadius = 0.15f;
+      break;
+  }
+
+  auto &tm = this->engine_->getTransformManager();
+  if (!_parentEntity.isNull() && tm.hasComponent(_parentEntity))
+    tm.create(rec->entity, tm.getInstance(_parentEntity));
+  else
+    tm.create(rec->entity);
+  const gz::math::Pose3d pose(
+      _l.local_pose.px, _l.local_pose.py, _l.local_pose.pz,
+      _l.local_pose.qw, _l.local_pose.qx, _l.local_pose.qy, _l.local_pose.qz);
+  tm.setTransform(tm.getInstance(rec->entity),
+                  ToFilamentMat4(pose, gz::math::Vector3d::One));
+
+  const bool globalShadows =
+      (this->quality_.enabledFeatures & proto::kFeatureShadows) != 0u;
+  filament::LightManager::ShadowOptions so;
+  this->ConfigureLightShadows(so, rec->type, rec->bulbRadius);
+
+  auto lb = filament::LightManager::Builder(rec->type)
+                .color({rec->diffuse[0], rec->diffuse[1], rec->diffuse[2]})
+                .castShadows(globalShadows && rec->specCastShadows)
+                .shadowOptions(so);
+
+  if (rec->type == filament::LightManager::Type::DIRECTIONAL)
+  {
+    const float lux = kPi * std::max(0.0f, rec->baseIntensity) * kRefLux;
+    lb.intensity(lux);
+    lb.direction({static_cast<float>(rec->direction.X()),
+                  static_cast<float>(rec->direction.Y()),
+                  static_cast<float>(rec->direction.Z())});
+  }
+  else
+  {
+    const float candela = ComputeLocalLightCandela(
+        rec->baseIntensity, rec->range, rec->attenC, rec->attenL, rec->attenQ);
+    lb.intensityCandela(candela);
+    lb.falloff(rec->range);
+    if (rec->type == filament::LightManager::Type::SPOT)
+    {
+      lb.direction({static_cast<float>(rec->direction.X()),
+                    static_cast<float>(rec->direction.Y()),
+                    static_cast<float>(rec->direction.Z())});
+      const float outerHalf = std::clamp(rec->spotOuter * 0.5f, 0.05f, 1.55f);
+      const float innerHalf = std::clamp(rec->spotInner * 0.5f, 0.01f, outerHalf);
+      lb.spotLightCone(innerHalf, outerHalf);
+    }
+  }
+
+  lb.build(*this->engine_, rec->entity);
+  this->scene_->addEntity(rec->entity);
+  rec->inScene = true;
+  this->allLights_.push_back(rec.get());
+  if (rec->specCastShadows &&
+      rec->type != filament::LightManager::Type::DIRECTIONAL &&
+      rec->type != filament::LightManager::Type::SUN)
+  {
+    size_t localCasters = 0u;
+    for (const auto *l : this->allLights_)
+    {
+      if (l && l->specCastShadows &&
+          l->type != filament::LightManager::Type::DIRECTIONAL &&
+          l->type != filament::LightManager::Type::SUN)
+      {
+        ++localCasters;
+      }
+    }
+    if (localCasters == 5u)
+      this->UpdateShadowSettingsForAllLights();
+  }
+  return rec;
+}
+
+void FilamentSceneEngine::CreateCliRectLight(
+    const gz::math::Pose3d &_pose,
+    float _width, float _height,
+    float _r, float _g, float _b,
+    float _intensity, float _range)
+{
+  proto::LightUpsert l;
+  l.kind = proto::LightKind::RectArea;
+  l.local_pose.px = _pose.Pos().X();
+  l.local_pose.py = _pose.Pos().Y();
+  l.local_pose.pz = _pose.Pos().Z();
+  l.local_pose.qx = _pose.Rot().X();
+  l.local_pose.qy = _pose.Rot().Y();
+  l.local_pose.qz = _pose.Rot().Z();
+  l.local_pose.qw = _pose.Rot().W();
+  l.direction = {0.0f, 0.0f, -1.0f};
+  l.diffuse[0] = _r;
+  l.diffuse[1] = _g;
+  l.diffuse[2] = _b;
+  // Convert Bevy/Blender rect-light intensity (lumens-ish) to candela-scaled SDF intensity
+  l.intensity = std::max(0.5f, _intensity / 300.0f);
+  l.range = std::max(1.0f, _range);
+  l.atten_constant = 0.0f;
+  l.atten_linear = 0.0f;
+  l.atten_quadratic = 1.0f;
+  l.cast_shadows = true;
+  auto h = this->CreateLight(l, {});
+  if (h)
+  {
+    h->bulbRadius = std::clamp(std::min(_width, _height) * 0.35f, 0.15f, 1.5f);
+    this->cliLights_.push_back(std::move(h));
+  }
+}
+
+void FilamentSceneEngine::SetLightPose(
+    FilamentLightHandle &_l,
+    ::utils::Entity _parentEntity,
+    const gz::math::Pose3d &_pose)
+{
+  if (!this->engine_ || _l.entity.isNull())
+    return;
+  auto &tm = this->engine_->getTransformManager();
+  const auto inst = tm.getInstance(_l.entity);
+  if (!_parentEntity.isNull() && tm.hasComponent(_parentEntity))
+    tm.setParent(inst, tm.getInstance(_parentEntity));
+  else
+    tm.setParent(inst, {});
+  tm.setTransform(inst, ToFilamentMat4(_pose, gz::math::Vector3d::One));
+}
+
+void FilamentSceneEngine::DestroyLight(std::unique_ptr<FilamentLightHandle> &_l)
+{
+  if (!_l || !this->engine_)
+  {
+    _l.reset();
+    return;
+  }
+  this->allLights_.erase(
+      std::remove(this->allLights_.begin(), this->allLights_.end(), _l.get()),
+      this->allLights_.end());
+  if (!_l->entity.isNull())
+  {
+    if (_l->inScene && this->scene_)
+      this->scene_->remove(_l->entity);
+    this->engine_->getLightManager().destroy(_l->entity);
+    this->engine_->getTransformManager().destroy(_l->entity);
+    ::utils::EntityManager::get().destroy(_l->entity);
+  }
+  _l.reset();
+}
+
+// ===========================================================================
+// Offscreen Targets, Cameras & Views
+// ===========================================================================
+
+void FilamentSceneEngine::DestroyOffscreenTarget(OffscreenTarget &_rt)
+{
+  if (!this->engine_)
+    return;
+  if (_rt.target) { this->engine_->destroy(_rt.target); _rt.target = nullptr; }
+  if (_rt.colorTex) { this->engine_->destroy(_rt.colorTex); _rt.colorTex = nullptr; }
+  if (_rt.depthTex) { this->engine_->destroy(_rt.depthTex); _rt.depthTex = nullptr; }
+  _rt.width = 0;
+  _rt.height = 0;
+}
+
+void FilamentSceneEngine::EnsureOffscreenTarget(
+    OffscreenTarget &_rt,
+    uint32_t _w,
+    uint32_t _h,
+    filament::Texture::InternalFormat _fmt)
+{
+  if (!this->engine_ || _w == 0 || _h == 0)
+    return;
+  if (_rt.target && _rt.width == _w && _rt.height == _h && _rt.colorFormat == _fmt)
+    return;
+
+  this->DestroyOffscreenTarget(_rt);
+  _rt.width = _w;
+  _rt.height = _h;
+  _rt.colorFormat = _fmt;
+  _rt.colorTex =
+      filament::Texture::Builder()
+          .width(_w)
+          .height(_h)
+          .levels(1)
+          .format(_fmt)
+          .usage(filament::Texture::Usage::COLOR_ATTACHMENT |
+                 filament::Texture::Usage::SAMPLEABLE |
+                 filament::Texture::Usage::BLIT_SRC)
+          .build(*this->engine_);
+  _rt.depthTex =
+      filament::Texture::Builder()
+          .width(_w)
+          .height(_h)
+          .levels(1)
+          .format(filament::Texture::InternalFormat::DEPTH32F)
+          .usage(filament::Texture::Usage::DEPTH_ATTACHMENT |
+                 filament::Texture::Usage::SAMPLEABLE)
+          .build(*this->engine_);
+  _rt.target = filament::RenderTarget::Builder()
+                   .texture(filament::RenderTarget::AttachmentPoint::COLOR,
+                            _rt.colorTex)
+                   .texture(filament::RenderTarget::AttachmentPoint::DEPTH,
+                            _rt.depthTex)
+                   .build(*this->engine_);
+}
+
+std::unique_ptr<FilamentCameraView> FilamentSceneEngine::CreateCameraView(
+    bool _isViewport)
+{
+  if (!this->engine_ || !this->scene_)
+    return nullptr;
+
+  auto cv = std::make_unique<FilamentCameraView>();
+  cv->isViewport = _isViewport;
+
+  auto &tm = this->engine_->getTransformManager();
+  cv->poseEntity = ::utils::EntityManager::get().create();
+  tm.create(cv->poseEntity);
+  cv->camEntity = ::utils::EntityManager::get().create();
+  tm.create(cv->camEntity, tm.getInstance(cv->poseEntity), CameraFix());
+  cv->camera = this->engine_->createCamera(cv->camEntity);
+  this->ApplyExposureToCamera(cv->camera, this->quality_.exposureEv);
+
+  cv->view = this->engine_->createView();
+  cv->view->setScene(this->scene_);
+  cv->view->setCamera(cv->camera);
+
+  if (_isViewport)
+  {
+    this->viewportViews_.push_back(cv.get());
+    this->ApplyViewportQualityToView(*cv);
+  }
+  else
+  {
+    // Lightweight high-throughput sensor view: zero heavy post-processing
+    // (no SSAO, no TAA, no Bloom, no MSAA, no screen-space refraction ->
+    // direct hardware sRGB SRGB8_A8 target!)
+    cv->view->setPostProcessingEnabled(false);
+    cv->view->setScreenSpaceRefractionEnabled(false);
+    cv->view->setShadowingEnabled(
+        (this->quality_.enabledFeatures & proto::kFeatureShadows) != 0u);
+    cv->view->setShadowType(filament::View::ShadowType::PCF);
+  }
+  return cv;
+}
+
+void FilamentSceneEngine::DestroyCameraView(
+    std::unique_ptr<FilamentCameraView> &_cv)
+{
+  if (!_cv || !this->engine_)
+  {
+    _cv.reset();
+    return;
+  }
+  this->viewportViews_.erase(
+      std::remove(this->viewportViews_.begin(), this->viewportViews_.end(),
+                  _cv.get()),
+      this->viewportViews_.end());
+  this->DestroyOffscreenTarget(_cv->colorTarget);
+  this->DestroyOffscreenTarget(_cv->depthTarget);
+  this->DestroyOffscreenTarget(_cv->flatTarget);
+  if (_cv->view)
+    this->engine_->destroy(_cv->view);
+  if (!_cv->camEntity.isNull())
+  {
+    this->engine_->destroyCameraComponent(_cv->camEntity);
+    this->engine_->getTransformManager().destroy(_cv->camEntity);
+    ::utils::EntityManager::get().destroy(_cv->camEntity);
+  }
+  if (!_cv->poseEntity.isNull())
+  {
+    this->engine_->getTransformManager().destroy(_cv->poseEntity);
+    ::utils::EntityManager::get().destroy(_cv->poseEntity);
+  }
+  _cv.reset();
+}
+
+void FilamentSceneEngine::ConfigureCameraView(
+    FilamentCameraView &_cv,
+    uint32_t _width,
+    uint32_t _height,
+    double _hfov,
+    double _nearClip,
+    double _farClip,
+    bool _isOrthographic,
+    uint32_t _visibilityMask,
+    bool _needColor,
+    bool _needDepth,
+    bool _needFlat)
+{
+  _cv.width = std::max(1u, _width);
+  _cv.height = std::max(1u, _height);
+  _cv.hfov = (_hfov > 0.01 && _hfov < 3.13) ? _hfov : 1.0471975511965976;
+  _cv.nearClip = std::max(1e-3, _nearClip);
+  _cv.farClip = std::max(_cv.nearClip + 0.1, _farClip);
+  _cv.isOrthographic = _isOrthographic;
+  _cv.visibilityMask = _visibilityMask;
+
+  if (_cv.camera)
+  {
+    const double aspect =
+        static_cast<double>(_cv.width) / static_cast<double>(_cv.height);
+    if (_cv.isOrthographic)
+    {
+      const double halfH = 10.0;
+      const double halfW = halfH * aspect;
+      _cv.camera->setProjection(
+          filament::Camera::Projection::ORTHO,
+          -halfW, halfW, -halfH, halfH, _cv.nearClip, _cv.farClip);
+    }
+    else
+    {
+      const double hfovDeg = _cv.hfov * (180.0 / GZ_PI);
+      _cv.camera->setProjection(
+          hfovDeg, aspect, _cv.nearClip, _cv.farClip,
+          filament::Camera::Fov::HORIZONTAL);
+    }
+    this->ApplyExposureToCamera(_cv.camera, this->quality_.exposureEv);
+  }
+
+  if (_needColor)
+  {
+    // Post-processing ON outputs sRGB into RGBA8; post-processing OFF needs
+    // SRGB8_A8 so the GPU hardware-encodes linear radiance to sRGB!
+    const auto colorFmt = _cv.isViewport
+                              ? filament::Texture::InternalFormat::RGBA8
+                              : filament::Texture::InternalFormat::SRGB8_A8;
+    this->EnsureOffscreenTarget(_cv.colorTarget, _cv.width, _cv.height, colorFmt);
+  }
+  if (_needDepth)
+  {
+    const auto depthFmt = this->packedFloatTargets_
+                              ? filament::Texture::InternalFormat::RGBA8
+                              : filament::Texture::InternalFormat::R32F;
+    this->EnsureOffscreenTarget(_cv.depthTarget, _cv.width, _cv.height, depthFmt);
+  }
+  if (_needFlat)
+  {
+    this->EnsureOffscreenTarget(
+        _cv.flatTarget, _cv.width, _cv.height,
+        filament::Texture::InternalFormat::RGBA8);
+  }
+}
+
+void FilamentSceneEngine::SetCameraWorldPose(
+    FilamentCameraView &_cv, const gz::math::Pose3d &_pose)
+{
+  if (!this->engine_ || _cv.poseEntity.isNull())
+    return;
+  auto &tm = this->engine_->getTransformManager();
+  tm.setTransform(tm.getInstance(_cv.poseEntity),
+                  ToFilamentMat4(_pose, gz::math::Vector3d::One));
+}
+
+void FilamentSceneEngine::FitDirectionalShadowsForCamera(
+    const filament::Camera &_cam)
+{
+  if (!this->engine_)
+    return;
+  const float kMaxShadowFar =
+      (this->quality_.tier == proto::QualityTier::Ultra) ? 200.0f : 120.0f;
+  const float camFar = static_cast<float>(_cam.getCullingFar());
+  const float camNear = std::max(0.05f, static_cast<float>(_cam.getNear()));
+  const float effFar = std::min(camFar, kMaxShadowFar);
+
+  auto &lm = this->engine_->getLightManager();
+  for (auto *l : this->allLights_)
+  {
+    if (!l || l->type != filament::LightManager::Type::DIRECTIONAL ||
+        l->entity.isNull() || !lm.hasComponent(l->entity))
+    {
+      continue;
+    }
+    const auto inst = lm.getInstance(l->entity);
+    auto so = lm.getShadowOptions(inst);
+    if (std::abs(so.shadowFar - effFar) > 0.5f)
+    {
+      so.shadowFar = effFar;
+      filament::LightManager::ShadowCascades::computePracticalSplits(
+          so.cascadeSplitPositions, so.shadowCascades, camNear, effFar, 0.92f);
+      lm.setShadowOptions(inst, so);
+    }
+  }
+}
+
+// ===========================================================================
+// Rendering Passes
+// ===========================================================================
+
+void FilamentSceneEngine::RenderColorView(FilamentCameraView &_cv)
+{
+  if (!this->renderer_ || !_cv.view || !_cv.colorTarget.target)
+    return;
+
+  if (!_cv.isViewport)
+  {
+    _cv.view->setShadowingEnabled(
+        (this->quality_.enabledFeatures & proto::kFeatureShadows) != 0u);
+    if (_cv.camera)
+      this->ApplyExposureToCamera(_cv.camera, this->quality_.exposureEv);
+  }
+  if (_cv.isViewport && _cv.view->isShadowingEnabled() && _cv.camera)
+    this->FitDirectionalShadowsForCamera(*_cv.camera);
+
+  _cv.view->setRenderTarget(_cv.colorTarget.target);
+  _cv.view->setViewport({0, 0, _cv.width, _cv.height});
+  _cv.view->setVisibleLayers(0xff, this->MaskToColorLayers(_cv.visibilityMask));
+
+  filament::Renderer::ClearOptions clear;
+  clear.clearColor = {this->bgColor_[0], this->bgColor_[1],
+                      this->bgColor_[2], 1.0};
+  clear.clear = true;
+  clear.discard = true;
+  this->renderer_->setClearOptions(clear);
+
+  if (this->inFrame_)
+    this->renderer_->render(_cv.view);
+  else
+    this->renderer_->renderStandaloneView(_cv.view);
+}
+
+void FilamentSceneEngine::RenderDepthView(
+    FilamentCameraView &_cv,
+    double _nearClip,
+    double _farClip,
+    const std::vector<FilamentVisualHandle *> &_visuals)
+{
+  if (!this->renderer_ || !_cv.view || !_cv.depthTarget.target || !_cv.camera)
+    return;
+
+  auto *depthMat = this->GetDepthMaterialInstance();
+  if (!depthMat)
+    return;
+
+  // Render with slightly widened near/far so points just outside [near, far]
+  // rasterize cleanly and clamp to -inf / +inf matching Gazebo conventions.
+  const double renderNear = std::max(1e-3, _nearClip * 0.1);
+  const double renderFar = std::max(renderNear + 0.1, _farClip * 1.1);
+  const double aspect =
+      static_cast<double>(_cv.width) / static_cast<double>(_cv.height);
+  const double hfovDeg = _cv.hfov * (180.0 / GZ_PI);
+  _cv.camera->setCustomProjection(
+      filament::Camera::projection(filament::Camera::Fov::HORIZONTAL, hfovDeg,
+                                   aspect, renderNear, renderFar),
+      filament::Camera::projection(filament::Camera::Fov::HORIZONTAL, hfovDeg,
+                                   aspect, _nearClip, _farClip),
+      _nearClip, _farClip);
+
+  auto &rm = this->engine_->getRenderableManager();
+  for (auto *vis : _visuals)
+  {
+    if (!vis || !vis->inScene)
+      continue;
+    for (auto &slot : vis->primSlots)
+    {
+      if (rm.hasComponent(slot.entity))
+        rm.setMaterialInstanceAt(rm.getInstance(slot.entity), slot.primitiveIndex,
+                                 depthMat);
+    }
+  }
+
+  const bool prevShadow = _cv.view->isShadowingEnabled();
+  _cv.view->setShadowingEnabled(false);
+  _cv.view->setRenderTarget(_cv.depthTarget.target);
+  _cv.view->setViewport({0, 0, _cv.width, _cv.height});
+  _cv.view->setVisibleLayers(0xff, this->MaskToSensorLayers(_cv.visibilityMask));
+
+  filament::Renderer::ClearOptions clear;
+  if (this->packedFloatTargets_)
+  {
+    // IEEE-754 +inf = 0x7f800000 (little-endian bytes: 0, 0, 128, 127)
+    clear.clearColor = {0.0, 0.0, 128.0 / 255.0, 127.0 / 255.0};
+  }
+  else
+  {
+    const double inf = std::numeric_limits<double>::infinity();
+    clear.clearColor = {inf, inf, inf, 1.0};
+  }
+  clear.clear = true;
+  clear.discard = true;
+  this->renderer_->setClearOptions(clear);
+
+  // Temporarily hide overlay DynamicGeoms so GUI markers/grids do not
+  // contaminate DepthCamera linear depth maps.
+  std::vector<::utils::Entity> hiddenDyn;
+  for (auto *dg : this->activeDynGeoms_)
+  {
+    if (dg && dg->inScene && !dg->entity.isNull())
+    {
+      this->scene_->remove(dg->entity);
+      hiddenDyn.push_back(dg->entity);
+    }
+  }
+
+  if (this->inFrame_)
+    this->renderer_->render(_cv.view);
+  else
+    this->renderer_->renderStandaloneView(_cv.view);
+
+  for (const auto e : hiddenDyn)
+    this->scene_->addEntity(e);
+
+  _cv.view->setShadowingEnabled(prevShadow);
+  // Restore original projection and materials
+  _cv.camera->setProjection(
+      hfovDeg, aspect, _cv.nearClip, _cv.farClip,
+      filament::Camera::Fov::HORIZONTAL);
+  for (auto *vis : _visuals)
+  {
+    if (!vis || !vis->inScene)
+      continue;
+    for (auto &slot : vis->primSlots)
+    {
+      if (slot.currentMat && rm.hasComponent(slot.entity))
+        rm.setMaterialInstanceAt(rm.getInstance(slot.entity), slot.primitiveIndex,
+                                 slot.currentMat);
+    }
+  }
+}
+
+void FilamentSceneEngine::RenderFlatPassView(
+    FilamentCameraView &_cv,
+    const std::vector<std::pair<FilamentVisualHandle *, uint32_t>> &_visualColors,
+    const filament::math::float4 &_clearColor)
+{
+  if (!this->renderer_ || !_cv.view || !_cv.flatTarget.target)
+    return;
+
+  auto &rm = this->engine_->getRenderableManager();
+  for (const auto &[vis, rgb24] : _visualColors)
+  {
+    if (!vis || !vis->inScene)
+      continue;
+    auto *mi = this->GetFlatMaterialInstance(rgb24);
+    if (!mi)
+      continue;
+    for (auto &slot : vis->primSlots)
+    {
+      if (rm.hasComponent(slot.entity))
+        rm.setMaterialInstanceAt(rm.getInstance(slot.entity), slot.primitiveIndex,
+                                 mi);
+    }
+  }
+
+  const bool prevShadow = _cv.view->isShadowingEnabled();
+  _cv.view->setShadowingEnabled(false);
+  _cv.view->setRenderTarget(_cv.flatTarget.target);
+  _cv.view->setViewport({0, 0, _cv.width, _cv.height});
+  _cv.view->setVisibleLayers(0xff, this->MaskToSensorLayers(_cv.visibilityMask));
+
+  filament::Renderer::ClearOptions clear;
+  clear.clearColor = {_clearColor.x, _clearColor.y, _clearColor.z, _clearColor.w};
+  clear.clear = true;
+  clear.discard = true;
+  this->renderer_->setClearOptions(clear);
+
+  // Temporarily hide overlay DynamicGeoms so GUI markers/grids do not
+  // contaminate DepthCamera linear depth maps.
+  std::vector<::utils::Entity> hiddenDyn;
+  for (auto *dg : this->activeDynGeoms_)
+  {
+    if (dg && dg->inScene && !dg->entity.isNull())
+    {
+      this->scene_->remove(dg->entity);
+      hiddenDyn.push_back(dg->entity);
+    }
+  }
+
+  if (this->inFrame_)
+    this->renderer_->render(_cv.view);
+  else
+    this->renderer_->renderStandaloneView(_cv.view);
+
+  for (const auto e : hiddenDyn)
+    this->scene_->addEntity(e);
+
+  _cv.view->setShadowingEnabled(prevShadow);
+  for (const auto &[vis, rgb24] : _visualColors)
+  {
+    if (!vis || !vis->inScene)
+      continue;
+    for (auto &slot : vis->primSlots)
+    {
+      if (slot.currentMat && rm.hasComponent(slot.entity))
+        rm.setMaterialInstanceAt(rm.getInstance(slot.entity), slot.primitiveIndex,
+                                 slot.currentMat);
+    }
+  }
+}
+
+}  // namespace gz::ext_render::filament_server

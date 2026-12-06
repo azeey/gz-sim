@@ -79,7 +79,9 @@ use crate::protocol::{QUALITY_AGX, QUALITY_BLOOM, QUALITY_IBL, QUALITY_MSAA, QUA
 use crate::protocol_v2::*;
 use crate::quality::{EnvMapOverride, EnvironmentSunLight, QualityState, QualityTier, SSAO_RADIUS};
 use crate::scene_sync::{SceneSyncState, SdfLightMeta};
-use crate::sensor_ring::{SensorPoolManager, align_sensor_plane_offset};
+use crate::sensor_ring::{
+    SENSOR_RING_SLOTS, SensorPoolManager, align_sensor_bytes, align_sensor_plane_offset,
+};
 use crate::shm_ring::{
     ShmPixelFormat, ShmViewportReader, ShmViewportWriter, make_client_shm_viewport_name,
 };
@@ -3531,6 +3533,7 @@ pub struct V2ViewportCamera {
 #[allow(dead_code)]
 pub struct V2SensorCamera {
     pub sensor_id: u64,
+    pub is_depth_only: bool,
 }
 
 #[allow(dead_code)]
@@ -5684,9 +5687,12 @@ impl V2ServerState {
                 far_plane as f64,
                 s.is_orthographic,
             );
+            let is_depth_only = s.kind == SensorKind::DepthCamera
+                && (s.output_mask & (SENSOR_OUT_RGB | SENSOR_OUT_RGBA)) == 0;
             let mut ec = commands.spawn((
                 V2SensorCamera {
                     sensor_id: s.sensor_id,
+                    is_depth_only,
                 },
                 Camera3d {
                     depth_texture_usages: (TextureUsages::RENDER_ATTACHMENT
@@ -5694,6 +5700,7 @@ impl V2ServerState {
                         .into(),
                     ..default()
                 },
+                bevy::light::cluster::ClusterConfig::Single,
                 Camera {
                     order,
                     is_active: false,
@@ -5704,7 +5711,7 @@ impl V2ServerState {
                 gz_pose_to_bevy_camera_transform(&pose),
                 visibility_mask_to_render_layers(s.visibility_mask),
             ));
-            apply_v2_camera_quality(&mut ec, quality, None, false, None, None);
+            apply_v2_camera_quality(&mut ec, quality, None, false, is_depth_only, None, None);
             cam_entity = Some(ec.id());
             color_image = Some(color_h);
             structural = true;
@@ -6808,7 +6815,7 @@ impl V2ServerState {
             }
             if exp_override != prev_exp || tm_override != prev_tm {
                 let mut ec = commands.entity(vp.cam_entity);
-                apply_v2_camera_quality(&mut ec, quality, Some(gi), true, exp_override, tm_override.as_deref());
+                apply_v2_camera_quality(&mut ec, quality, Some(gi), true, false, exp_override, tm_override.as_deref());
             }
         } else {
             let shm_name = make_client_shm_viewport_name(
@@ -6841,6 +6848,7 @@ impl V2ServerState {
                     camera_id: cfg.camera_id,
                 },
                 Camera3d::default(),
+                bevy::light::cluster::ClusterConfig::Single,
                 ScreenSpaceTransmission {
                     steps: 1,
                     quality: ScreenSpaceTransmissionQuality::High,
@@ -6855,7 +6863,7 @@ impl V2ServerState {
                 gz_pose_to_bevy_camera_transform(&cfg.camera_pose),
                 visibility_mask_to_render_layers(cfg.visibility_mask),
             ));
-            apply_v2_camera_quality(&mut ec, quality, Some(gi), true, exp_override, tm_override.as_deref());
+            apply_v2_camera_quality(&mut ec, quality, Some(gi), true, false, exp_override, tm_override.as_deref());
             let cam_entity = ec.id();
             quality.dirty = true;
 
@@ -7789,6 +7797,7 @@ fn apply_v2_camera_quality(
     quality: &QualityState,
     gi: Option<&GiBakeState>,
     is_viewport: bool,
+    is_depth_only: bool,
     exposure_override: Option<f32>,
     tonemapper_override: Option<&str>,
 ) {
@@ -7796,6 +7805,19 @@ fn apply_v2_camera_quality(
     let use_bloom = is_viewport && (quality.flags & QUALITY_BLOOM) != 0;
     let use_ssao = is_viewport && (quality.flags & QUALITY_SSAO) != 0;
     let use_msaa = is_viewport && (quality.flags & QUALITY_MSAA) != 0 && !use_ssao;
+    let use_ibl = (quality.flags & QUALITY_IBL) != 0;
+    let ibl_forced_off = quality.env_map_override == EnvMapOverride::Disabled
+        || quality.ibl_intensity_override.is_some_and(|v| v <= 1e-4);
+    let want_sky = use_ibl
+        && !ibl_forced_off
+        && quality.env_map_cubemap.is_some()
+        && quality.world_has_sky
+        && !quality.env_map_is_default;
+    // Sensor cameras without a visible HDRI Skybox never run Bloom/SSAO/TAA, so
+    // omitting `Hdr` engages Bevy 0.20's single-pass `TONEMAP_IN_SHADER` (full AgX
+    // + Exposure inline into `Rgba8UnormSrgb`), eliminating the `Rgba16Float` HDR
+    // target allocation, tile flush, and full-screen `tonemapping_pass`.
+    let need_hdr = is_viewport || (!is_depth_only && want_sky);
 
     let ao_radius = gi
         .map(|g| g.ambient_occlusion_radius(SSAO_RADIUS))
@@ -7817,7 +7839,6 @@ fn apply_v2_camera_quality(
     };
 
     ecmd.insert((
-        Hdr,
         Exposure {
             ev100: exposure_override.unwrap_or(quality.exposure_ev),
         },
@@ -7828,6 +7849,11 @@ fn apply_v2_camera_quality(
             quality.tier.sensor_shadow_filtering()
         },
     ));
+    if need_hdr {
+        ecmd.insert(Hdr);
+    } else {
+        ecmd.remove::<Hdr>();
+    }
 
     if use_bloom {
         ecmd.insert(Bloom::NATURAL);
@@ -7884,6 +7910,7 @@ fn spawn_v2_anchor_camera_system(
         MainViewportCamera,
         ShadowLodOrigin,
         Camera3d::default(),
+        bevy::light::cluster::ClusterConfig::None,
         Camera {
             order: -200,
             is_active: false,
@@ -7981,6 +8008,7 @@ pub(crate) fn sync_v2_visual_overrides_system(
         Option<&V2VisualMeta>,
         Option<&mut V2MeshOverrideState>,
     ), With<Mesh3d>>,
+    new_mesh_q: Query<(), (With<Mesh3d>, Without<V2MeshOverrideState>)>,
     env_lights_q: Query<
         Entity,
         (
@@ -7992,12 +8020,20 @@ pub(crate) fn sync_v2_visual_overrides_system(
     mut vp_ssao_q: Query<&mut ScreenSpaceAmbientOcclusion, With<V2ViewportCamera>>,
     anchor_env_q: Query<Option<&EnvironmentMapLight>, With<MainViewportCamera>>,
     v2_cams_q: Query<
-        (Entity, Option<&EnvironmentMapLight>, Option<&Skybox>),
+        (
+            Entity,
+            Option<&V2SensorCamera>,
+            Option<&Hdr>,
+            Option<&EnvironmentMapLight>,
+            Option<&Skybox>,
+            Option<&bevy::light::cluster::ClusterConfig>,
+        ),
         (
             Or<(With<V2ViewportCamera>, With<V2SensorCamera>)>,
             Without<MainViewportCamera>,
         ),
     >,
+    local_lights_q: Query<(), Or<(With<PointLight>, With<SpotLight>, With<RectLight>)>>,
     mut last_flags_epoch: Local<u64>,
 ) {
     // Strip AtmosphereEnvironmentMapLight from the inactive v2 anchor camera so Bevy 0.20's
@@ -8055,8 +8091,53 @@ pub(crate) fn sync_v2_visual_overrides_system(
         .unwrap_or(quality.env_map_intensity)
         .max(1.0);
 
-    for (cam_ent, cur_env, cur_sky) in &v2_cams_q {
-        if want_ibl {
+    // Adaptive CPU light clustering:
+    // - 0..=2 local lights: Single cluster (O(1) CPU, zero redundant fragment light work)
+    // - 3..=32 local lights (e.g. Warehouse 10 spotlights/rect lights): compact 512-cluster
+    //   FixedZ grid (8x cheaper CPU clustering than 4096 while preserving spatial culling!)
+    // - >32 local lights: Bevy default 4096-cluster FixedZ grid.
+    let local_light_count = local_lights_q.iter().count();
+    let desired_cluster_tier: u8 = if local_light_count <= 2 {
+        0
+    } else if local_light_count <= 32 {
+        1
+    } else {
+        2
+    };
+
+    for (cam_ent, sensor_cam, cur_hdr, cur_env, cur_sky, cur_cluster) in &v2_cams_q {
+        let is_depth_only = sensor_cam.is_some_and(|s| s.is_depth_only);
+        let cam_want_ibl = want_ibl && !is_depth_only;
+        let cam_want_sky = target_sky_img.is_some() && !is_depth_only;
+        let cam_want_hdr = sensor_cam.is_none() || cam_want_sky;
+
+        if cam_want_hdr && cur_hdr.is_none() {
+            commands.entity(cam_ent).insert(Hdr);
+        } else if !cam_want_hdr && cur_hdr.is_some() {
+            commands.entity(cam_ent).remove::<Hdr>();
+        }
+
+        let cur_tier: u8 = match cur_cluster {
+            Some(bevy::light::cluster::ClusterConfig::Single) => 0,
+            Some(bevy::light::cluster::ClusterConfig::FixedZ { total: 512, .. }) => 1,
+            Some(_) => 2,
+            None => 255,
+        };
+        if cur_tier != desired_cluster_tier {
+            let new_cfg = match desired_cluster_tier {
+                0 => bevy::light::cluster::ClusterConfig::Single,
+                1 => bevy::light::cluster::ClusterConfig::FixedZ {
+                    total: 512,
+                    z_slices: 12,
+                    z_config: bevy::light::cluster::ClusterZConfig::default(),
+                    dynamic_resizing: true,
+                },
+                _ => bevy::light::cluster::ClusterConfig::default(),
+            };
+            commands.entity(cam_ent).insert(new_cfg);
+        }
+
+        if cam_want_ibl {
             if let Some(src_env) = anchor_env {
                 let needs_env_update = match cur_env {
                     None => true,
@@ -8082,21 +8163,23 @@ pub(crate) fn sync_v2_visual_overrides_system(
             commands.entity(cam_ent).remove::<EnvironmentMapLight>();
         }
 
-        if let Some(ref sky_img) = target_sky_img {
-            let needs_sky_update = match cur_sky {
-                None => true,
-                Some(cur) => {
-                    cur.image.as_ref() != Some(sky_img)
-                        || (cur.brightness - target_sky_brightness).abs() > 1e-3
-                        || cur.rotation != Quat::IDENTITY
+        if cam_want_sky {
+            if let Some(ref sky_img) = target_sky_img {
+                let needs_sky_update = match cur_sky {
+                    None => true,
+                    Some(cur) => {
+                        cur.image.as_ref() != Some(sky_img)
+                            || (cur.brightness - target_sky_brightness).abs() > 1e-3
+                            || cur.rotation != Quat::IDENTITY
+                    }
+                };
+                if needs_sky_update {
+                    commands.entity(cam_ent).insert(Skybox {
+                        image: Some(sky_img.clone()),
+                        brightness: target_sky_brightness,
+                        rotation: Quat::IDENTITY,
+                    });
                 }
-            };
-            if needs_sky_update {
-                commands.entity(cam_ent).insert(Skybox {
-                    image: Some(sky_img.clone()),
-                    brightness: target_sky_brightness,
-                    rotation: Quat::IDENTITY,
-                });
             }
         } else if cur_sky.is_some() {
             commands.entity(cam_ent).remove::<Skybox>();
@@ -8106,6 +8189,16 @@ pub(crate) fn sync_v2_visual_overrides_system(
     let cur_flags_epoch = VISUAL_FLAGS_EPOCH.load(Ordering::Acquire);
     let flags_dirty = *last_flags_epoch != cur_flags_epoch;
     *last_flags_epoch = cur_flags_epoch;
+
+    // O(1) steady-state fast path: when no VisualFlagsUpdate/NodeUpsert changed and
+    // no newly loaded glTF descendant Mesh3d awaits override initialization, skip the
+    // full mesh scan completely.
+    if !flags_dirty && new_mesh_q.is_empty() {
+        if let Some(t0) = prof_sync_t0 {
+            LAST_SYNC_OVERRIDES_US.store(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
+        return;
+    }
 
     for (ent, mat_comp, own_meta, mut ov_state) in &mut mesh_q {
         // Fast path: when mesh already has own_meta + applied override state and
@@ -8519,23 +8612,43 @@ pub(crate) fn v2_server_update_system(
         })
         .unwrap_or_default();
 
-    // Snapshot pre-delta Bevy world matrices ONLY when a batch contains a
-    // TransformUpdate referencing an existing mesh/hierarchy node, so compute
-    // sensors & RayPick can apply exact world transforms on the SAME tick with
-    // zero wasted deferred flush ticks!
-    let has_mesh_tf_candidate = deltas.iter().any(|b| {
-        !b.transforms.is_empty()
-            && state.namespaces.values().any(|ns| {
-                b.transforms
-                    .iter()
-                    .any(|t| ns.nodes.contains_key(&t.node_id))
-            })
-    });
-    let old_node_mats: Vec<(String, u64, Mat4)> = if has_mesh_tf_candidate {
+    // Snapshot pre-delta Bevy world matrices ONLY for nodes (and their descendants)
+    // referenced by incoming TransformUpdates, so compute sensors & RayPick apply exact
+    // same-tick world transforms without O(N) matrix/String work across static meshes.
+    let mut moved_ids: HashSet<u64> = HashSet::new();
+    for b in &deltas {
+        for t in &b.transforms {
+            moved_ids.insert(t.node_id);
+        }
+    }
+    let old_node_mats: Vec<(String, u64, Mat4)> = if !moved_ids.is_empty() {
         let mut snap = Vec::new();
         for (ns_name, ns) in &state.namespaces {
-            for &nid in ns.nodes.keys() {
-                snap.push((ns_name.clone(), nid, state.compute_world_mat_bevy(ns_name, nid)));
+            if !moved_ids.iter().any(|id| ns.nodes.contains_key(id)) {
+                continue;
+            }
+            for (&nid, rec) in &ns.nodes {
+                let mut affected = moved_ids.contains(&nid);
+                if !affected {
+                    let mut cur_parent = rec.spec.parent_id;
+                    for _ in 0..16 {
+                        if cur_parent == 0 {
+                            break;
+                        }
+                        if moved_ids.contains(&cur_parent) {
+                            affected = true;
+                            break;
+                        }
+                        cur_parent = ns
+                            .nodes
+                            .get(&cur_parent)
+                            .map(|p| p.spec.parent_id)
+                            .unwrap_or(0);
+                    }
+                }
+                if affected {
+                    snap.push((ns_name.clone(), nid, state.compute_world_mat_bevy(ns_name, nid)));
+                }
             }
         }
         snap
@@ -8646,6 +8759,7 @@ pub(crate) fn v2_server_update_system(
                 &quality,
                 Some(&gi),
                 true,
+                false,
                 vp.exposure_override,
                 vp.tonemapper_override.as_deref(),
             );
@@ -8656,8 +8770,18 @@ pub(crate) fn v2_server_update_system(
         for s in ns.sensors.values_mut() {
             if let Some(ce) = s.cam_entity {
                 if s.synced_quality_ver != q_ver {
+                    let is_depth_only = s.spec.kind == SensorKind::DepthCamera
+                        && (s.spec.output_mask & (SENSOR_OUT_RGB | SENSOR_OUT_RGBA)) == 0;
                     let mut ec = commands.entity(ce);
-                    apply_v2_camera_quality(&mut ec, &quality, Some(&gi), false, None, None);
+                    apply_v2_camera_quality(
+                        &mut ec,
+                        &quality,
+                        Some(&gi),
+                        false,
+                        is_depth_only,
+                        None,
+                        None,
+                    );
                     s.synced_quality_ver = q_ver;
                 }
             }
@@ -9227,6 +9351,7 @@ pub(crate) fn v2_server_update_system(
                 &quality,
                 Some(&gi),
                 true,
+                false,
                 vp.exposure_override,
                 vp.tonemapper_override.as_deref(),
             );
@@ -9237,8 +9362,18 @@ pub(crate) fn v2_server_update_system(
         for s in ns.sensors.values_mut() {
             if let Some(ce) = s.cam_entity {
                 if s.synced_quality_ver != q_ver_post {
+                    let is_depth_only = s.spec.kind == SensorKind::DepthCamera
+                        && (s.spec.output_mask & (SENSOR_OUT_RGB | SENSOR_OUT_RGBA)) == 0;
                     let mut ec = commands.entity(ce);
-                    apply_v2_camera_quality(&mut ec, &quality, Some(&gi), false, None, None);
+                    apply_v2_camera_quality(
+                        &mut ec,
+                        &quality,
+                        Some(&gi),
+                        false,
+                        is_depth_only,
+                        None,
+                        None,
+                    );
                     s.synced_quality_ver = q_ver_post;
                 }
             }
@@ -9304,8 +9439,19 @@ pub(crate) fn v2_server_update_system(
         }
     }
 
+    let vp_uses_taa = (quality.flags & QUALITY_SSAO) != 0;
+    let next_vp_tick = state.next_viewport_tick;
     for (&key, vp) in state.viewports.iter_mut() {
-        let should_render = vp.active;
+        // When TAA is inactive (Low/Medium) and GPU light clustering is disabled,
+        // pace the GUI viewport to `target_fps` during high-rate sensor bursts so
+        // 120–250 Hz sensor ticks do not trigger redundant 1280×720 viewport renders.
+        let vp_due = vp_uses_taa
+            || !sensor_batch_active_this_frame
+            || vp.pending_config_reply.is_some()
+            || screenshot_this_frame.is_some()
+            || frame_interval.is_zero()
+            || now + Duration::from_micros(500) >= next_vp_tick;
+        let should_render = vp.active && vp_due;
 
         if let Ok((mut cam, _, _)) = cam_q.get_mut(vp.cam_entity) {
             cam.is_active = should_render;
@@ -9431,11 +9577,25 @@ struct SensorRgbdGpuBufs {
     depth_staging: wgpu::Buffer,
 }
 
+#[cfg(target_os = "macos")]
+struct MetalSensorSlotPool {
+    pool_id: u32,
+    generation: u32,
+    slot_size: u64,
+    // IMPORTANT: `buffers` MUST be declared before `_backing` so Rust drops all
+    // Metal `MTLBuffer` handles BEFORE `IosurfaceBacking::drop` calls `CFRelease`.
+    buffers: [wgpu::Buffer; SENSOR_RING_SLOTS],
+    _backing: Arc<crate::sensor_ring::IosurfaceBacking>,
+}
+
 #[derive(Resource, Default)]
 struct V2RenderPipelines {
     rgbd_layout: Option<wgpu::BindGroupLayout>,
     rgbd_pipeline: Option<wgpu::ComputePipeline>,
     sensor_bufs: HashMap<u64, SensorRgbdGpuBufs>,
+    sensor_depth_params: HashMap<u64, wgpu::Buffer>,
+    #[cfg(target_os = "macos")]
+    metal_sensor_pools: HashMap<u64, MetalSensorSlotPool>,
     viewport_rings: HashMap<(u64, u64), ViewportStagingRing>,
 }
 
@@ -9549,6 +9709,114 @@ impl V2RenderPipelines {
             );
         }
         self.sensor_bufs.get(&sensor_id).unwrap()
+    }
+
+    fn get_or_create_depth_params(&mut self, dev: &wgpu::Device, sensor_id: u64) -> wgpu::Buffer {
+        self.sensor_depth_params
+            .entry(sensor_id)
+            .or_insert_with(|| {
+                dev.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("gz_v2_sensor_depth_params_direct"),
+                    size: std::mem::size_of::<V2RgbdDepthParams>() as u64,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                })
+            })
+            .clone()
+    }
+
+    /// Wrap the 4 page-aligned slots of a macOS global `IOSurface` sensor pool as
+    /// zero-copy `StorageModeShared` Metal `wgpu::Buffer`s (`COPY_DST | STORAGE`).
+    /// GPU texture copies and `V2_RGBD_DEPTH_WGSL` write directly into the shared
+    /// `IOSurface` pages with zero staging buffers, zero `map_async`, and zero CPU copies.
+    #[cfg(target_os = "macos")]
+    fn get_or_create_metal_sensor_pool(
+        &mut self,
+        dev: &wgpu::Device,
+        sensor_id: u64,
+        backing: Arc<crate::sensor_ring::IosurfaceBacking>,
+        pool_id: u32,
+        generation: u32,
+        slot_size: u64,
+        slot_offsets: [u64; SENSOR_RING_SLOTS],
+    ) -> Option<&MetalSensorSlotPool> {
+        let up_to_date = self
+            .metal_sensor_pools
+            .get(&sensor_id)
+            .is_some_and(|p| {
+                p.pool_id == pool_id && p.generation == generation && p.slot_size == slot_size
+            });
+        if !up_to_date {
+            use objc2_metal::{MTLDevice, MTLResourceOptions};
+            use std::ptr::NonNull;
+
+            let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+            if page_size <= 0 {
+                return None;
+            }
+            let page_sz = page_size as usize;
+            let base_ptr = backing.base_ptr();
+            let alloc_bytes = backing.alloc_bytes();
+            if (slot_size as usize) == 0 || (slot_size as usize) % page_sz != 0 {
+                return None;
+            }
+
+            // Create all 4 raw MTLBuffers while holding the HAL device guard, then drop
+            // the guard BEFORE calling `dev.create_buffer_from_hal` to avoid lock re-entrancy.
+            let raw_mtls = unsafe {
+                let hal_dev = dev.as_hal::<wgpu_hal::api::Metal>()?;
+                let mtl_dev = hal_dev.raw_device();
+                let mut vec = Vec::with_capacity(SENSOR_RING_SLOTS);
+                for &off in &slot_offsets {
+                    let end = (off as usize).checked_add(slot_size as usize)?;
+                    if end > alloc_bytes {
+                        return None;
+                    }
+                    let slot_ptr = base_ptr.add(off as usize);
+                    if (slot_ptr as usize) % page_sz != 0 {
+                        return None;
+                    }
+                    let nn = NonNull::new(slot_ptr as *mut std::ffi::c_void)?;
+                    let mtl_buf = mtl_dev.newBufferWithBytesNoCopy_length_options_deallocator(
+                        nn,
+                        slot_size as usize,
+                        MTLResourceOptions::StorageModeShared,
+                        None,
+                    )?;
+                    vec.push(mtl_buf);
+                }
+                vec
+            };
+
+            let mut wgpu_bufs = Vec::with_capacity(SENSOR_RING_SLOTS);
+            for raw_mtl in raw_mtls {
+                let wgpu_buf = unsafe {
+                    let hal_buf = wgpu_hal::metal::Device::buffer_from_raw(raw_mtl, slot_size);
+                    dev.create_buffer_from_hal::<wgpu_hal::api::Metal>(
+                        hal_buf,
+                        &wgpu::BufferDescriptor {
+                            label: Some("gz_v2_iosurface_slot_nocopy"),
+                            size: slot_size,
+                            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::STORAGE,
+                            mapped_at_creation: false,
+                        },
+                    )
+                };
+                wgpu_bufs.push(wgpu_buf);
+            }
+            let buffers: [wgpu::Buffer; SENSOR_RING_SLOTS] = wgpu_bufs.try_into().ok()?;
+            self.metal_sensor_pools.insert(
+                sensor_id,
+                MetalSensorSlotPool {
+                    pool_id,
+                    generation,
+                    slot_size,
+                    buffers,
+                    _backing: backing,
+                },
+            );
+        }
+        self.metal_sensor_pools.get(&sensor_id)
     }
 
     fn get_or_create_viewport_ring(
@@ -9907,58 +10175,57 @@ fn v2_render_finish_system(
             label: Some("gz_v2_sensor_batch_encoder"),
         });
 
+        let ext_enabled = sb
+            .sensor_pools
+            .lock()
+            .map(|p| p.is_enabled())
+            .unwrap_or(false);
+
+        struct DirectExtWrite {
+            slot: u32,
+            has_rgb: bool,
+            has_depth: bool,
+            rgb_bytes: u64,
+            padded_bpr: u32,
+            depth_off: u64,
+            depth_bytes: u64,
+        }
         struct RasterReadback {
             job: V2RasterSensorJob,
+            direct_ext: Option<DirectExtWrite>,
             rgb_buf: Option<(wgpu::Buffer, u32)>,
             depth_buf: Option<wgpu::Buffer>,
         }
         let mut readbacks: Vec<RasterReadback> = Vec::with_capacity(sb.raster_jobs.len());
 
         for job in &sb.raster_jobs {
-            let (rgb_staging, padded_bpr, depth_params, depth_out, depth_staging) = {
-                let b = pipes.get_or_create_sensor_bufs(dev, job.sensor_id, job.width, job.height);
-                (
-                    b.rgb_staging.clone(),
-                    b.padded_bpr,
-                    b.depth_params.clone(),
-                    b.depth_out.clone(),
-                    b.depth_staging.clone(),
-                )
+            let padded_bpr = align_to_256(job.width * 4);
+            let rgb_ext_bytes = if job.want_rgb {
+                (padded_bpr as u64) * (job.height as u64)
+            } else {
+                0
             };
+            let depth_bytes = if job.want_depth {
+                (job.width as u64) * (job.height as u64) * 4
+            } else {
+                0
+            };
+            // Align depth plane to 256 bytes (satisfies both Metal minStorageBufferOffsetAlignment
+            // and `SENSOR_RING_PLANE_ALIGN = 64`).
+            let depth_off = if rgb_ext_bytes > 0 {
+                align_sensor_bytes(rgb_ext_bytes, 256)
+            } else {
+                0
+            };
+            let total_ext_needed = depth_off + depth_bytes;
 
-            let mut rgb_buf = None;
-            if job.want_rgb {
-                if let Some(img_id) = job.color_image_id {
-                    if let Some(gpu_img) = gpu_images.get(img_id) {
-                        encoder.copy_texture_to_buffer(
-                            wgpu::TexelCopyTextureInfo {
-                                texture: &gpu_img.texture,
-                                mip_level: 0,
-                                origin: wgpu::Origin3d::ZERO,
-                                aspect: wgpu::TextureAspect::All,
-                            },
-                            wgpu::TexelCopyBufferInfo {
-                                buffer: &rgb_staging,
-                                layout: wgpu::TexelCopyBufferLayout {
-                                    offset: 0,
-                                    bytes_per_row: Some(padded_bpr),
-                                    rows_per_image: Some(job.height),
-                                },
-                            },
-                            wgpu::Extent3d {
-                                width: job.width,
-                                height: job.height,
-                                depth_or_array_layers: 1,
-                            },
-                        );
-                        rgb_buf = Some((rgb_staging, padded_bpr));
-                    }
-                }
-            }
-
-            let mut depth_buf = None;
+            let color_gpu_img = if job.want_rgb {
+                job.color_image_id.and_then(|id| gpu_images.get(id))
+            } else {
+                None
+            };
+            let mut depth_view: Option<&wgpu::TextureView> = None;
             if job.want_depth {
-                let mut depth_view: Option<&wgpu::TextureView> = None;
                 for (main_ent, vd, pp, _) in &views {
                     if main_ent == job.cam_entity {
                         if let Some(vd) = vd {
@@ -9971,58 +10238,264 @@ fn v2_render_finish_system(
                         break;
                     }
                 }
-                if let Some(dv) = depth_view {
-                    let fx = (job.width as f32) / (2.0 * (job.hfov * 0.5).tan());
-                    let params = V2RgbdDepthParams {
+            }
+
+            // macOS Apple Silicon unified-memory ZERO-COPY GPU-direct path:
+            // Write RGBA8 texture copy + V2_RGBD_DEPTH_WGSL linear f32 depth DIRECTLY
+            // into the 16 KiB-aligned `IOSurfaceRing` slot via Metal `newBufferWithBytesNoCopy`
+            // (`StorageModeShared`, `COPY_DST | STORAGE`). Zero staging buffers, zero
+            // `copy_buffer_to_buffer`, zero `map_async`, zero CPU pixel/depth copies!
+            #[cfg(target_os = "macos")]
+            let direct_ext: Option<DirectExtWrite> = if ext_enabled
+                && total_ext_needed > 0
+                && (color_gpu_img.is_some() || depth_view.is_some())
+            {
+                let acquired = sb.sensor_pools.lock().ok().and_then(|mut pools| {
+                    let writer = pools.get_or_create(job.sensor_id, total_ext_needed)?;
+                    let mapping = writer.iosurface_gpu_mapping()?;
+                    if mapping.3 < total_ext_needed {
+                        return None;
+                    }
+                    let slot = writer.begin_write_gpu_slot()?;
+                    Some((slot, mapping))
+                });
+                if let Some((slot, (backing, pool_id, generation, slot_size, slot_offsets))) =
+                    acquired
+                {
+                    let slot_buf_opt = pipes
+                        .get_or_create_metal_sensor_pool(
+                            dev,
+                            job.sensor_id,
+                            backing,
+                            pool_id,
+                            generation,
+                            slot_size,
+                            slot_offsets,
+                        )
+                        .map(|p| p.buffers[slot as usize].clone());
+                    if let Some(slot_buf) = slot_buf_opt {
+                        let mut has_rgb = false;
+                        if let Some(gpu_img) = color_gpu_img {
+                            encoder.copy_texture_to_buffer(
+                                wgpu::TexelCopyTextureInfo {
+                                    texture: &gpu_img.texture,
+                                    mip_level: 0,
+                                    origin: wgpu::Origin3d::ZERO,
+                                    aspect: wgpu::TextureAspect::All,
+                                },
+                                wgpu::TexelCopyBufferInfo {
+                                    buffer: &slot_buf,
+                                    layout: wgpu::TexelCopyBufferLayout {
+                                        offset: 0,
+                                        bytes_per_row: Some(padded_bpr),
+                                        rows_per_image: Some(job.height),
+                                    },
+                                },
+                                wgpu::Extent3d {
+                                    width: job.width,
+                                    height: job.height,
+                                    depth_or_array_layers: 1,
+                                },
+                            );
+                            has_rgb = true;
+                        }
+                        let mut has_depth = false;
+                        if let Some(dv) = depth_view {
+                            if let Some(nz_depth_bytes) = std::num::NonZeroU64::new(depth_bytes) {
+                                let depth_params =
+                                    pipes.get_or_create_depth_params(dev, job.sensor_id);
+                                let fx = (job.width as f32) / (2.0 * (job.hfov * 0.5).tan());
+                                let params = V2RgbdDepthParams {
+                                    width: job.width,
+                                    height: job.height,
+                                    near_plane: job.near_plane,
+                                    depth_near: job.depth_near,
+                                    depth_far_sq: job.depth_far * job.depth_far,
+                                    fx,
+                                    fy: fx,
+                                    cx: job.width as f32 * 0.5,
+                                    cy: job.height as f32 * 0.5,
+                                    _p0: 0.0,
+                                    _p1: 0.0,
+                                    _p2: 0.0,
+                                };
+                                queue.write_buffer(&depth_params, 0, bytemuck::bytes_of(&params));
+                                let bg = dev.create_bind_group(&wgpu::BindGroupDescriptor {
+                                    label: Some("gz_v2_rgbd_bg_direct"),
+                                    layout: pipes.rgbd_layout.as_ref().unwrap(),
+                                    entries: &[
+                                        wgpu::BindGroupEntry {
+                                            binding: 0,
+                                            resource: wgpu::BindingResource::TextureView(dv),
+                                        },
+                                        wgpu::BindGroupEntry {
+                                            binding: 1,
+                                            resource: depth_params.as_entire_binding(),
+                                        },
+                                        wgpu::BindGroupEntry {
+                                            binding: 2,
+                                            resource: wgpu::BindingResource::Buffer(
+                                                wgpu::BufferBinding {
+                                                    buffer: &slot_buf,
+                                                    offset: depth_off,
+                                                    size: Some(nz_depth_bytes),
+                                                },
+                                            ),
+                                        },
+                                    ],
+                                });
+                                {
+                                    let mut cpass =
+                                        encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                            label: Some("gz_v2_rgbd_depth_direct_pass"),
+                                            timestamp_writes: None,
+                                        });
+                                    cpass.set_pipeline(pipes.rgbd_pipeline.as_ref().unwrap());
+                                    cpass.set_bind_group(0, &bg, &[]);
+                                    cpass.dispatch_workgroups(
+                                        job.width.div_ceil(8),
+                                        job.height.div_ceil(8),
+                                        1,
+                                    );
+                                }
+                                has_depth = true;
+                            }
+                        }
+                        if has_rgb || has_depth {
+                            Some(DirectExtWrite {
+                                slot,
+                                has_rgb,
+                                has_depth,
+                                rgb_bytes: if has_rgb { rgb_ext_bytes } else { 0 },
+                                padded_bpr,
+                                depth_off,
+                                depth_bytes: if has_depth { depth_bytes } else { 0 },
+                            })
+                        } else {
+                            if let Ok(mut pools) = sb.sensor_pools.lock() {
+                                if let Some(writer) = pools.get_mut(job.sensor_id) {
+                                    writer.cancel_write_slot(slot);
+                                }
+                            }
+                            None
+                        }
+                    } else {
+                        if let Ok(mut pools) = sb.sensor_pools.lock() {
+                            if let Some(writer) = pools.get_mut(job.sensor_id) {
+                                writer.cancel_write_slot(slot);
+                            }
+                        }
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            #[cfg(not(target_os = "macos"))]
+            let direct_ext: Option<DirectExtWrite> = None;
+
+            if direct_ext.is_some() {
+                readbacks.push(RasterReadback {
+                    job: job.clone(),
+                    direct_ext,
+                    rgb_buf: None,
+                    depth_buf: None,
+                });
+                continue;
+            }
+
+            // Fallback staging readback (`PosixShmRing`, non-macOS, or `InlineCpu`)
+            let (rgb_staging, padded_bpr, depth_params, depth_out, depth_staging) = {
+                let b = pipes.get_or_create_sensor_bufs(dev, job.sensor_id, job.width, job.height);
+                (
+                    b.rgb_staging.clone(),
+                    b.padded_bpr,
+                    b.depth_params.clone(),
+                    b.depth_out.clone(),
+                    b.depth_staging.clone(),
+                )
+            };
+
+            let mut rgb_buf = None;
+            if let Some(gpu_img) = color_gpu_img {
+                encoder.copy_texture_to_buffer(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &gpu_img.texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &rgb_staging,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(padded_bpr),
+                            rows_per_image: Some(job.height),
+                        },
+                    },
+                    wgpu::Extent3d {
                         width: job.width,
                         height: job.height,
-                        near_plane: job.near_plane,
-                        depth_near: job.depth_near,
-                        depth_far_sq: job.depth_far * job.depth_far,
-                        fx,
-                        fy: fx,
-                        cx: job.width as f32 * 0.5,
-                        cy: job.height as f32 * 0.5,
-                        _p0: 0.0,
-                        _p1: 0.0,
-                        _p2: 0.0,
-                    };
-                    queue.write_buffer(&depth_params, 0, bytemuck::bytes_of(&params));
-                    let depth_bytes = (job.width as u64) * (job.height as u64) * 4;
-                    let bg = dev.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("gz_v2_rgbd_bg"),
-                        layout: pipes.rgbd_layout.as_ref().unwrap(),
-                        entries: &[
-                            wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: wgpu::BindingResource::TextureView(dv),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: depth_params.as_entire_binding(),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 2,
-                                resource: depth_out.as_entire_binding(),
-                            },
-                        ],
+                        depth_or_array_layers: 1,
+                    },
+                );
+                rgb_buf = Some((rgb_staging, padded_bpr));
+            }
+
+            let mut depth_buf = None;
+            if let Some(dv) = depth_view {
+                let fx = (job.width as f32) / (2.0 * (job.hfov * 0.5).tan());
+                let params = V2RgbdDepthParams {
+                    width: job.width,
+                    height: job.height,
+                    near_plane: job.near_plane,
+                    depth_near: job.depth_near,
+                    depth_far_sq: job.depth_far * job.depth_far,
+                    fx,
+                    fy: fx,
+                    cx: job.width as f32 * 0.5,
+                    cy: job.height as f32 * 0.5,
+                    _p0: 0.0,
+                    _p1: 0.0,
+                    _p2: 0.0,
+                };
+                queue.write_buffer(&depth_params, 0, bytemuck::bytes_of(&params));
+                let bg = dev.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("gz_v2_rgbd_bg"),
+                    layout: pipes.rgbd_layout.as_ref().unwrap(),
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(dv),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: depth_params.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: depth_out.as_entire_binding(),
+                        },
+                    ],
+                });
+                {
+                    let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("gz_v2_rgbd_depth_pass"),
+                        timestamp_writes: None,
                     });
-                    {
-                        let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                            label: Some("gz_v2_rgbd_depth_pass"),
-                            timestamp_writes: None,
-                        });
-                        cpass.set_pipeline(pipes.rgbd_pipeline.as_ref().unwrap());
-                        cpass.set_bind_group(0, &bg, &[]);
-                        cpass.dispatch_workgroups(job.width.div_ceil(8), job.height.div_ceil(8), 1);
-                    }
-                    encoder.copy_buffer_to_buffer(&depth_out, 0, &depth_staging, 0, depth_bytes);
-                    depth_buf = Some(depth_staging);
+                    cpass.set_pipeline(pipes.rgbd_pipeline.as_ref().unwrap());
+                    cpass.set_bind_group(0, &bg, &[]);
+                    cpass.dispatch_workgroups(job.width.div_ceil(8), job.height.div_ceil(8), 1);
                 }
+                encoder.copy_buffer_to_buffer(&depth_out, 0, &depth_staging, 0, depth_bytes);
+                depth_buf = Some(depth_staging);
             }
 
             readbacks.push(RasterReadback {
                 job: job.clone(),
+                direct_ext: None,
                 rgb_buf,
                 depth_buf,
             });
@@ -10122,12 +10595,6 @@ fn v2_render_finish_system(
         }
         slots.sort_by_key(|(idx, _)| *idx);
 
-        let ext_enabled = sb
-            .sensor_pools
-            .lock()
-            .map(|p| p.is_enabled())
-            .unwrap_or(false);
-
         // Estimate wire size upfront (~512 B with external rings, or full inline size when disabled)
         let mut est_bytes = 64usize;
         for (_, it) in &computed_items {
@@ -10195,6 +10662,77 @@ fn v2_render_finish_system(
                 }
                 OutSlot::Raster(ri) => {
                     let rb = &readbacks[ri];
+                    if let Some(ref de) = rb.direct_ext {
+                        // Zero-copy Metal GPU-direct `IOSurface` publish: GPU already wrote
+                        // raw 256B-strided `PF_R8G8B8A8` + linear `PF_FLOAT32_R` depth directly
+                        // into the shared `IOSurface` slot! Zero CPU pixel/depth copies.
+                        let mut out_mask = 0u32;
+                        let mut out_fmt = rb.job.pixel_format;
+                        if de.has_rgb {
+                            out_mask |= SENSOR_OUT_RGBA;
+                            out_fmt = PF_R8G8B8A8;
+                        }
+                        if de.has_depth {
+                            out_mask |= SENSOR_OUT_DEPTH;
+                            if !de.has_rgb {
+                                out_fmt = PF_FLOAT32_R;
+                            }
+                        }
+
+                        w.write_u64(rb.job.sensor_id);
+                        w.write_u8(rb.job.kind as u8);
+                        w.write_u32(rb.job.width);
+                        w.write_u32(rb.job.height);
+                        w.write_u32(out_mask);
+                        w.write_u32(out_fmt);
+                        w.write_f32(rb.job.started_at.elapsed().as_secs_f32() * 1000.0);
+
+                        let mut ext_rgb_desc = ExternalBufferDescriptor::default();
+                        let mut ext_depth_desc = ExternalBufferDescriptor::default();
+                        if let Ok(mut pools) = sb.sensor_pools.lock() {
+                            if let Some(writer) = pools.get_mut(rb.job.sensor_id) {
+                                let seq = writer.end_write(de.slot, 0);
+                                if de.has_rgb && de.rgb_bytes > 0 {
+                                    ext_rgb_desc = writer.make_descriptor(
+                                        de.slot,
+                                        seq,
+                                        0,
+                                        de.rgb_bytes,
+                                        rb.job.width,
+                                        rb.job.height,
+                                        de.padded_bpr,
+                                        PF_R8G8B8A8,
+                                    );
+                                }
+                                if de.has_depth && de.depth_bytes > 0 {
+                                    ext_depth_desc = writer.make_descriptor(
+                                        de.slot,
+                                        seq,
+                                        de.depth_off,
+                                        de.depth_bytes,
+                                        rb.job.width,
+                                        rb.job.height,
+                                        rb.job.width * 4,
+                                        PF_FLOAT32_R,
+                                    );
+                                }
+                            }
+                        }
+
+                        w.write_u32(0); // rgb_data
+                        w.write_u32(0); // depth_data
+                        w.write_u32(0); // intensity_data
+                        w.write_u32(0); // return_index_data
+                        w.write_u32(0); // semantic_id_data
+                        w.write_u32(0); // thermal_data
+                        write_external_buffer_descriptor(&mut w, &ext_rgb_desc);
+                        write_external_buffer_descriptor(&mut w, &ext_depth_desc);
+                        w.write_u8(BufferKind::InlineCpu as u8); // intensity_buf
+                        w.write_u8(BufferKind::InlineCpu as u8); // thermal_buf
+                        w.write_u8(BufferKind::InlineCpu as u8); // semantic_buf
+                        continue;
+                    }
+
                     let rw = rb.job.width as usize;
                     let rh = rb.job.height as usize;
                     let want_rgba = rb.job.pixel_format == PF_R8G8B8A8
@@ -10211,29 +10749,38 @@ fn v2_render_finish_system(
                         .as_ref()
                         .and_then(|buf| buf.slice(..).get_mapped_range().ok());
 
+                    // For external POSIX SHM rings, emit raw GPU `PF_R8G8B8A8` with 256B row
+                    // stride via a single contiguous memcpy (zero server-side RGBA->RGB swizzle;
+                    // `RemoteSensor.cc` unpacks directly into `Image` with ARM64 NEON SIMD).
                     let mut out_mask = 0u32;
                     let mut out_fmt = rb.job.pixel_format;
                     let mut rgb_bpp = 3usize;
-                    if rgb_view.is_some() {
-                        if want_rgba {
+                    let mut rgb_ext_stride = 0usize;
+                    let mut rgb_len = 0usize;
+                    if let Some((ref _mapped, bpr)) = rgb_view {
+                        if ext_enabled {
                             out_fmt = PF_R8G8B8A8;
                             out_mask |= SENSOR_OUT_RGBA;
                             rgb_bpp = 4;
+                            rgb_ext_stride = bpr;
+                            rgb_len = bpr * rh;
+                        } else if want_rgba {
+                            out_fmt = PF_R8G8B8A8;
+                            out_mask |= SENSOR_OUT_RGBA;
+                            rgb_bpp = 4;
+                            rgb_len = rw * rh * 4;
                         } else if want_l8 {
                             out_fmt = PF_L8;
                             out_mask |= SENSOR_OUT_RGB;
                             rgb_bpp = 1;
+                            rgb_len = rw * rh;
                         } else {
                             out_fmt = if want_bgr { PF_B8G8R8 } else { PF_R8G8B8 };
                             out_mask |= SENSOR_OUT_RGB;
                             rgb_bpp = 3;
+                            rgb_len = rw * rh * 3;
                         }
                     }
-                    let rgb_len = if rgb_view.is_some() {
-                        rw * rh * rgb_bpp
-                    } else {
-                        0
-                    };
                     let depth_count = rw * rh;
                     let depth_bytes = depth_count * 4;
                     let has_valid_depth = depth_view
@@ -10267,15 +10814,8 @@ fn v2_render_finish_system(
                             if let Some(writer) = pools.get_or_create(rb.job.sensor_id, total_needed)
                             {
                                 if let Some((slot, slot_buf)) = writer.begin_write() {
-                                    if let Some((ref mapped, bpr)) = rgb_view {
-                                        write_rgba_mapped_to_dst(
-                                            mapped,
-                                            bpr,
-                                            rw,
-                                            rh,
-                                            out_fmt,
-                                            &mut slot_buf[0..rgb_len],
-                                        );
+                                    if let Some((ref mapped, _bpr)) = rgb_view {
+                                        slot_buf[0..rgb_len].copy_from_slice(&mapped[..rgb_len]);
                                     }
                                     if has_valid_depth {
                                         if let Some(ref mapped) = depth_view {
@@ -10293,8 +10833,8 @@ fn v2_render_finish_system(
                                             rgb_len as u64,
                                             rb.job.width,
                                             rb.job.height,
-                                            (rw * rgb_bpp) as u32,
-                                            out_fmt,
+                                            rgb_ext_stride as u32,
+                                            PF_R8G8B8A8,
                                         );
                                     }
                                     if depth_len > 0 {
@@ -10331,7 +10871,8 @@ fn v2_render_finish_system(
                     } else {
                         // Inline fallback (`GZ_RENDERING_REMOTE_SENSOR_BUFFER=inline`)
                         if let Some((ref mapped, bpr)) = rgb_view {
-                            w.write_bytes_with(rgb_len, |out| {
+                            let inline_rgb_len = rw * rh * rgb_bpp;
+                            w.write_bytes_with(inline_rgb_len, |out| {
                                 write_rgba_mapped_to_dst(mapped, bpr, rw, rh, out_fmt, out);
                             });
                         } else {
@@ -10536,6 +11077,63 @@ fn v2_render_finish_system(
 // Bevy Protocol v2 Plugin
 // ============================================================================
 
+/// Trims directional shadow cascades whose near overlap bound lies completely beyond
+/// a camera's far clip plane (e.g. an RGB-D sensor with `far=10m` on Ultra skips the
+/// `21m..150m` cascades that can never cover a single visible pixel), and skips
+/// directional shadow cascades entirely for depth-only cameras (`DepthCamera`).
+fn trim_sensor_shadow_cascades_system(
+    cams: Query<(Entity, &Projection, Option<&V2SensorCamera>), With<Camera>>,
+    mut lights: Query<(
+        &DirectionalLight,
+        &bevy::light::CascadeShadowConfig,
+        &mut bevy::light::Cascades,
+    )>,
+) {
+    let shadow_dir_count = lights
+        .iter()
+        .filter(|(l, _, _)| l.shadow_maps_enabled)
+        .count();
+    if shadow_dir_count == 0 {
+        return;
+    }
+
+    for (light, cfg, mut cascades) in &mut lights {
+        if !light.shadow_maps_enabled {
+            continue;
+        }
+        let overlap_factor = (1.0 - cfg.overlap_proportion).clamp(0.0, 1.0);
+        for (cam_ent, proj, sensor_opt) in &cams {
+            let Some(view_cascades) = cascades.cascades.get_mut(&cam_ent) else {
+                continue;
+            };
+            if sensor_opt.is_some_and(|s| s.is_depth_only) {
+                view_cascades.clear();
+                continue;
+            }
+            // Only trim non-depth views when there is a single shadow-casting sun so
+            // multi-sun `depth_texture_base_index` offsets in `prepare_lights` stay exact.
+            if shadow_dir_count != 1 {
+                continue;
+            }
+            let Projection::Perspective(persp) = proj else {
+                continue;
+            };
+            let mut keep = 1usize;
+            for i in 1..view_cascades.len().min(cfg.bounds.len()) {
+                let cascade_near = overlap_factor * cfg.bounds[i - 1];
+                if cascade_near < persp.far {
+                    keep = i + 1;
+                } else {
+                    break;
+                }
+            }
+            if keep < view_cascades.len() {
+                view_cascades.truncate(keep);
+            }
+        }
+    }
+}
+
 pub struct RemoteV2Plugin {
     pub config: V2ServerConfig,
 }
@@ -10565,6 +11163,12 @@ impl Plugin for RemoteV2Plugin {
                     sync_v2_visual_overrides_system,
                 )
                     .chain(),
+            )
+            .add_systems(
+                PostUpdate,
+                trim_sensor_shadow_cascades_system
+                    .after(bevy::light::SimulationLightSystems::UpdateDirectionalLightCascades)
+                    .before(bevy::light::SimulationLightSystems::UpdateLightFrusta),
             );
         if sensor_prof_enabled() {
             app.add_systems(Last, prof_mark_main_last_system);
@@ -10596,6 +11200,41 @@ impl Plugin for RemoteV2Plugin {
                         ),
                     );
             }
+        }
+    }
+
+    fn finish(&self, app: &mut App) {
+        // Disable Bevy 0.20's 3-pass GPU light clustering (z-slice / raster / allocate
+        // + 65k-entry per-view GPU cluster buffers & readback) in favor of fast CPU
+        // clustering. Robotics scenes have 0-20 local lights where CPU clustering takes
+        // microseconds, saves 3 GPU passes per active camera, and eliminates GPU cluster
+        // readback eviction glitches when a view pauses for a tick.
+        if let Some(mut cs) = app
+            .world_mut()
+            .get_resource_mut::<bevy::light::cluster::GlobalClusterSettings>()
+        {
+            cs.gpu_clustering = None;
+        }
+        // Keep `GpuPreprocessingSupport` consistent with `PbrPlugin {
+        // use_gpu_instance_buffer_builder: false }` AFTER `BatchingPlugin`'s
+        // `init_gpu_resource::<GpuPreprocessingSupport>` runs in `RenderStartup`,
+        // so all render-phase/material/shadow systems cleanly use CPU
+        // `no_gpu_preprocessing::BatchedInstanceBuffer` with zero GPU preprocess passes.
+        if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
+            render_app.add_systems(
+                bevy::render::RenderStartup,
+                (|mut gps: ResMut<
+                    bevy::render::batching::gpu_preprocessing::GpuPreprocessingSupport,
+                >| {
+                    gps.max_supported_mode =
+                        bevy::render::batching::gpu_preprocessing::GpuPreprocessingMode::None;
+                })
+                .after(
+                    bevy::render::init_gpu_resource::<
+                        bevy::render::batching::gpu_preprocessing::GpuPreprocessingSupport,
+                    >,
+                ),
+            );
         }
     }
 }
@@ -11758,5 +12397,115 @@ mod tests {
         let wire = encode_sensor_batch_result(&batch);
         assert!(wire.len() < 900, "wire payload unexpectedly large: {}", wire.len());
         assert_eq!(decode_sensor_batch_result(&wire).unwrap(), batch);
+    }
+
+    #[test]
+    fn test_trim_sensor_shadow_cascades_preserves_overlap_and_clears_depth_only() {
+        use bevy::ecs::system::RunSystemOnce;
+        use bevy::light::cascade::Cascade;
+        use bevy::light::{CascadeShadowConfigBuilder, Cascades};
+
+        let mut world = World::new();
+        let rgbd_cam = world
+            .spawn((
+                Camera::default(),
+                Projection::Perspective(PerspectiveProjection {
+                    near: 0.1,
+                    far: 10.0,
+                    ..default()
+                }),
+                V2SensorCamera {
+                    sensor_id: 1,
+                    is_depth_only: false,
+                },
+            ))
+            .id();
+        let depth_cam = world
+            .spawn((
+                Camera::default(),
+                Projection::Perspective(PerspectiveProjection {
+                    near: 0.1,
+                    far: 10.0,
+                    ..default()
+                }),
+                V2SensorCamera {
+                    sensor_id: 2,
+                    is_depth_only: true,
+                },
+            ))
+            .id();
+        let wide_cam = world
+            .spawn((
+                Camera::default(),
+                Projection::Perspective(PerspectiveProjection {
+                    near: 0.1,
+                    far: 200.0,
+                    ..default()
+                }),
+                V2SensorCamera {
+                    sensor_id: 3,
+                    is_depth_only: false,
+                },
+            ))
+            .id();
+
+        let cfg = CascadeShadowConfigBuilder {
+            num_cascades: 4,
+            minimum_distance: 0.1,
+            maximum_distance: 150.0,
+            first_cascade_far_bound: 10.0,
+            overlap_proportion: 0.2,
+        }
+        .build();
+        let mut cascades = Cascades::default();
+        cascades.cascades.insert(rgbd_cam, vec![Cascade::default(); 4]);
+        cascades.cascades.insert(depth_cam, vec![Cascade::default(); 4]);
+        cascades.cascades.insert(wide_cam, vec![Cascade::default(); 4]);
+
+        let sun = world
+            .spawn((
+                DirectionalLight {
+                    shadow_maps_enabled: true,
+                    ..default()
+                },
+                cfg.clone(),
+                cascades,
+            ))
+            .id();
+
+        world
+            .run_system_once(trim_sensor_shadow_cascades_system)
+            .expect("trim cascades");
+
+        let c = world.get::<Cascades>(sun).unwrap();
+        // RGB-D far=10m: cascade 0 [0.1..10], cascade 1 overlap starts at 8.0 < 10.0 (kept),
+        // cascades 2 & 3 start at >= 21.6m > 10.0m (trimmed).
+        assert_eq!(c.cascades[&rgbd_cam].len(), 2);
+        // Depth-only camera needs 0 shadow cascades.
+        assert_eq!(c.cascades[&depth_cam].len(), 0);
+        // Wide camera (far=200m) keeps all 4 cascades.
+        assert_eq!(c.cascades[&wide_cam].len(), 4);
+
+        // Multi-sun guard: with 2 shadow-casting suns, non-depth cameras keep all cascades
+        // so `depth_texture_base_index` stays exact in `prepare_lights`.
+        let mut c2 = Cascades::default();
+        c2.cascades.insert(rgbd_cam, vec![Cascade::default(); 4]);
+        c2.cascades.insert(depth_cam, vec![Cascade::default(); 4]);
+        let sun2 = world
+            .spawn((
+                DirectionalLight {
+                    shadow_maps_enabled: true,
+                    ..default()
+                },
+                cfg,
+                c2,
+            ))
+            .id();
+        world
+            .run_system_once(trim_sensor_shadow_cascades_system)
+            .expect("trim cascades multi-sun");
+        let c2_after = world.get::<Cascades>(sun2).unwrap();
+        assert_eq!(c2_after.cascades[&rgbd_cam].len(), 4);
+        assert_eq!(c2_after.cascades[&depth_cam].len(), 0);
     }
 }

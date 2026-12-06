@@ -593,11 +593,26 @@ fn run_protocol_v2(args: CliArgs) {
             exit_condition: ExitCondition::DontExit,
             ..default()
         })
+        .set(bevy::pbr::PbrPlugin {
+            add_default_deferred_lighting_plugin: false,
+            use_gpu_instance_buffer_builder: false,
+            ..default()
+        })
         .disable::<WinitPlugin>()
         // Disable pipelined rendering in v2 mode so lockstep SensorBatch and
         // synchronous first-frame ViewportConfig replies match the exact frame
         // with zero cross-thread pipeline skew.
-        .disable::<PipelinedRenderingPlugin>();
+        .disable::<PipelinedRenderingPlugin>()
+        // Headless remote renderer: disable unused input/gamepad/picking/a11y/state
+        // plugins so they don't spawn idle OS threads or tick systems on every sensor batch.
+        .disable::<bevy::gilrs::GilrsPlugin>()
+        .disable::<bevy::picking::input::PointerInputPlugin>()
+        .disable::<bevy::picking::PickingPlugin>()
+        .disable::<bevy::picking::InteractionPlugin>()
+        .disable::<bevy::a11y::AccessibilityPlugin>()
+        .disable::<bevy::clipboard::ClipboardPlugin>()
+        .disable::<bevy::state::app::StatesPlugin>()
+        .disable::<bevy::diagnostic::DiagnosticsPlugin>();
 
     let v2_cfg = remote_v2::V2ServerConfig {
         session: args.session.clone(),
@@ -664,6 +679,35 @@ fn run_protocol_v2(args: CliArgs) {
             PostUpdate,
             mipmap::generate_texture_mipmaps_system.after(AssetEventSystems),
         );
+
+    // Eliminate MultiThreadedExecutor mutex/condvar wakeup churn across tiny headless
+    // ECS systems on 3–8 ms sensor ticks (also cuts multi-worker CPU contention).
+    app.edit_schedule(First, |s| {
+        s.set_executor(bevy::ecs::schedule::SingleThreadedExecutor::new());
+    });
+    app.edit_schedule(PreUpdate, |s| {
+        s.set_executor(bevy::ecs::schedule::SingleThreadedExecutor::new());
+    });
+    app.edit_schedule(Update, |s| {
+        s.set_executor(bevy::ecs::schedule::SingleThreadedExecutor::new());
+    });
+    app.edit_schedule(PostUpdate, |s| {
+        s.set_executor(bevy::ecs::schedule::SingleThreadedExecutor::new());
+    });
+    app.edit_schedule(Last, |s| {
+        s.set_executor(bevy::ecs::schedule::SingleThreadedExecutor::new());
+    });
+    if let Some(render_app) = app.get_sub_app_mut(bevy::render::RenderApp) {
+        render_app.edit_schedule(bevy::render::ExtractSchedule, |s| {
+            s.set_executor(bevy::ecs::schedule::SingleThreadedExecutor::new());
+        });
+        render_app.edit_schedule(bevy::render::Render, |s| {
+            s.set_executor(bevy::ecs::schedule::SingleThreadedExecutor::new());
+        });
+        render_app.edit_schedule(bevy::render::renderer::RenderGraph, |s| {
+            s.set_executor(bevy::ecs::schedule::SingleThreadedExecutor::new());
+        });
+    }
 
     app.run();
 }

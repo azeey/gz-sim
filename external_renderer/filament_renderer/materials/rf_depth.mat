@@ -1,0 +1,16 @@
+// Remote Filament linear view-space depth material (-viewPos.z into R32F)
+material {
+    name : rf_depth,
+    shadingModel : unlit,
+    blending : opaque,
+    depthWrite : true,
+    doubleSided : true
+}
+
+fragment {
+    void material(inout MaterialInputs material) {
+        prepareMaterial(material);
+        vec4 viewPos = getViewFromWorldMatrix() * vec4(getWorldPosition(), 1.0);
+        material.baseColor = vec4(-viewPos.z, 0.0, 0.0, 1.0);
+    }
+}
