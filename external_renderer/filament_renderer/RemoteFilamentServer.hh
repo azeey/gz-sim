@@ -354,9 +354,14 @@ class RemoteFilamentServer
       NamespaceState &_ns,
       const gz::rendering::remote::NodeUpsert &_n,
       const std::vector<std::string> &_assetRoots);
-  void ApplyTransform(
+  bool ApplyTransform(
       NamespaceState &_ns,
       const gz::rendering::remote::TransformUpdate &_t);
+  void SyncViewportsForCamera(
+      const NamespaceState &_ns,
+      uint64_t _cameraId,
+      const gz::math::Pose3d &_worldPose,
+      const gz::rendering::remote::SensorUpsert *_specOverride = nullptr);
   void UpsertLight(
       NamespaceState &_ns,
       const gz::rendering::remote::LightUpsert &_l);

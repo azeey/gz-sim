@@ -2654,9 +2654,14 @@ void RemoteFilamentServer::ApplyDeltaBatch(const proto::SceneDeltaBatch &_batch)
         *it->second.visual, parentEnt, FromWirePose(node.local_pose), effScale);
   }
 
-  // 4. Transforms
+  // 4. Transforms (track whether any geometry node actually moved so 60 Hz
+  //    GUI camera orbiting doesn't needlessly invalidate the BVH TLAS)
+  bool anyNodeTransform = false;
   for (const auto &tf : _batch.transforms)
-    this->ApplyTransform(ns, tf);
+  {
+    if (this->ApplyTransform(ns, tf))
+      anyNodeTransform = true;
+  }
 
   // 5. Lights
   for (const auto &light : _batch.lights)
@@ -2674,7 +2679,7 @@ void RemoteFilamentServer::ApplyDeltaBatch(const proto::SceneDeltaBatch &_batch)
   for (const auto &vf : _batch.visual_flags)
     this->ApplyVisualFlags(ns, vf);
 
-  if (!_batch.nodes.empty() || !_batch.transforms.empty() ||
+  if (!_batch.nodes.empty() || anyNodeTransform ||
       !_batch.destroy_nodes.empty() || !_batch.visual_flags.empty() ||
       !_batch.dynamic_geoms.empty() || !_batch.destroy_dynamic_geoms.empty() ||
       _batch.clear_namespace)
@@ -2970,7 +2975,49 @@ void RemoteFilamentServer::UpsertNode(
   _ns.nodes[_n.node_id] = std::move(rec);
 }
 
-void RemoteFilamentServer::ApplyTransform(
+void RemoteFilamentServer::SyncViewportsForCamera(
+    const NamespaceState &_ns,
+    uint64_t _cameraId,
+    const gz::math::Pose3d &_worldPose,
+    const proto::SensorUpsert *_specOverride)
+{
+  if (!this->engine_)
+    return;
+  for (auto &[key, vp] : this->viewports_)
+  {
+    if (!vp || vp->namespacePrefix != _ns.prefix ||
+        vp->cameraId != _cameraId || !vp->camView)
+    {
+      continue;
+    }
+    vp->config.camera_pose = ToWirePose(_worldPose);
+    vp->worldPose = _worldPose;
+    if (_specOverride)
+    {
+      const double hfov = (_specOverride->hfov > 0.01 && _specOverride->hfov < 3.13)
+                              ? _specOverride->hfov
+                              : vp->camView->hfov;
+      const double nearC = (_specOverride->near_clip > 0.0)
+                               ? _specOverride->near_clip
+                               : vp->camView->nearClip;
+      const double farC = (_specOverride->far_clip > nearC)
+                              ? _specOverride->far_clip
+                              : vp->camView->farClip;
+      vp->config.hfov = hfov;
+      vp->config.near_clip = nearC;
+      vp->config.far_clip = farC;
+      vp->config.is_orthographic = _specOverride->is_orthographic;
+      vp->config.visibility_mask = _specOverride->visibility_mask;
+      this->engine_->ConfigureCameraView(
+          *vp->camView, vp->camView->width, vp->camView->height, hfov, nearC,
+          farC, _specOverride->is_orthographic, _specOverride->visibility_mask,
+          true, false, false);
+    }
+    this->engine_->SetCameraWorldPose(*vp->camView, _worldPose);
+  }
+}
+
+bool RemoteFilamentServer::ApplyTransform(
     NamespaceState &_ns, const proto::TransformUpdate &_t)
 {
   const auto pose = FromWirePose(_t.local_pose);
@@ -3008,7 +3055,21 @@ void RemoteFilamentServer::ApplyTransform(
           scale.Z() * rec.geomScale.Z());
       this->engine_->SetVisualTransform(*rec.visual, parentEnt, pose, effScale);
     }
-    return;
+
+    // Refresh any camera/sensor parented under a moving node in this namespace
+    for (auto &[sid, srec] : _ns.sensors)
+    {
+      if (!srec || srec->spec.parent_id == 0)
+        continue;
+      const gz::math::Pose3d swp =
+          this->ComputeNodeWorldPose(_ns, srec->spec.parent_id) *
+          FromWirePose(srec->spec.local_pose);
+      srec->lastWorldPose = swp;
+      if (srec->camView)
+        this->engine_->SetCameraWorldPose(*srec->camView, swp);
+      this->SyncViewportsForCamera(_ns, sid, swp);
+    }
+    return true;
   }
 
   if (auto lit = _ns.lights.find(_t.node_id); lit != _ns.lights.end())
@@ -3022,7 +3083,7 @@ void RemoteFilamentServer::ApplyTransform(
           this->ResolveParentEntity(_ns, lit->second.spec.parent_id);
       this->engine_->SetLightPose(*lit->second.handle, parentEnt, pose);
     }
-    return;
+    return false;
   }
 
   if (auto sit = _ns.sensors.find(_t.node_id);
@@ -3030,25 +3091,23 @@ void RemoteFilamentServer::ApplyTransform(
   {
     auto &rec = *sit->second;
     rec.spec.local_pose = _t.local_pose;
+    if (_t.reparent)
+      rec.spec.parent_id = _t.parent_id;
     gz::math::Pose3d wp = pose;
     if (rec.spec.parent_id != 0)
       wp = this->ComputeNodeWorldPose(_ns, rec.spec.parent_id) * pose;
     rec.lastWorldPose = wp;
     if (rec.camView)
       this->engine_->SetCameraWorldPose(*rec.camView, wp);
-    return;
+    // Keep any active SHM viewport bound to this camera ID in sync (fixes 3D
+    // orbiting / pan / zoom when MinimalScene registers the camera as both a
+    // SensorUpsert and a ViewportConfig!).
+    this->SyncViewportsForCamera(_ns, _t.node_id, wp);
+    return false;
   }
 
-  for (auto &[key, vp] : this->viewports_)
-  {
-    if (vp && vp->namespacePrefix == _ns.prefix &&
-        vp->cameraId == _t.node_id && vp->camView)
-    {
-      vp->config.camera_pose = _t.local_pose;
-      vp->worldPose = pose;
-      this->engine_->SetCameraWorldPose(*vp->camView, pose);
-    }
-  }
+  this->SyncViewportsForCamera(_ns, _t.node_id, pose);
+  return false;
 }
 
 void RemoteFilamentServer::UpsertLight(
@@ -3112,6 +3171,7 @@ void RemoteFilamentServer::UpsertSensor(
             _s.visibility_mask, needColor, needDepth, needFlat);
         this->engine_->SetCameraWorldPose(*existing.camView, wp);
       }
+      this->SyncViewportsForCamera(_ns, _s.sensor_id, wp, &_s);
       return;
     }
     this->DestroySensor(_ns, _s.sensor_id);
@@ -3149,15 +3209,9 @@ void RemoteFilamentServer::UpsertSensor(
     }
   }
 
-  // If a ViewportState already exists for this (clientId, sensor_id), keep its
-  // owned viewport camera synced with the sensor pose.
-  const ViewportKey vkey{_clientId, _s.sensor_id};
-  if (auto vit = this->viewports_.find(vkey);
-      vit != this->viewports_.end() && vit->second && vit->second->camView)
-  {
-    vit->second->worldPose = wp;
-    this->engine_->SetCameraWorldPose(*vit->second->camView, wp);
-  }
+  // If a ViewportState already exists for this camera, keep its owned viewport
+  // camera synced with the sensor pose & lens parameters.
+  this->SyncViewportsForCamera(_ns, _s.sensor_id, wp, &_s);
 
   _ns.sensors[_s.sensor_id] = std::move(rec);
 }
