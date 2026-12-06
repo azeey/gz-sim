@@ -372,32 +372,10 @@ if (FILAMENT_ROOT
     file(GLOB FILAMENT_ARCHIVES "${FILAMENT_ROOT}/lib/*/*.a")
   endif()
 
-  add_executable(gz_remote_filament_server
-    filament_renderer/main.cc
-    filament_renderer/BvhRaytracer.hh
-    filament_renderer/BvhRaytracer.cc
-    filament_renderer/FilamentSceneEngine.hh
-    filament_renderer/FilamentSceneEngine.cc
-    filament_renderer/RemoteFilamentServer.hh
-    filament_renderer/RemoteFilamentServer.cc
-  )
-  add_dependencies(gz_remote_filament_server gz_remote_filament_materials)
-  target_compile_features(gz_remote_filament_server PRIVATE cxx_std_20)
-  target_compile_definitions(gz_remote_filament_server PRIVATE
-    FILAMENT_MATERIALS_DIR="${FILAMENT_MATERIALS_OUT_DIR}"
-  )
-  target_include_directories(gz_remote_filament_server PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}/filament_renderer"
-    $<TARGET_PROPERTY:gz-rendering::gz-rendering,INTERFACE_INCLUDE_DIRECTORIES>
-  )
-  target_include_directories(gz_remote_filament_server SYSTEM PRIVATE
-    "${FILAMENT_ROOT}/include"
-  )
-
   if (APPLE)
-    target_compile_options(gz_remote_filament_server PRIVATE -Wno-nullability-extension)
     set(FILAMENT_LINK_LIBS
       ${FILAMENT_ARCHIVES}
+      objc
       "-framework Cocoa"
       "-framework QuartzCore"
       "-framework Metal"
@@ -412,6 +390,61 @@ if (FILAMENT_ROOT
     )
   endif()
 
+  add_library(gz_filament_core_obj OBJECT
+    filament_renderer/BvhRaytracer.hh
+    filament_renderer/BvhRaytracer.cc
+    filament_renderer/FilamentSceneEngine.hh
+    filament_renderer/FilamentSceneEngine.cc
+    filament_renderer/RemoteFilamentServer.hh
+    filament_renderer/RemoteFilamentServer.cc
+  )
+  add_dependencies(gz_filament_core_obj gz_remote_filament_materials)
+  set_target_properties(gz_filament_core_obj PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
+    CXX_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON
+  )
+  target_compile_features(gz_filament_core_obj PRIVATE cxx_std_20)
+  target_compile_definitions(gz_filament_core_obj PRIVATE
+    FILAMENT_MATERIALS_DIR="${FILAMENT_MATERIALS_OUT_DIR}"
+  )
+  target_include_directories(gz_filament_core_obj PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/filament_renderer"
+    $<TARGET_PROPERTY:gz-rendering::gz-rendering,INTERFACE_INCLUDE_DIRECTORIES>
+  )
+  target_include_directories(gz_filament_core_obj SYSTEM PRIVATE
+    "${FILAMENT_ROOT}/include"
+  )
+  if (APPLE)
+    target_compile_options(gz_filament_core_obj PRIVATE -Wno-nullability-extension)
+  endif()
+  target_link_libraries(gz_filament_core_obj PRIVATE
+    gz-common::gz-common
+    gz-common::graphics
+    gz-math::gz-math
+    zenohc::lib
+    Threads::Threads
+  )
+
+  add_executable(gz_remote_filament_server
+    filament_renderer/main.cc
+    $<TARGET_OBJECTS:gz_filament_core_obj>
+  )
+  add_dependencies(gz_remote_filament_server gz_remote_filament_materials)
+  target_compile_features(gz_remote_filament_server PRIVATE cxx_std_20)
+  target_compile_definitions(gz_remote_filament_server PRIVATE
+    FILAMENT_MATERIALS_DIR="${FILAMENT_MATERIALS_OUT_DIR}"
+  )
+  target_include_directories(gz_remote_filament_server PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/filament_renderer"
+    $<TARGET_PROPERTY:gz-rendering::gz-rendering,INTERFACE_INCLUDE_DIRECTORIES>
+  )
+  target_include_directories(gz_remote_filament_server SYSTEM PRIVATE
+    "${FILAMENT_ROOT}/include"
+  )
+  if (APPLE)
+    target_compile_options(gz_remote_filament_server PRIVATE -Wno-nullability-extension)
+  endif()
   target_link_libraries(gz_remote_filament_server PRIVATE
     ${FILAMENT_LINK_LIBS}
     gz-common::gz-common
@@ -420,6 +453,78 @@ if (FILAMENT_ROOT
     zenohc::lib
     Threads::Threads
   )
+
+  # -------------------------------------------------------------------------
+  # 7b. Intra-Process Embedded Filament Plugin (libgz_embedded_filament)
+  #     Hides all internal Filament static-archive symbols so zero symbol
+  #     clashes occur when dlopen'd inside gz-sim alongside Ogre2/Qt/etc.
+  # -------------------------------------------------------------------------
+  if (EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/filament_renderer/EmbeddedFilamentEntry.cc")
+    message(STATUS "Enabling intra-process embedded Filament library: gz_embedded_filament")
+    add_library(gz_embedded_filament SHARED
+      filament_renderer/EmbeddedFilamentEntry.cc
+      $<TARGET_OBJECTS:gz_filament_core_obj>
+    )
+    add_dependencies(gz_embedded_filament gz_remote_filament_materials)
+    if (APPLE)
+      set(_EMBED_RPATH_ORIGIN "@loader_path")
+    else()
+      set(_EMBED_RPATH_ORIGIN "$ORIGIN")
+    endif()
+    set_target_properties(gz_embedded_filament PROPERTIES
+      CXX_VISIBILITY_PRESET hidden
+      VISIBILITY_INLINES_HIDDEN ON
+      BUILD_RPATH "${_EMBED_RPATH_ORIGIN};${CMAKE_CURRENT_SOURCE_DIR}/../../../install/lib;${CMAKE_CURRENT_SOURCE_DIR}/../../../.pixi/envs/default/lib"
+      INSTALL_RPATH "${_EMBED_RPATH_ORIGIN};${CMAKE_CURRENT_SOURCE_DIR}/../../../install/lib;${CMAKE_CURRENT_SOURCE_DIR}/../../../.pixi/envs/default/lib"
+    )
+    target_compile_features(gz_embedded_filament PRIVATE cxx_std_20)
+    target_compile_definitions(gz_embedded_filament PRIVATE
+      FILAMENT_MATERIALS_DIR="${FILAMENT_MATERIALS_OUT_DIR}"
+      GZ_EMBEDDED_FILAMENT_PLUGIN=1
+    )
+    target_include_directories(gz_embedded_filament PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}/filament_renderer"
+      $<TARGET_PROPERTY:gz-rendering::gz-rendering,INTERFACE_INCLUDE_DIRECTORIES>
+    )
+    target_include_directories(gz_embedded_filament SYSTEM PRIVATE
+      "${FILAMENT_ROOT}/include"
+    )
+    if (APPLE)
+      target_compile_options(gz_embedded_filament PRIVATE -Wno-nullability-extension)
+      target_link_options(gz_embedded_filament PRIVATE
+        "-Wl,-exported_symbol,_gz_embedded_renderer_get_api"
+      )
+    else()
+      set(_EMBED_VERSION_SCRIPT "${CMAKE_CURRENT_BINARY_DIR}/gz_embedded_filament.map")
+      file(WRITE "${_EMBED_VERSION_SCRIPT}"
+        "{\n  global:\n    gz_embedded_renderer_get_api;\n  local:\n    *;\n};\n"
+      )
+      target_link_options(gz_embedded_filament PRIVATE
+        "-Wl,--exclude-libs,ALL"
+        "-Wl,--version-script=${_EMBED_VERSION_SCRIPT}"
+      )
+    endif()
+    target_link_libraries(gz_embedded_filament PRIVATE
+      ${FILAMENT_LINK_LIBS}
+      gz-common::gz-common
+      gz-common::graphics
+      gz-math::gz-math
+      zenohc::lib
+      Threads::Threads
+    )
+    set(_WS_INSTALL_LIB "${CMAKE_CURRENT_SOURCE_DIR}/../../../install/lib")
+    if (EXISTS "${_WS_INSTALL_LIB}")
+      add_custom_command(TARGET gz_embedded_filament POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+          "$<TARGET_FILE:gz_embedded_filament>"
+          "${_WS_INSTALL_LIB}/$<TARGET_FILE_NAME:gz_embedded_filament>"
+        COMMENT "Staging $<TARGET_FILE_NAME:gz_embedded_filament> into ${_WS_INSTALL_LIB}"
+      )
+    endif()
+    install(TARGETS gz_embedded_filament LIBRARY DESTINATION lib)
+  else()
+    message(STATUS "Skipping gz_embedded_filament (filament_renderer/EmbeddedFilamentEntry.cc not found yet)")
+  endif()
 else()
   message(STATUS "Skipping gz_remote_filament_server (FILAMENT_ROOT='${FILAMENT_ROOT}' or filament_renderer/main.cc not found)")
 endif()

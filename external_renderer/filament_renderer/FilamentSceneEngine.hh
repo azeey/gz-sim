@@ -86,6 +86,7 @@ struct FilamentEngineOptions
   bool giOverride = true;
   bool hasBloomOverride = false;
   bool bloomOverride = true;
+  bool isSensorWorker = false;
   bool verbose = false;
 };
 

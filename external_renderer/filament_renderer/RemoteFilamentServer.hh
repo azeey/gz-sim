@@ -40,6 +40,8 @@
 #include "BvhRaytracer.hh"
 #include "FilamentSceneEngine.hh"
 
+struct gz_inproc_api_t;
+
 namespace gz::ext_render::filament_server
 {
 
@@ -72,6 +74,9 @@ struct FilamentServerOptions
   bool exitAfterScreenshot = false;
   uint64_t maxFrames = 0;
   bool verbose = false;
+  bool isSensorWorker = false;
+  uint32_t workerIndex = 0;
+  const gz_inproc_api_t *inprocApi = nullptr;
   FilamentEngineOptions engineOpts;
   std::vector<CliRectLightSpec> rectLights;
 };
@@ -91,6 +96,7 @@ class RemoteFilamentServer
 
   bool Init();
   int Run(std::atomic<bool> &_stopFlag);
+  void RequestStop();
   void Shutdown();
 
  private:
@@ -107,6 +113,7 @@ class RemoteFilamentServer
     uint64_t lastSeq = 0;
     uint64_t lastEpoch = 0;
     Clock::time_point lastActivity{};
+    bool isInProc = false;
     bool active = true;
   };
 
@@ -356,9 +363,11 @@ class RemoteFilamentServer
       const std::vector<std::string> &_assetRoots);
   bool ApplyTransform(
       NamespaceState &_ns,
+      uint64_t _clientId,
       const gz::rendering::remote::TransformUpdate &_t);
   void SyncViewportsForCamera(
       const NamespaceState &_ns,
+      uint64_t _clientId,
       uint64_t _cameraId,
       const gz::math::Pose3d &_worldPose,
       const gz::rendering::remote::SensorUpsert *_specOverride = nullptr);
@@ -418,7 +427,10 @@ class RemoteFilamentServer
       double &_outHfov,
       bool &_outOrtho);
 
-  bool EnsureSensorPool(SensorRecord &_rec, uint64_t _neededSlotBytes);
+  bool EnsureSensorPool(
+      SensorRecord &_rec,
+      uint64_t _neededSlotBytes,
+      bool _preferInProc = false);
   void ClampDepthPlaneInPlace(
       SensorRecord &_rec,
       float *_depth,
@@ -478,6 +490,7 @@ class RemoteFilamentServer
   uint64_t sceneViewportFrames_ = 0;
   gz::rendering::remote::BufferKind sensorBufferKind_ =
       gz::rendering::remote::BufferKind::InlineCpu;
+  uint32_t serverInstanceId_ = 1;
   uint32_t nextSensorPoolId_ = 1;
   SensorProfileStats prof_;
 };

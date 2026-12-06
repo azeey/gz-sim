@@ -51,6 +51,35 @@ namespace proto = gz::rendering::remote;
 namespace
 {
 
+std::atomic<uint32_t> gNextServerInstanceId{1u};
+
+#ifdef __APPLE__
+extern "C"
+{
+void *objc_autoreleasePoolPush(void);
+void objc_autoreleasePoolPop(void *_pool);
+}
+
+struct ScopedAutoreleasePool
+{
+  void *pool = nullptr;
+  ScopedAutoreleasePool() : pool(objc_autoreleasePoolPush()) {}
+  ~ScopedAutoreleasePool()
+  {
+    if (this->pool)
+      objc_autoreleasePoolPop(this->pool);
+  }
+  ScopedAutoreleasePool(const ScopedAutoreleasePool &) = delete;
+  ScopedAutoreleasePool &operator=(const ScopedAutoreleasePool &) = delete;
+};
+#else
+struct ScopedAutoreleasePool
+{
+  ScopedAutoreleasePool() = default;
+  ~ScopedAutoreleasePool() = default;
+};
+#endif
+
 // gz::rendering::PixelFormat numeric values (kept local so
 // gz_remote_filament_server has zero link dependency on libgz-rendering).
 constexpr uint32_t kPfUnknown = 0u;
@@ -234,7 +263,8 @@ bool TryPropFloat(const proto::PropertyKV &_kv, float &_out)
 // ===========================================================================
 
 RemoteFilamentServer::RemoteFilamentServer(FilamentServerOptions _opts)
-    : opts_(std::move(_opts))
+    : opts_(std::move(_opts)),
+      serverInstanceId_(gNextServerInstanceId.fetch_add(1u, std::memory_order_relaxed))
 {
   this->sensorBufferKind_ = proto::PreferredSensorBufferKind();
   if (const char *p = std::getenv("GZ_REMOTE_PROFILE");
@@ -277,12 +307,14 @@ void RemoteFilamentServer::SensorProfileStats::MaybeLogAndReset(bool _force)
 
 bool RemoteFilamentServer::Init()
 {
+  ScopedAutoreleasePool arp;
   if (this->initialized_)
     return true;
 
   this->stopping_.store(false, std::memory_order_release);
 
   this->opts_.engineOpts.verbose = this->opts_.verbose;
+  this->opts_.engineOpts.isSensorWorker = this->opts_.isSensorWorker;
   this->engine_ = std::make_unique<FilamentSceneEngine>(this->opts_.engineOpts);
   if (!this->engine_->Init())
   {
@@ -321,15 +353,26 @@ bool RemoteFilamentServer::Init()
 
   this->initialized_ = true;
   const char *sensorBufStr = "inline";
-  if (this->sensorBufferKind_ == proto::BufferKind::IosurfaceRing)
+  if (this->opts_.inprocApi &&
+      this->sensorBufferKind_ != proto::BufferKind::InlineCpu)
+  {
+    sensorBufStr = this->transport_.HasZenoh() ? "inproc+ext" : "inproc";
+  }
+  else if (this->sensorBufferKind_ == proto::BufferKind::IosurfaceRing)
+  {
     sensorBufStr = "iosurface";
+  }
   else if (this->sensorBufferKind_ == proto::BufferKind::PosixShmRing)
+  {
     sensorBufStr = "shm";
+  }
 
   std::cerr << "[gz_remote_filament_server] Ready: session='" << this->opts_.session
             << "' endpoint='" << this->opts_.endpoint << "' backend='"
             << this->engine_->BackendDisplayName() << "' quality="
             << static_cast<int>(this->engine_->QualityState().tier)
+            << " inproc=" << (this->transport_.HasInProc() ? "on" : "off")
+            << " zenoh=" << (this->transport_.HasZenoh() ? "on" : "off")
             << " zenoh_shm=" << (this->transport_.HasShm() ? "on" : "off")
             << " sensor_buf=" << sensorBufStr
             << " target_fps=" << this->opts_.targetFps << std::endl;
@@ -338,9 +381,11 @@ bool RemoteFilamentServer::Init()
 
 bool RemoteFilamentServer::InitTransport()
 {
-  if (!this->transport_.Open(this->opts_.endpoint, true, 64u * 1024u * 1024u))
+  if (!this->transport_.Open(
+          this->opts_.endpoint, true, 64u * 1024u * 1024u,
+          this->opts_.inprocApi))
   {
-    std::cerr << "[gz_remote_filament_server] Failed to open Zenoh listener on "
+    std::cerr << "[gz_remote_filament_server] Failed to open transport on "
               << this->opts_.endpoint << std::endl;
     return false;
   }
@@ -471,8 +516,15 @@ void RemoteFilamentServer::AbortPendingRpcs()
   }
 }
 
+void RemoteFilamentServer::RequestStop()
+{
+  this->stopping_.store(true, std::memory_order_release);
+  this->wakeCv_.notify_all();
+}
+
 void RemoteFilamentServer::Shutdown()
 {
+  ScopedAutoreleasePool arp;
   this->prof_.MaybeLogAndReset(true);
   this->stopping_.store(true, std::memory_order_release);
   this->wakeCv_.notify_all();
@@ -608,6 +660,7 @@ int RemoteFilamentServer::Run(std::atomic<bool> &_stopFlag)
   while (!_stopFlag.load(std::memory_order_acquire) &&
          !this->stopping_.load(std::memory_order_acquire))
   {
+    ScopedAutoreleasePool arp;
     // 1. Disconnects & idle client GC
     this->DrainDisconnects();
     const auto now = Clock::now();
@@ -810,6 +863,25 @@ void RemoteFilamentServer::RemoveClient(
                 << _clientId << " namespace='" << nsToClear << "'" << std::endl;
     }
   }
+
+  // Standalone clients without an authoritative server receive namespacePrefix
+  // "world" on handshake while RemoteRenderEngine sends their deltas under
+  // "gui/<client_id>"; clean up that namespace on disconnect too.
+  if (_clientId != 0)
+  {
+    const std::string guiNs = "gui/" + std::to_string(_clientId);
+    if (guiNs != nsToClear &&
+        this->namespaces_.find(guiNs) != this->namespaces_.end())
+    {
+      this->ClearNamespace(guiNs);
+      this->namespaces_.erase(guiNs);
+      if (this->opts_.verbose)
+      {
+        std::cerr << "[gz_remote_filament_server] Garbage-collected client "
+                  << _clientId << " namespace='" << guiNs << "'" << std::endl;
+      }
+    }
+  }
 }
 
 void RemoteFilamentServer::DrainDeltas()
@@ -963,6 +1035,8 @@ std::vector<uint8_t> RemoteFilamentServer::HandleHandshake(
       ")";
   rep.capabilities_mask = this->CapabilitiesMask();
   rep.supported_transports = proto::kTransportShm;
+  if (this->transport_.HasInProc())
+    rep.supported_transports |= proto::kTransportInProc;
 
   if (!proto::Decode(_data, _len, req))
   {
@@ -986,6 +1060,8 @@ std::vector<uint8_t> RemoteFilamentServer::HandleHandshake(
   cs.clientName = req.client_name;
   cs.assetRootUris = req.asset_root_uris;
   cs.lastActivity = Clock::now();
+  cs.isInProc = ((req.supported_transports & proto::kTransportInProc) != 0u) &&
+                (this->opts_.inprocApi != nullptr);
   cs.active = true;
 
   if (req.role == proto::ClientRole::Authoritative)
@@ -1372,14 +1448,20 @@ std::vector<uint8_t> RemoteFilamentServer::HandleSensorBatch(
 }
 
 bool RemoteFilamentServer::EnsureSensorPool(
-    SensorRecord &_rec, uint64_t _neededSlotBytes)
+    SensorRecord &_rec, uint64_t _neededSlotBytes, bool _preferInProc)
 {
   if (this->sensorBufferKind_ == proto::BufferKind::InlineCpu ||
       _neededSlotBytes == 0)
   {
     return false;
   }
+  const proto::BufferKind targetKind =
+      (_preferInProc && this->opts_.inprocApi != nullptr)
+          ? proto::BufferKind::InProcHeap
+          : this->sensorBufferKind_;
+
   if (_rec.bufferWriter.IsOpen() &&
+      _rec.bufferWriter.Kind() == targetKind &&
       _rec.bufferWriter.SlotSizeBytes() >= _neededSlotBytes)
   {
     return true;
@@ -1392,19 +1474,22 @@ bool RemoteFilamentServer::EnsureSensorPool(
   if (_rec.poolId == 0)
   {
     const uint32_t localSeq = this->nextSensorPoolId_++;
-    _rec.poolId = ((pidTag & 0xFFFFu) << 16) | (localSeq & 0xFFFFu);
+    const uint32_t mixedTag =
+        (pidTag ^ (this->serverInstanceId_ * 2654435761u)) & 0xFFFFu;
+    _rec.poolId = (mixedTag << 16) | (localSeq & 0xFFFFu);
     if (_rec.poolId == 0)
       _rec.poolId = 1u;
   }
   _rec.poolGeneration += 1u;
 
   const std::string shmSessionKey =
-      this->opts_.session + "_p" + std::to_string(pidTag);
+      this->opts_.session + "_p" + std::to_string(pidTag) + "_i" +
+      std::to_string(this->serverInstanceId_);
   const std::string shmName = proto::MakeShmSensorName(
       shmSessionKey, _rec.spec.sensor_id, _rec.poolGeneration);
   if (!_rec.bufferWriter.Create(
           _rec.poolId, _neededSlotBytes, shmName, _rec.poolGeneration,
-          this->sensorBufferKind_))
+          targetKind, this->opts_.inprocApi))
   {
     return false;
   }
@@ -1512,6 +1597,16 @@ size_t RemoteFilamentServer::HandleSensorBatchDirect(
 
   this->TouchClient(trig.client_id);
 
+  bool preferInProc = (_sink != nullptr && _sink->IsInProc());
+  if (!preferInProc)
+  {
+    if (auto cit = this->clients_.find(trig.client_id);
+        cit != this->clients_.end())
+    {
+      preferInProc = cit->second.isInProc;
+    }
+  }
+
   // Per-item batched execution state: allows ALL GPU raster sensors in the
   // batch to share ONE BeginFrame()/EndFrame()/FlushAndWait() while CPU
   // multi-threaded SAH BVH Lidar runs in parallel during GPU execution!
@@ -1608,7 +1703,7 @@ size_t RemoteFilamentServer::HandleSensorBatchDirect(
       bp.depthOff = 0u;
       bp.intenOff = proto::AlignSensorPlaneOffset(dBytes);
       const uint64_t totalSlot = bp.intenOff + dBytes;
-      if (totalSlot > 0 && this->EnsureSensorPool(*rec, totalSlot))
+      if (totalSlot > 0 && this->EnsureSensorPool(*rec, totalSlot, preferInProc))
       {
         bp.slotBase = rec->bufferWriter.BeginWrite(bp.slot);
         bp.useExtPool = (bp.slotBase != nullptr);
@@ -1638,7 +1733,7 @@ size_t RemoteFilamentServer::HandleSensorBatchDirect(
         needGpuFrame = true;
         // Zero-swizzle RGBA8 directly into IOSurface/SHM ring slot!
         const uint64_t rgbaBytes = static_cast<uint64_t>(n) * 4u;
-        if (this->EnsureSensorPool(*rec, rgbaBytes))
+        if (this->EnsureSensorPool(*rec, rgbaBytes, preferInProc))
         {
           bp.slotBase = rec->bufferWriter.BeginWrite(bp.slot);
           bp.useExtPool = (bp.slotBase != nullptr);
@@ -1675,7 +1770,7 @@ size_t RemoteFilamentServer::HandleSensorBatchDirect(
         const uint64_t rgbaBytes = bp.wantColor ? (static_cast<uint64_t>(n) * 4u) : 0u;
         const uint64_t totalSlot = bp.rgbOff + rgbaBytes;
 
-        if (totalSlot > 0 && this->EnsureSensorPool(*rec, totalSlot))
+        if (totalSlot > 0 && this->EnsureSensorPool(*rec, totalSlot, preferInProc))
         {
           bp.slotBase = rec->bufferWriter.BeginWrite(bp.slot);
           bp.useExtPool = (bp.slotBase != nullptr);
@@ -1719,7 +1814,7 @@ size_t RemoteFilamentServer::HandleSensorBatchDirect(
 
         const uint64_t thermBytes = static_cast<uint64_t>(n) * sizeof(uint16_t);
         bp.thermOff = 0u;
-        if (this->EnsureSensorPool(*rec, thermBytes))
+        if (this->EnsureSensorPool(*rec, thermBytes, preferInProc))
         {
           bp.slotBase = rec->bufferWriter.BeginWrite(bp.slot);
           bp.useExtPool = (bp.slotBase != nullptr);
@@ -1739,7 +1834,7 @@ size_t RemoteFilamentServer::HandleSensorBatchDirect(
         bp.rgbOff = proto::AlignSensorPlaneOffset(semBytes);
         const uint64_t rgbBytes = static_cast<uint64_t>(n) * 3u;
         const uint64_t totalSlot = bp.rgbOff + rgbBytes;
-        if (this->EnsureSensorPool(*rec, totalSlot))
+        if (this->EnsureSensorPool(*rec, totalSlot, preferInProc))
         {
           bp.slotBase = rec->bufferWriter.BeginWrite(bp.slot);
           bp.useExtPool = (bp.slotBase != nullptr);
@@ -2659,7 +2754,7 @@ void RemoteFilamentServer::ApplyDeltaBatch(const proto::SceneDeltaBatch &_batch)
   bool anyNodeTransform = false;
   for (const auto &tf : _batch.transforms)
   {
-    if (this->ApplyTransform(ns, tf))
+    if (this->ApplyTransform(ns, _batch.client_id, tf))
       anyNodeTransform = true;
   }
 
@@ -2977,6 +3072,7 @@ void RemoteFilamentServer::UpsertNode(
 
 void RemoteFilamentServer::SyncViewportsForCamera(
     const NamespaceState &_ns,
+    uint64_t _clientId,
     uint64_t _cameraId,
     const gz::math::Pose3d &_worldPose,
     const proto::SensorUpsert *_specOverride)
@@ -2985,11 +3081,21 @@ void RemoteFilamentServer::SyncViewportsForCamera(
     return;
   for (auto &[key, vp] : this->viewports_)
   {
-    if (!vp || vp->namespacePrefix != _ns.prefix ||
-        vp->cameraId != _cameraId || !vp->camView)
-    {
+    if (!vp || vp->cameraId != _cameraId || !vp->camView)
       continue;
-    }
+
+    // Match by owning client_id as well as namespacePrefix: a Standalone GUI
+    // client (no Authoritative server yet) gets vp->namespacePrefix = "world"
+    // on handshake while RemoteRenderEngine sends its camera deltas under
+    // "gui/<client_id>".
+    const bool matchesOwner =
+        (_clientId != 0 && vp->clientId == _clientId) ||
+        (vp->namespacePrefix == _ns.prefix) ||
+        (vp->clientId != 0 &&
+         _ns.prefix == ("gui/" + std::to_string(vp->clientId)));
+    if (!matchesOwner)
+      continue;
+
     vp->config.camera_pose = ToWirePose(_worldPose);
     vp->worldPose = _worldPose;
     if (_specOverride)
@@ -3018,7 +3124,9 @@ void RemoteFilamentServer::SyncViewportsForCamera(
 }
 
 bool RemoteFilamentServer::ApplyTransform(
-    NamespaceState &_ns, const proto::TransformUpdate &_t)
+    NamespaceState &_ns,
+    uint64_t _clientId,
+    const proto::TransformUpdate &_t)
 {
   const auto pose = FromWirePose(_t.local_pose);
   const gz::math::Vector3d scale(_t.local_scale.x, _t.local_scale.y,
@@ -3067,7 +3175,7 @@ bool RemoteFilamentServer::ApplyTransform(
       srec->lastWorldPose = swp;
       if (srec->camView)
         this->engine_->SetCameraWorldPose(*srec->camView, swp);
-      this->SyncViewportsForCamera(_ns, sid, swp);
+      this->SyncViewportsForCamera(_ns, _clientId, sid, swp);
     }
     return true;
   }
@@ -3102,11 +3210,11 @@ bool RemoteFilamentServer::ApplyTransform(
     // Keep any active SHM viewport bound to this camera ID in sync (fixes 3D
     // orbiting / pan / zoom when MinimalScene registers the camera as both a
     // SensorUpsert and a ViewportConfig!).
-    this->SyncViewportsForCamera(_ns, _t.node_id, wp);
+    this->SyncViewportsForCamera(_ns, _clientId, _t.node_id, wp);
     return false;
   }
 
-  this->SyncViewportsForCamera(_ns, _t.node_id, pose);
+  this->SyncViewportsForCamera(_ns, _clientId, _t.node_id, pose);
   return false;
 }
 
@@ -3171,7 +3279,7 @@ void RemoteFilamentServer::UpsertSensor(
             _s.visibility_mask, needColor, needDepth, needFlat);
         this->engine_->SetCameraWorldPose(*existing.camView, wp);
       }
-      this->SyncViewportsForCamera(_ns, _s.sensor_id, wp, &_s);
+      this->SyncViewportsForCamera(_ns, _clientId, _s.sensor_id, wp, &_s);
       return;
     }
     this->DestroySensor(_ns, _s.sensor_id);
@@ -3211,7 +3319,7 @@ void RemoteFilamentServer::UpsertSensor(
 
   // If a ViewportState already exists for this camera, keep its owned viewport
   // camera synced with the sensor pose & lens parameters.
-  this->SyncViewportsForCamera(_ns, _s.sensor_id, wp, &_s);
+  this->SyncViewportsForCamera(_ns, _clientId, _s.sensor_id, wp, &_s);
 
   _ns.sensors[_s.sensor_id] = std::move(rec);
 }

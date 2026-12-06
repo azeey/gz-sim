@@ -27,6 +27,7 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <mutex>
 #include <set>
 
 #include <backend/PixelBufferDescriptor.h>
@@ -56,6 +57,16 @@ namespace gz::ext_render::filament_server
 
 namespace
 {
+
+// Serialize Filament Engine create/destroy, gltfio/BasisU KTX2 transcoder
+// init (basist::basisu_transcoder_init writes global ASTC/ETC tables without
+// internal locking), libfilamat JIT compiler calls, and gz::common::MeshManager
+// loads across concurrent in-process Filament workers (steady-state rendering
+// and GPU frame submission remain 100% lock-free).
+std::mutex gFilamentLifecycleMtx;
+std::mutex gGltfLifecycleMtx;
+std::mutex gFilamatJitMtx;
+std::mutex gMeshManagerMtx;
 
 constexpr float kPi = 3.14159265358979323846f;
 // Reference illuminance at EV100 = 9.7 (1.2 * 2^9.7 = 998.095 lux,
@@ -558,27 +569,41 @@ bool FilamentSceneEngine::Init()
 #endif
 
   filament::Engine::Config cfg;
-  cfg.driverHandleArenaSizeMB = 32;
-  cfg.perRenderPassArenaSizeMB = 16;
-  cfg.perFrameCommandsSizeMB = 12;
-  cfg.minCommandBufferSizeMB = 4;
-  cfg.commandBufferSizeMB = 12;
+  if (this->opts_.isSensorWorker)
+  {
+    cfg.driverHandleArenaSizeMB = 16;
+    cfg.perRenderPassArenaSizeMB = 8;
+    cfg.perFrameCommandsSizeMB = 6;
+    cfg.minCommandBufferSizeMB = 2;
+    cfg.commandBufferSizeMB = 8;
+  }
+  else
+  {
+    cfg.driverHandleArenaSizeMB = 32;
+    cfg.perRenderPassArenaSizeMB = 16;
+    cfg.perFrameCommandsSizeMB = 12;
+    cfg.minCommandBufferSizeMB = 4;
+    cfg.commandBufferSizeMB = 12;
+  }
   cfg.enableMultipleDirectionalLights = true;
 
-  this->engine_ = filament::Engine::Builder()
-                      .backend(this->activeBackend_)
-                      .config(&cfg)
-                      .build();
-  if (!this->engine_ && this->activeBackend_ == filament::Engine::Backend::VULKAN)
   {
-    std::cerr << "[gz_remote_filament_server] Vulkan unavailable, falling back "
-                 "to OpenGL"
-              << std::endl;
-    this->activeBackend_ = filament::Engine::Backend::OPENGL;
+    std::lock_guard<std::mutex> lk(gFilamentLifecycleMtx);
     this->engine_ = filament::Engine::Builder()
                         .backend(this->activeBackend_)
                         .config(&cfg)
                         .build();
+    if (!this->engine_ && this->activeBackend_ == filament::Engine::Backend::VULKAN)
+    {
+      std::cerr << "[gz_remote_filament_server] Vulkan unavailable, falling back "
+                   "to OpenGL"
+                << std::endl;
+      this->activeBackend_ = filament::Engine::Backend::OPENGL;
+      this->engine_ = filament::Engine::Builder()
+                          .backend(this->activeBackend_)
+                          .config(&cfg)
+                          .build();
+    }
   }
   if (!this->engine_)
   {
@@ -812,8 +837,11 @@ void FilamentSceneEngine::Shutdown()
   if (this->renderer_) { this->engine_->destroy(this->renderer_); this->renderer_ = nullptr; }
   if (this->headlessSwapChain_) { this->engine_->destroy(this->headlessSwapChain_); this->headlessSwapChain_ = nullptr; }
 
-  filament::Engine::destroy(&this->engine_);
-  this->engine_ = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(gFilamentLifecycleMtx);
+    filament::Engine::destroy(&this->engine_);
+    this->engine_ = nullptr;
+  }
 }
 
 bool FilamentSceneEngine::BeginFrame()
@@ -865,7 +893,10 @@ public:
 
   ~HybridMaterialProvider() override
   {
-    delete this->jit_;
+    {
+      std::lock_guard<std::mutex> lk(gFilamatJitMtx);
+      delete this->jit_;
+    }
     delete this->uber_;
   }
 
@@ -877,6 +908,7 @@ public:
   {
     if (NeedsJit(_config))
     {
+      std::lock_guard<std::mutex> lk(gFilamatJitMtx);
       if (auto *j = this->EnsureJit())
         return j->createMaterialInstance(_config, _uvmap, _label, _extras);
     }
@@ -890,6 +922,7 @@ public:
   {
     if (NeedsJit(_config))
     {
+      std::lock_guard<std::mutex> lk(gFilamatJitMtx);
       if (auto *j = this->EnsureJit())
         return j->getMaterial(_config, _uvmap, _label);
     }
@@ -1514,6 +1547,13 @@ void FilamentSceneEngine::InitGltfLoader()
   if (this->gltfAssetLoader_ || !this->engine_)
     return;
 
+  // Serialize gltfio loader/provider creation across concurrent embedded
+  // Filament engines: createKtx2Provider() calls basist::basisu_transcoder_init()
+  // which initializes global ASTC/ETC lookup tables without internal locking.
+  std::lock_guard<std::mutex> lk(gGltfLifecycleMtx);
+  if (this->gltfAssetLoader_)
+    return;
+
   this->gltfMaterials_ = new HybridMaterialProvider(this->engine_);
   this->gltfNames_ =
       new ::utils::NameComponentManager(::utils::EntityManager::get());
@@ -1552,6 +1592,7 @@ void FilamentSceneEngine::DestroyGltfLoader()
 {
   if (!this->engine_)
     return;
+  std::lock_guard<std::mutex> lk(gGltfLifecycleMtx);
   if (this->gltfAssetLoader_)
   {
     for (auto &[path, entry] : this->gltfCache_)
@@ -2027,6 +2068,7 @@ bool FilamentSceneEngine::LoadEnvironmentHdr(
   this->envCubeTex_->generateMipmaps(*this->engine_);
 
   {
+    std::lock_guard<std::mutex> lk(gFilamentLifecycleMtx);
     IBLPrefilterContext ctx(*this->engine_);
     IBLPrefilterContext::SpecularFilter::Config cfg;
     cfg.sampleCount =
@@ -2161,6 +2203,7 @@ void FilamentSceneEngine::RebuildIblAndSkybox()
     this->envCubeTex_->generateMipmaps(*this->engine_);
 
     {
+      std::lock_guard<std::mutex> lk(gFilamentLifecycleMtx);
       IBLPrefilterContext ctx(*this->engine_);
       IBLPrefilterContext::SpecularFilter::Config cfg;
       cfg.sampleCount = 256u;
@@ -3212,6 +3255,8 @@ bool FilamentSceneEngine::AttachMeshFromFile(
   }
 
   // Fallback path: Assimp / gz::common::MeshManager (.dae, .obj, .stl, submeshes)
+  // Guard MeshManager singleton loads across concurrent embedded workers.
+  std::unique_lock<std::mutex> meshMgrLock(gMeshManagerMtx);
   const gz::common::Mesh *cmesh =
       gz::common::MeshManager::Instance()->Load(_resolvedPath);
   if (!cmesh)
@@ -3345,6 +3390,7 @@ bool FilamentSceneEngine::AttachMeshFromFile(
     }
     this->assimpMeshCache_[cacheKey] = subGpus;
   }
+  meshMgrLock.unlock();
 
   if (subGpus.empty())
     return false;
@@ -3645,6 +3691,7 @@ void FilamentSceneEngine::EnsureVisualBlas(FilamentVisualHandle &_vis)
     else
     {
       // Draco or complex glTF fallback: load via gz::common::MeshManager
+      std::lock_guard<std::mutex> meshMgrLock(gMeshManagerMtx);
       if (const gz::common::Mesh *cm =
               gz::common::MeshManager::Instance()->Load(_vis.gltfResolvedPath))
       {

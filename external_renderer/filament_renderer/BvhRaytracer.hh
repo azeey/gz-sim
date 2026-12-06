@@ -322,8 +322,10 @@ class RayThreadPool
       const std::function<void(size_t _begin, size_t _end)> &_fn);
 
  private:
+  void EnsureStarted();
   void WorkerLoop();
 
+  size_t desiredThreads_ = 0;
   std::vector<std::thread> workers_;
   std::mutex mtx_;
   std::condition_variable cv_;

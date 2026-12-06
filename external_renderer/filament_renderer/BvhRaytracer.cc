@@ -1426,11 +1426,17 @@ BvhMat4 BvhMat4::FromGz(const gz::math::Matrix4d &_gm)
 RayThreadPool::RayThreadPool(size_t _numThreads)
 {
   const size_t hw = std::thread::hardware_concurrency();
-  const size_t n = (_numThreads > 0)
-                       ? _numThreads
-                       : std::clamp<size_t>(hw / 2u, 2u, 8u);
-  this->workers_.reserve(n);
-  for (size_t i = 0; i < n; ++i)
+  this->desiredThreads_ = (_numThreads > 0)
+                              ? _numThreads
+                              : std::clamp<size_t>(hw / 2u, 2u, 6u);
+}
+
+void RayThreadPool::EnsureStarted()
+{
+  if (!this->workers_.empty() || this->desiredThreads_ == 0 || this->stop_)
+    return;
+  this->workers_.reserve(this->desiredThreads_);
+  for (size_t i = 0; i < this->desiredThreads_; ++i)
     this->workers_.emplace_back(&RayThreadPool::WorkerLoop, this);
 }
 
@@ -1456,7 +1462,13 @@ void RayThreadPool::ParallelFor(
 {
   if (_total == 0)
     return;
-  if (_total <= _chunkSize || this->workers_.empty())
+  if (_total <= _chunkSize)
+  {
+    _fn(0, _total);
+    return;
+  }
+  this->EnsureStarted();
+  if (this->workers_.empty())
   {
     _fn(0, _total);
     return;
