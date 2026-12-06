@@ -3,9 +3,22 @@ name = "gz_bevy_renderer"
 version = "0.1.0"
 edition = "2024"
 
+[lib]
+name = "gz_bevy_renderer"
+path = "src/lib.rs"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "gz_bevy_renderer"
+path = "src/main.rs"
+
 [dependencies]
 bevy = { version = "0.20.1", default-features = false, features = [
-    "3d",
+    "std",
+    "default_app",
+    "3d_api",
+    "3d_bevy_render",
+    "scene",
     "png",
     "jpeg",
     "hdr",
@@ -14,11 +27,13 @@ bevy = { version = "0.20.1", default-features = false, features = [
     "area_light_luts",
     "bluenoise_texture",
     "pbr_transmission_textures",
-    "experimental_pbr_pcss",
 ] }
 bytemuck = { version = "1.25.2", features = ["derive"] }
 crossbeam-channel = "0.5.17"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "hdr"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+bevy = { version = "0.20.1", default-features = false, features = ["3d", "experimental_pbr_pcss"] }
 wgpu = { version = "30", default-features = false }
 wgpu-hal = { version = "30", default-features = false }
 
@@ -35,6 +50,40 @@ objc2-metal = "0.3.2"
 wgpu = { version = "30", default-features = false, features = ["vulkan"] }
 wgpu-hal = { version = "30", default-features = false, features = ["vulkan"] }
 ash = "0.38"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+bevy = { version = "0.20.1", default-features = false, features = [
+    "bevy_winit",
+    "webgpu",
+    "http",
+    "https",
+] }
+wgpu = { version = "30", default-features = false, features = ["webgpu"] }
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = [
+    "Window",
+    "Document",
+    "Element",
+    "HtmlCanvasElement",
+    "WebSocket",
+    "MessageEvent",
+    "ErrorEvent",
+    "CloseEvent",
+    "BinaryType",
+    "Response",
+    "Request",
+    "RequestInit",
+    "RequestMode",
+    "Headers",
+    "Location",
+    "Performance",
+    "console",
+] }
+console_error_panic_hook = "0.1"
+getrandom = { version = "0.4", features = ["wasm_js"] }
+getrandom03 = { package = "getrandom", version = "0.3", features = ["wasm_js"] }
 
 [build-dependencies]
 cc = "1.5.1"

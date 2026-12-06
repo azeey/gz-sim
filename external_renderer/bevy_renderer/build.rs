@@ -2,6 +2,10 @@ use std::env;
 use std::path::PathBuf;
 
 fn main() {
+    if env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("wasm32") {
+        return;
+    }
+
     println!("cargo:rerun-if-changed=csrc/zenoh_shim.c");
     println!("cargo:rerun-if-changed=csrc/macos_surface_ipc.m");
     println!("cargo:rerun-if-changed=../common/linux_surface_ipc_server.c");

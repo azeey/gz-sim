@@ -1,3 +1,5 @@
+#![cfg_attr(target_arch = "wasm32", allow(dead_code))]
+
 //! Soft shadows for directional lights (the sun).
 //!
 //! A real sun is a disc, so its shadows have a penumbra that widens with the
@@ -168,13 +170,17 @@ pub fn sun_shadow_system(
     mut samples: Query<(&mut DirectionalLight, &mut Transform, &SunSample)>,
 ) {
     let viewport_active = vp_enabled.map(|v| v.0).unwrap_or(true);
-    let soft_shadows = (quality.flags & QUALITY_SHADOWS) != 0
+    let soft_shadows = cfg!(not(target_arch = "wasm32"))
+        && (quality.flags & QUALITY_SHADOWS) != 0
         && (quality.flags & QUALITY_SSAO) != 0
         && viewport_active
         && quality.tier.pcss_enabled();
     let sun_count = suns.iter().count().max(1);
     let max_samples = (MAX_DIRECTIONAL_LIGHTS / sun_count).max(1) as u32;
+    #[cfg(not(target_arch = "wasm32"))]
     let camera = cameras.single().ok();
+    #[cfg(target_arch = "wasm32")]
+    let _ = (&cameras, &shadow_map);
 
     for (entity, mut light, transform, disc, meta, children, cascades) in &mut suns {
         let casts_soft_shadows = soft_shadows && meta.cast_shadows;
@@ -185,28 +191,34 @@ pub fn sun_shadow_system(
         };
         let angular_diameter = disc.angular_diameter.unwrap_or(settings.angular_diameter);
 
-        // Each sample stands for an equal share of the disc; PCSS blends between them.
-        let share_diameter = if count > 1 {
-            SAMPLE_BLEND * angular_diameter / (count as f32).sqrt()
-        } else {
-            angular_diameter
+        #[cfg(not(target_arch = "wasm32"))]
+        let soft_shadow_size = {
+            // Each sample stands for an equal share of the disc; PCSS blends between them.
+            let share_diameter = if count > 1 {
+                SAMPLE_BLEND * angular_diameter / (count as f32).sqrt()
+            } else {
+                angular_diameter
+            };
+            match (casts_soft_shadows, camera) {
+                (true, Some((projection, camera_transform))) => Some(pcss_size(
+                    share_diameter,
+                    projection,
+                    camera_transform,
+                    transform.back().as_vec3(),
+                    cascades,
+                    shadow_map.size as f32,
+                )),
+                (true, None) => Some(1.5),
+                (false, _) => None,
+            }
         };
-        let soft_shadow_size = match (casts_soft_shadows, camera) {
-            (true, Some((projection, camera_transform))) => Some(pcss_size(
-                share_diameter,
-                projection,
-                camera_transform,
-                transform.back().as_vec3(),
-                cascades,
-                shadow_map.size as f32,
-            )),
-            (true, None) => Some(1.5),
-            (false, _) => None,
-        };
+        #[cfg(target_arch = "wasm32")]
+        let _ = (transform, cascades);
         let illuminance = disc.illuminance / count as f32;
         if light.illuminance != illuminance {
             light.illuminance = illuminance;
         }
+        #[cfg(not(target_arch = "wasm32"))]
         if light.soft_shadow_size != soft_shadow_size {
             light.soft_shadow_size = soft_shadow_size;
         }
@@ -233,10 +245,14 @@ pub fn sun_shadow_system(
             if sample_transform.rotation != rotation {
                 sample_transform.rotation = rotation;
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            let soft_diff = sample_light.soft_shadow_size != light.soft_shadow_size;
+            #[cfg(target_arch = "wasm32")]
+            let soft_diff = false;
             if sample_light.illuminance != light.illuminance
                 || sample_light.color != light.color
                 || sample_light.shadow_maps_enabled != light.shadow_maps_enabled
-                || sample_light.soft_shadow_size != light.soft_shadow_size
+                || soft_diff
             {
                 *sample_light = light.clone();
             }

@@ -1,3 +1,5 @@
+#![cfg_attr(target_arch = "wasm32", allow(dead_code))]
+
 //! Optional replacement of the display transform's lookup table.
 //!
 //! Bevy's `Tonemapping::AgX` implements the original AgX formulation: an inset
@@ -13,9 +15,12 @@
 //! `bevy_core_pipeline/src/tonemapping.wesl`) and whose output is linear
 //! display light.
 
-use std::path::{Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::Path;
+use std::path::PathBuf;
 
 use bevy::asset::RenderAssetUsages;
+#[cfg(not(target_arch = "wasm32"))]
 use bevy::core_pipeline::tonemapping::TonemappingLuts;
 use bevy::image::{ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor};
 use bevy::prelude::*;
@@ -158,6 +163,7 @@ impl CubeLut {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn load(path: &Path) -> Result<Image, String> {
     let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
     Ok(CubeLut::parse(&text)?.to_image())
@@ -165,6 +171,7 @@ fn load(path: &Path) -> Result<Image, String> {
 
 /// Swap Bevy's AgX table for the configured one. Runs once at startup; on any
 /// error the built-in table stays in place.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn install_tonemap_lut_system(
     config: Res<TonemapLutConfig>,
     mut luts: ResMut<TonemappingLuts>,
@@ -188,3 +195,7 @@ pub fn install_tonemap_lut_system(
         ),
     }
 }
+
+#[cfg(target_arch = "wasm32")]
+#[allow(dead_code)]
+pub fn install_tonemap_lut_system() {}

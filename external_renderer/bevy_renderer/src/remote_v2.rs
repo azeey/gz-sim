@@ -23,24 +23,37 @@
 //!   `RayTable` + intensity + multi-return + semantic ID), `ThermalCamera`, and
 //!   `SegmentationCamera`.
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
+#[cfg(not(target_arch = "wasm32"))]
+use std::collections::VecDeque;
 use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI};
+#[cfg(not(target_arch = "wasm32"))]
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::AtomicBool;
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+#[cfg(target_arch = "wasm32")]
+use std::sync::Arc;
+use std::time::Duration;
 
+#[cfg(not(target_arch = "wasm32"))]
 use bevy::anti_alias::taa::TemporalAntiAliasing;
 use bevy::asset::RenderAssetUsages;
+#[cfg(not(target_arch = "wasm32"))]
 use bevy::diagnostic::FrameCount;
 use bevy::ecs::system::SystemParam;
 use bevy::camera::visibility::RenderLayers;
 use bevy::camera::{
-    Exposure, Hdr, ImageRenderTarget, OrthographicProjection, RenderTarget, ScalingMode,
-    ShadowLodOrigin,
+    Exposure, Hdr, OrthographicProjection, ScalingMode,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use bevy::camera::{ImageRenderTarget, RenderTarget, ShadowLodOrigin};
+#[cfg(not(target_arch = "wasm32"))]
 use bevy::core_pipeline::prepass::{
     DepthPrepass, MotionVectorPrepass, NormalPrepass, ViewPrepassTextures,
 };
@@ -53,47 +66,78 @@ use bevy::light::{
     RectLight, ShadowFilteringMethod, Skybox, SpotLight,
 };
 use bevy::mesh::{Indices, PrimitiveTopology, VertexAttributeValues};
+#[cfg(not(target_arch = "wasm32"))]
 use bevy::pbr::wireframe::{Wireframe, WireframeColor};
+#[cfg(not(target_arch = "wasm32"))]
 use bevy::pbr::{
     AtmosphereSettings, ScreenSpaceAmbientOcclusion, ScreenSpaceTransmission,
     ScreenSpaceTransmissionQuality,
 };
+#[cfg(target_arch = "wasm32")]
+use bevy::pbr::AtmosphereSettings;
+use bevy::platform::time::Instant;
 use bevy::post_process::bloom::Bloom;
 use bevy::prelude::*;
+#[cfg(not(target_arch = "wasm32"))]
 use bevy::render::camera::{MipBias, TemporalJitter};
+#[cfg(not(target_arch = "wasm32"))]
 use bevy::render::extract_resource::{ExtractResource, ExtractResourcePlugin};
+#[cfg(not(target_arch = "wasm32"))]
 use bevy::render::render_asset::RenderAssets;
-use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat, TextureUsages};
+use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+#[cfg(not(target_arch = "wasm32"))]
+use bevy::render::render_resource::TextureUsages;
+#[cfg(not(target_arch = "wasm32"))]
 use bevy::render::renderer::{RenderDevice, RenderGraph, RenderGraphSystems, RenderQueue};
+#[cfg(not(target_arch = "wasm32"))]
 use bevy::render::sync_world::MainEntity;
+#[cfg(not(target_arch = "wasm32"))]
 use bevy::render::texture::GpuImage;
-use bevy::render::view::{ExtractedView, Msaa, ViewDepthStencilTexture};
-use bevy::render::{Render, RenderApp, RenderSystems};
+#[cfg(not(target_arch = "wasm32"))]
+use bevy::render::view::{ExtractedView, ViewDepthStencilTexture};
+use bevy::render::view::Msaa;
+use bevy::render::RenderApp;
+#[cfg(not(target_arch = "wasm32"))]
+use bevy::render::{Render, RenderSystems};
 use bytemuck::{Pod, Zeroable};
-use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
+use crossbeam_channel::Sender;
+#[cfg(not(target_arch = "wasm32"))]
+use crossbeam_channel::{Receiver, bounded, unbounded};
 
 use crate::camera_control::{MainViewportCamera, ViewportEnabled};
 use crate::env_map::{bevy_to_gz_dir, gz_to_bevy_dir};
 use crate::gi_bake::GiBakeState;
-use crate::protocol::{QUALITY_AGX, QUALITY_BLOOM, QUALITY_IBL, QUALITY_MSAA, QUALITY_SHADOWS, QUALITY_SSAO};
+use crate::protocol::{QUALITY_AGX, QUALITY_BLOOM, QUALITY_IBL, QUALITY_MSAA, QUALITY_SHADOWS};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::protocol::QUALITY_SSAO;
 use crate::protocol_v2::*;
-use crate::quality::{EnvMapOverride, EnvironmentSunLight, QualityState, QualityTier, SSAO_RADIUS};
+use crate::quality::{EnvMapOverride, EnvironmentSunLight, QualityState, QualityTier};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::quality::SSAO_RADIUS;
 use crate::scene_sync::{SceneSyncState, SdfLightMeta};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::sensor_ring::{
     SENSOR_RING_SLOTS, SensorPoolManager, align_sensor_bytes, align_sensor_plane_offset,
 };
+#[cfg(not(target_arch = "wasm32"))]
 use crate::shm_ring::{
     ShmPixelFormat, ShmViewportReader, ShmViewportWriter, make_client_shm_viewport_name,
 };
 use crate::sun_shadows::{SunDisc, SunSample};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::zenoh_ffi::{
     ReceivedSample, ZenohPublisher, ZenohQueryable, ZenohSession, ZenohWakeSubscriber,
 };
+#[cfg(target_arch = "wasm32")]
+use crate::web_transport::{WebAssetEvent, WebAssetQueue, WebSocketTransport};
+#[cfg(target_arch = "wasm32")]
+type V2Transport = WebSocketTransport;
 
 // ============================================================================
 // WGSL Compute Shaders (Unified Two-Level SAH BVH Raytracer + RGB-D Depth)
 // ============================================================================
 
+#[cfg(not(target_arch = "wasm32"))]
 const V2_RGBD_DEPTH_WGSL: &str = r#"
 struct RgbdDepthParams {
     width: u32,
@@ -142,6 +186,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#;
 
+#[cfg(not(target_arch = "wasm32"))]
 const V2_RAYTRACE_WGSL: &str = r#"
 struct BvhNode {
     bmin: vec3<f32>,
@@ -452,6 +497,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 // GPU POD Structs
 // ============================================================================
 
+#[cfg(not(target_arch = "wasm32"))]
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 struct V2RgbdDepthParams {
@@ -543,6 +589,7 @@ pub struct V2TraceParams {
     seg_type: u32,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 struct V2RayHitOut {
@@ -588,7 +635,7 @@ pub struct V2ServerConfig {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RpcKind {
+pub(crate) enum RpcKind {
     Handshake,
     Snapshot,
     SceneMeta,
@@ -599,14 +646,19 @@ enum RpcKind {
     RendererSettings,
 }
 
-struct PendingRpc {
-    kind: RpcKind,
-    payload: Vec<u8>,
-    reply_tx: Sender<Vec<Vec<u8>>>,
-    rx_at: Instant,
+pub(crate) struct PendingRpc {
+    pub(crate) kind: RpcKind,
+    pub(crate) payload: Vec<u8>,
+    pub(crate) reply_tx: Sender<Vec<Vec<u8>>>,
+    #[allow(dead_code)]
+    pub(crate) rx_at: Instant,
 }
 
+static VISUAL_FLAGS_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(not(target_arch = "wasm32"))]
 static SENSOR_PROF_ENABLED: OnceLock<bool> = OnceLock::new();
+#[cfg(not(target_arch = "wasm32"))]
 fn sensor_prof_enabled() -> bool {
     *SENSOR_PROF_ENABLED.get_or_init(|| {
         std::env::var("GZ_BEVY_PROFILE_SENSORS")
@@ -615,50 +667,65 @@ fn sensor_prof_enabled() -> bool {
     })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 static LAST_SYNC_OVERRIDES_US: AtomicU64 = AtomicU64::new(0);
-static VISUAL_FLAGS_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 // Fine-grained Bevy stage timestamps (nanoseconds since PROF_EPOCH, active only when GZ_BEVY_PROFILE_SENSORS=1)
+#[cfg(not(target_arch = "wasm32"))]
 static PROF_EPOCH: OnceLock<Instant> = OnceLock::new();
+#[cfg(not(target_arch = "wasm32"))]
 static PROF_T_UPDATE_END: AtomicU64 = AtomicU64::new(0);
+#[cfg(not(target_arch = "wasm32"))]
 static PROF_T_MAIN_LAST: AtomicU64 = AtomicU64::new(0);
+#[cfg(not(target_arch = "wasm32"))]
 static PROF_T_PREPARE_START: AtomicU64 = AtomicU64::new(0);
+#[cfg(not(target_arch = "wasm32"))]
 static PROF_T_QUEUE_START: AtomicU64 = AtomicU64::new(0);
+#[cfg(not(target_arch = "wasm32"))]
 static PROF_T_GRAPH_BEGIN: AtomicU64 = AtomicU64::new(0);
+#[cfg(not(target_arch = "wasm32"))]
 static PROF_T_GRAPH_SUBMIT: AtomicU64 = AtomicU64::new(0);
+#[cfg(not(target_arch = "wasm32"))]
 static PROF_STAGE_PRINTED: AtomicBool = AtomicBool::new(false);
 
+#[cfg(not(target_arch = "wasm32"))]
 #[inline]
 fn prof_now_ns() -> u64 {
     PROF_EPOCH.get_or_init(Instant::now).elapsed().as_nanos() as u64
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn prof_mark_main_last_system() {
     if sensor_prof_enabled() {
         PROF_T_MAIN_LAST.store(prof_now_ns(), Ordering::Relaxed);
     }
 }
+#[cfg(not(target_arch = "wasm32"))]
 fn prof_mark_prepare_start_system() {
     if sensor_prof_enabled() {
         PROF_T_PREPARE_START.store(prof_now_ns(), Ordering::Relaxed);
     }
 }
+#[cfg(not(target_arch = "wasm32"))]
 fn prof_mark_queue_start_system() {
     if sensor_prof_enabled() {
         PROF_T_QUEUE_START.store(prof_now_ns(), Ordering::Relaxed);
     }
 }
+#[cfg(not(target_arch = "wasm32"))]
 fn prof_mark_graph_begin_system() {
     if sensor_prof_enabled() {
         PROF_T_GRAPH_BEGIN.store(prof_now_ns(), Ordering::Relaxed);
     }
 }
+#[cfg(not(target_arch = "wasm32"))]
 fn prof_mark_graph_submit_system() {
     if sensor_prof_enabled() {
         PROF_T_GRAPH_SUBMIT.store(prof_now_ns(), Ordering::Relaxed);
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Default)]
 pub struct SensorBatchProfSample {
     pub update_done_at: Option<Instant>,
@@ -681,6 +748,7 @@ pub struct SensorBatchProfSample {
     pub tlas_rebuilt: bool,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 struct SensorProfAgg {
     count: u64,
@@ -707,9 +775,11 @@ struct SensorProfAgg {
     tlas_rebuilds: u64,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 static SENSOR_PROF_STATE: OnceLock<Mutex<(Option<SensorBatchProfSample>, SensorProfAgg)>> =
     OnceLock::new();
 
+#[cfg(not(target_arch = "wasm32"))]
 fn sensor_prof_record_stage(sample: SensorBatchProfSample) {
     if !sensor_prof_enabled() {
         return;
@@ -720,6 +790,7 @@ fn sensor_prof_record_stage(sample: SensorBatchProfSample) {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn sensor_prof_finish_reply(rx_at: Instant, zshim_reply_us: u64) {
     if !sensor_prof_enabled() {
         return;
@@ -804,12 +875,14 @@ fn sensor_prof_finish_reply(rx_at: Instant, zshim_reply_us: u64) {
 }
 
 /// Condvar wake signal triggered whenever ANY Zenoh subscriber or queryable receives work.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 struct WakeSignal {
     mtx: Mutex<bool>,
     cv: Condvar,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl WakeSignal {
     fn notify(&self) {
         if let Ok(mut guard) = self.mtx.lock() {
@@ -830,6 +903,7 @@ impl WakeSignal {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct V2Transport {
     session: ZenohSession,
     wake: Arc<WakeSignal>,
@@ -844,6 +918,7 @@ struct V2Transport {
     disconnect_rx: Receiver<ReceivedSample>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn take_pooled_reply_buf(pool: &Arc<Mutex<Vec<Vec<u8>>>>, min_cap: usize) -> Vec<u8> {
     if let Ok(mut g) = pool.lock() {
         if let Some(mut v) = g.pop() {
@@ -857,6 +932,7 @@ fn take_pooled_reply_buf(pool: &Arc<Mutex<Vec<Vec<u8>>>>, min_cap: usize) -> Vec
     Vec::with_capacity(min_cap)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn return_pooled_reply_buf(pool: &Arc<Mutex<Vec<Vec<u8>>>>, mut buf: Vec<u8>) {
     if buf.capacity() < 65536 {
         return;
@@ -869,6 +945,7 @@ fn return_pooled_reply_buf(pool: &Arc<Mutex<Vec<Vec<u8>>>>, mut buf: Vec<u8>) {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl V2Transport {
     fn open(session_name: &str, endpoint: &str) -> Option<Self> {
         let session = ZenohSession::open(endpoint, true, 64 * 1024 * 1024)?;
@@ -1064,11 +1141,13 @@ fn delta_needs_structural_flush(b: &SceneDeltaBatch) -> bool {
 /// Bevy's TAA selects read/write ping-pong buffers via `FrameCount % 2` and evicts
 /// unused `TextureCache` entries after 3 inactive ticks, so any non-consecutive
 /// render (first frame, resize, or after an inactive pause) must reset history.
+#[cfg(not(target_arch = "wasm32"))]
 #[inline]
 fn taa_needs_reset_for_frame(last_rendered_frame_count: Option<u32>, cur_fc: u32) -> bool {
     !last_rendered_frame_count.is_some_and(|prev| cur_fc.wrapping_sub(prev) == 1)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for V2Transport {
     fn drop(&mut self) {
         self.stopping.store(true, Ordering::Release);
@@ -1103,7 +1182,7 @@ pub fn visibility_mask_to_render_layers(mask: u32) -> RenderLayers {
     layers
 }
 
-fn all_render_layers() -> RenderLayers {
+pub(crate) fn all_render_layers() -> RenderLayers {
     visibility_mask_to_render_layers(0xFFFF_FFFF)
 }
 
@@ -1155,6 +1234,26 @@ pub fn gz_pose_to_bevy_camera_transform(pose: &Pose3d) -> Transform {
     Transform::from_translation(pos_bevy).looking_to(fwd_bevy, up_bevy)
 }
 
+/// Exact inverse of [`gz_pose_to_bevy_camera_transform`]: convert a Bevy camera `Transform`
+/// (`-Z` forward, `+Y` up) into a Gazebo Z-up camera `Pose3d` (`+X` forward, `+Y` left, `+Z` up).
+#[inline]
+pub fn bevy_camera_transform_to_gz_pose(tf: &Transform) -> Pose3d {
+    let p_gz = bevy_to_gz_dir(tf.translation);
+    let fwd_gz = bevy_to_gz_dir(tf.forward().as_vec3()).normalize_or(Vec3::X);
+    let left_gz = bevy_to_gz_dir(-tf.right().as_vec3()).normalize_or(Vec3::Y);
+    let up_gz = bevy_to_gz_dir(tf.up().as_vec3()).normalize_or(Vec3::Z);
+    let q_gz = Quat::from_mat3(&Mat3::from_cols(fwd_gz, left_gz, up_gz)).normalize();
+    Pose3d {
+        px: p_gz.x as f64,
+        py: p_gz.y as f64,
+        pz: p_gz.z as f64,
+        qx: q_gz.x as f64,
+        qy: q_gz.y as f64,
+        qz: q_gz.z as f64,
+        qw: q_gz.w as f64,
+    }
+}
+
 #[inline]
 pub fn gz_pose_to_bevy_basis(pose: &Pose3d) -> (Vec3, Vec3, Vec3, Vec3) {
     let (p_gz, q_gz) = pose3d_to_gz_pos_rot(pose);
@@ -1197,6 +1296,7 @@ pub fn camera_uv_to_gz_ray(
     }
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn euler_rpy_to_pose3d(pose6: [f32; 6]) -> Pose3d {
     let q = Quat::from_rotation_z(pose6[5])
         * Quat::from_rotation_y(pose6[4])
@@ -1268,10 +1368,12 @@ fn color_temp_k_to_rgb(kelvin: f32) -> [f32; 3] {
     [r, g, b]
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn strip_uri_prefix(uri: &str) -> &str {
     uri.strip_prefix("file://").unwrap_or(uri)
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn strip_model_prefix(uri: &str) -> &str {
     if let Some(s) = uri.strip_prefix("model://") {
         return s;
@@ -1302,6 +1404,7 @@ fn guess_asset_kind(path: &str) -> AssetKind {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn resolve_asset_uri(uri: &str, asset_roots: &[String]) -> Option<String> {
     if uri.is_empty() {
         return None;
@@ -1333,6 +1436,53 @@ fn resolve_asset_uri(uri: &str, asset_roots: &[String]) -> Option<String> {
     None
 }
 
+#[cfg(target_arch = "wasm32")]
+fn resolve_asset_uri(_uri: &str, _asset_roots: &[String]) -> Option<String> {
+    None
+}
+
+#[cfg(target_arch = "wasm32")]
+fn decode_texture_image_from_bytes(
+    bytes: &[u8],
+    srgb: bool,
+    images: &mut Assets<Image>,
+) -> Option<Handle<Image>> {
+    let dyn_img = image::load_from_memory(bytes).ok()?;
+    let rgba = dyn_img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let format = if srgb {
+        TextureFormat::Rgba8UnormSrgb
+    } else {
+        TextureFormat::Rgba8Unorm
+    };
+    let mut img = Image::new(
+        Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        rgba.into_raw(),
+        format,
+        RenderAssetUsages::default(),
+    );
+    img.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+        address_mode_u: ImageAddressMode::Repeat,
+        address_mode_v: ImageAddressMode::Repeat,
+        address_mode_w: ImageAddressMode::Repeat,
+        mag_filter: ImageFilterMode::Linear,
+        min_filter: ImageFilterMode::Linear,
+        mipmap_filter: ImageFilterMode::Linear,
+        anisotropy_clamp: 16,
+        ..default()
+    });
+    Some(images.add(img))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn load_texture_image(
     path: &str,
     srgb: bool,
@@ -1382,6 +1532,7 @@ fn load_texture_image(
 
 /// Pack separate Gazebo `roughness_map` (G) and `metalness_map` (B) into Bevy's glTF-convention
 /// `metallic_roughness_texture`.
+#[cfg(not(target_arch = "wasm32"))]
 fn load_metallic_roughness_image(
     rough_path: Option<&str>,
     metal_path: Option<&str>,
@@ -1483,42 +1634,86 @@ fn build_v2_standard_material(
         }
     };
 
-    let base_color_texture = (!m.albedo_map.is_empty())
-        .then(|| resolve_asset_uri(&m.albedo_map.uri, asset_roots))
-        .flatten()
-        .and_then(|p| load_texture_image(&p, true, tex_cache, images));
+    #[cfg(not(target_arch = "wasm32"))]
+    let (
+        base_color_texture,
+        normal_map_texture,
+        metallic_roughness_texture,
+        emissive_texture,
+        occlusion_texture,
+    ) = {
+        let base_color_texture = (!m.albedo_map.is_empty())
+            .then(|| resolve_asset_uri(&m.albedo_map.uri, asset_roots))
+            .flatten()
+            .and_then(|p| load_texture_image(&p, true, tex_cache, images));
 
-    let normal_map_texture = (!m.normal_map.is_empty())
-        .then(|| resolve_asset_uri(&m.normal_map.uri, asset_roots))
-        .flatten()
-        .and_then(|p| load_texture_image(&p, false, tex_cache, images));
+        let normal_map_texture = (!m.normal_map.is_empty())
+            .then(|| resolve_asset_uri(&m.normal_map.uri, asset_roots))
+            .flatten()
+            .and_then(|p| load_texture_image(&p, false, tex_cache, images));
 
-    let rough_path = (!m.roughness_map.is_empty())
-        .then(|| resolve_asset_uri(&m.roughness_map.uri, asset_roots))
-        .flatten();
-    let metal_path = (!m.metalness_map.is_empty())
-        .then(|| resolve_asset_uri(&m.metalness_map.uri, asset_roots))
-        .flatten();
-    let metallic_roughness_texture = load_metallic_roughness_image(
-        rough_path.as_deref(),
-        metal_path.as_deref(),
-        tex_cache,
-        images,
-    );
+        let rough_path = (!m.roughness_map.is_empty())
+            .then(|| resolve_asset_uri(&m.roughness_map.uri, asset_roots))
+            .flatten();
+        let metal_path = (!m.metalness_map.is_empty())
+            .then(|| resolve_asset_uri(&m.metalness_map.uri, asset_roots))
+            .flatten();
+        let metallic_roughness_texture = load_metallic_roughness_image(
+            rough_path.as_deref(),
+            metal_path.as_deref(),
+            tex_cache,
+            images,
+        );
 
-    let emissive_texture = (!m.emissive_map.is_empty())
-        .then(|| resolve_asset_uri(&m.emissive_map.uri, asset_roots))
-        .flatten()
-        .and_then(|p| load_texture_image(&p, true, tex_cache, images));
+        let emissive_texture = (!m.emissive_map.is_empty())
+            .then(|| resolve_asset_uri(&m.emissive_map.uri, asset_roots))
+            .flatten()
+            .and_then(|p| load_texture_image(&p, true, tex_cache, images));
 
-    let ao_uri = find_prop(&m.properties, props::AO_MAP)
-        .and_then(|kv| kv.as_str())
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_string())
-        .or_else(|| (!m.light_map.is_empty()).then(|| m.light_map.uri.clone()));
-    let occlusion_texture = ao_uri
-        .and_then(|u| resolve_asset_uri(&u, asset_roots))
-        .and_then(|p| load_texture_image(&p, false, tex_cache, images));
+        let ao_uri = find_prop(&m.properties, props::AO_MAP)
+            .and_then(|kv| kv.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .or_else(|| (!m.light_map.is_empty()).then(|| m.light_map.uri.clone()));
+        let occlusion_texture = ao_uri
+            .and_then(|u| resolve_asset_uri(&u, asset_roots))
+            .and_then(|p| load_texture_image(&p, false, tex_cache, images));
+
+        (
+            base_color_texture,
+            normal_map_texture,
+            metallic_roughness_texture,
+            emissive_texture,
+            occlusion_texture,
+        )
+    };
+    #[cfg(target_arch = "wasm32")]
+    let (
+        base_color_texture,
+        normal_map_texture,
+        metallic_roughness_texture,
+        emissive_texture,
+        occlusion_texture,
+    ) = {
+        let _ = (asset_roots, images);
+        let lookup = |uri: &str, srgb: bool| -> Option<Handle<Image>> {
+            (!uri.is_empty())
+                .then(|| tex_cache.get(&(uri.to_string(), srgb)).cloned())
+                .flatten()
+        };
+        let ao_uri = find_prop(&m.properties, props::AO_MAP)
+            .and_then(|kv| kv.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .or_else(|| (!m.light_map.is_empty()).then(|| m.light_map.uri.clone()));
+        (
+            lookup(&m.albedo_map.uri, true),
+            lookup(&m.normal_map.uri, false),
+            lookup(&m.roughness_map.uri, false).or_else(|| lookup(&m.metalness_map.uri, false)),
+            lookup(&m.emissive_map.uri, true),
+            ao_uri.and_then(|u| lookup(&u, false)),
+        )
+    };
 
     let mut std_mat = StandardMaterial {
         base_color,
@@ -1622,8 +1817,13 @@ fn build_inline_mesh(im: &InlineMeshData) -> Option<Mesh> {
 }
 
 /// Lightweight pure-Rust Wavefront `.obj` loader (supports v/vt/vn, quads/n-gon fan, negative indices).
+#[cfg(not(target_arch = "wasm32"))]
 fn load_obj_mesh(path: &str) -> Option<Mesh> {
     let text = fs::read_to_string(path).ok()?;
+    parse_obj_mesh_str(&text)
+}
+
+fn parse_obj_mesh_str(text: &str) -> Option<Mesh> {
     let mut raw_pos: Vec<[f32; 3]> = Vec::new();
     let mut raw_uv: Vec<[f32; 2]> = Vec::new();
     let mut raw_norm: Vec<[f32; 3]> = Vec::new();
@@ -1744,8 +1944,13 @@ fn load_obj_mesh(path: &str) -> Option<Mesh> {
 }
 
 /// Lightweight pure-Rust binary + ASCII `.stl` loader.
+#[cfg(not(target_arch = "wasm32"))]
 fn load_stl_mesh(path: &str) -> Option<Mesh> {
     let data = fs::read(path).ok()?;
+    parse_stl_mesh_bytes(&data)
+}
+
+fn parse_stl_mesh_bytes(data: &[u8]) -> Option<Mesh> {
     if data.len() < 84 {
         return None;
     }
@@ -1830,8 +2035,13 @@ fn load_stl_mesh(path: &str) -> Option<Mesh> {
 
 /// Lightweight pure-Rust COLLADA (`.dae`) mesh loader supporting standard Gazebo assets
 /// (`<source>/<float_array>`, `<triangles>`/`<polylist>`, `<unit meter=...>`, and `<up_axis>`).
+#[cfg(not(target_arch = "wasm32"))]
 fn load_dae_mesh(path: &str) -> Option<Mesh> {
     let text = fs::read_to_string(path).ok()?;
+    parse_dae_mesh_str(&text)
+}
+
+fn parse_dae_mesh_str(text: &str) -> Option<Mesh> {
 
     fn extract_attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
         let pat = format!("{name}=\"");
@@ -2323,6 +2533,7 @@ fn primitive_local_bounds_gz(kind: GeometryKind, params: [f32; 4]) -> Option<(Ve
     }
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn deterministic_seg_color(semantic_id: u32) -> [u8; 3] {
     if semantic_id == 0 {
         return [0, 0, 0];
@@ -2716,17 +2927,18 @@ pub fn apply_rolling_shutter_compensation(
     (eff_orig, eff_dir)
 }
 
-#[derive(Default)]
-struct V2BvhCache {
+#[derive(Clone, Default)]
+pub(crate) struct V2BvhCache {
     blas_cache: HashMap<AssetId<Mesh>, BlasEntry>,
     blas_empty: HashSet<AssetId<Mesh>>,
     blas_nodes: Vec<V2BvhNode>,
     blas_tris: Vec<V2Tri>,
     blas_version: u64,
     tlas_nodes: Vec<V2BvhNode>,
+    #[allow(dead_code)]
     tlas_gpu_instances: Vec<V2GpuInstance>,
     tlas_cpu_instances: Vec<CpuPickInstance>,
-    tlas_version: u64,
+    pub(crate) tlas_version: u64,
     tlas_cache_key: Option<(u64, usize, u64)>,
 }
 
@@ -2780,7 +2992,7 @@ impl V2BvhCache {
         Some(entry)
     }
 
-    fn rebuild_tlas_if_needed(
+    pub(crate) fn rebuild_tlas_if_needed(
         &mut self,
         geometry_version: u64,
         meshes: &Assets<Mesh>,
@@ -2878,7 +3090,7 @@ impl V2BvhCache {
     }
 
     /// CPU raycast against the two-level BVH in Bevy Y-up space, returning closest hit in Gazebo Z-up.
-    fn raycast_pick_gz(
+    pub(crate) fn raycast_pick_gz(
         &self,
         origin_gz: Vec3,
         dir_gz: Vec3,
@@ -2972,6 +3184,7 @@ impl V2BvhCache {
     }
 
     /// CPU fallback for GPU compute raytracing (used only if GPU handles are not yet captured on frame 0).
+    #[cfg(not(target_arch = "wasm32"))]
     fn trace_rays_cpu(
         &self,
         params: &V2TraceParams,
@@ -3131,29 +3344,31 @@ impl V2BvhCache {
     }
 }
 
-struct MeshInstanceSnap {
-    mesh_id: AssetId<Mesh>,
-    world_mat: Mat4,
-    visibility_mask: u32,
-    entity_id: u64,
-    visual_id: u64,
-    visual_name: String,
-    label: u32,
-    instance_id: u32,
-    has_temperature: bool,
-    temperature: f32,
-    reflectivity: f32,
-    lin_vel_bevy: Vec3,
-    ang_vel_bevy: Vec3,
+pub(crate) struct MeshInstanceSnap {
+    pub(crate) mesh_id: AssetId<Mesh>,
+    pub(crate) world_mat: Mat4,
+    pub(crate) visibility_mask: u32,
+    pub(crate) entity_id: u64,
+    pub(crate) visual_id: u64,
+    pub(crate) visual_name: String,
+    pub(crate) label: u32,
+    pub(crate) instance_id: u32,
+    pub(crate) has_temperature: bool,
+    pub(crate) temperature: f32,
+    pub(crate) reflectivity: f32,
+    pub(crate) lin_vel_bevy: Vec3,
+    pub(crate) ang_vel_bevy: Vec3,
 }
 
 // ============================================================================
 // GPU Compute Pipeline for Direct Lidar / RayTable / Thermal / Segmentation
 // ============================================================================
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Resource, Clone, Default)]
 pub struct V2SharedGpuHandles(pub Arc<OnceLock<(RenderDevice, RenderQueue)>>);
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 pub struct V2RaytraceGpuState {
     layout: Option<wgpu::BindGroupLayout>,
@@ -3174,6 +3389,7 @@ pub struct V2RaytraceGpuState {
     out_staging: Option<wgpu::Buffer>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl V2RaytraceGpuState {
     fn ensure_pipeline(&mut self, dev: &wgpu::Device) {
         if self.pipeline.is_some() {
@@ -3572,6 +3788,7 @@ struct LightRecord {
     entity: Entity,
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 struct SensorRecord {
     spec: SensorUpsert,
     cam_entity: Option<Entity>,
@@ -3601,12 +3818,14 @@ struct NamespaceState {
     entity_to_nodes: HashMap<u64, Vec<u64>>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct ViewportKey {
     client_id: u64,
     camera_id: u64,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[allow(dead_code)]
 struct ViewportState {
     client_id: u64,
@@ -3634,12 +3853,14 @@ struct ViewportState {
     pending_config_reply: Option<(Sender<Vec<Vec<u8>>>, ViewportConfigReply)>,
 }
 
-pub(crate) struct ViewportFpsState {
+#[cfg(not(target_arch = "wasm32"))]
+pub struct ViewportFpsState {
     last_frame: Instant,
     ema_ms: f32,
     ema_render_ms: f32,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Default for ViewportFpsState {
     fn default() -> Self {
         Self {
@@ -3654,6 +3875,7 @@ impl Default for ViewportFpsState {
 // Main World -> Render World Bridge Resources
 // ============================================================================
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone)]
 pub struct V2ViewportRenderJob {
     pub key: (u64, u64),
@@ -3672,6 +3894,7 @@ pub struct V2ViewportRenderJob {
     pub started_at: Instant,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone)]
 pub struct V2RasterSensorJob {
     pub item_index: usize,
@@ -3692,6 +3915,7 @@ pub struct V2RasterSensorJob {
     pub started_at: Instant,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone)]
 pub struct V2ComputeSensorJob {
     pub item_index: usize,
@@ -3712,6 +3936,7 @@ pub struct V2ComputeSensorJob {
     pub started_at: Instant,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone)]
 #[allow(dead_code)]
 pub struct V2PendingRasterBatch {
@@ -3729,6 +3954,7 @@ pub struct V2PendingRasterBatch {
     pub prof: Option<SensorBatchProfSample>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Resource, Clone, Default, ExtractResource)]
 #[extract_app(RenderApp)]
 pub struct V2ExtractedFrame {
@@ -3740,10 +3966,46 @@ pub struct V2ExtractedFrame {
 }
 
 /// Deferred sensor batch waiting 1 frame for newly spawned sensor cameras to materialize.
+#[cfg(not(target_arch = "wasm32"))]
 struct DeferredSensorBatch {
     trig: SensorBatchTrigger,
     reply_tx: Sender<Vec<Vec<u8>>>,
     rx_at: Instant,
+}
+
+#[cfg(target_arch = "wasm32")]
+#[derive(Clone, Copy, Debug)]
+enum WebTextureSlot {
+    BaseColor,
+    Normal,
+    MetallicRoughness,
+    Emissive,
+    Occlusion,
+}
+
+#[cfg(target_arch = "wasm32")]
+struct PendingWebTexture {
+    ns_prefix: String,
+    material_id: u64,
+    slot: WebTextureSlot,
+}
+
+#[cfg(target_arch = "wasm32")]
+struct PendingWebGltf {
+    ns_prefix: String,
+    node_id: u64,
+    node_entity: Entity,
+    meta: V2VisualMeta,
+}
+
+#[cfg(target_arch = "wasm32")]
+struct PendingWebMesh {
+    ns_prefix: String,
+    node_id: u64,
+    node_entity: Entity,
+    kind: AssetKind,
+    spec: NodeUpsert,
+    meta: V2VisualMeta,
 }
 
 // ============================================================================
@@ -3768,6 +4030,7 @@ pub struct V2ServerState {
     transport: Option<V2Transport>,
     next_client_id: u64,
     next_instance_id: u32,
+    #[allow(dead_code)]
     next_cam_order: isize,
     authoritative_present: bool,
     authoritative_client_id: u64,
@@ -3777,29 +4040,50 @@ pub struct V2ServerState {
     last_world_scene_config: SceneConfigDelta,
     clients: HashMap<u64, ClientSession>,
     namespaces: HashMap<String, NamespaceState>,
+    #[cfg(not(target_arch = "wasm32"))]
     viewports: HashMap<ViewportKey, ViewportState>,
     tex_cache: HashMap<(String, bool), Handle<Image>>,
     mesh_uri_cache: HashMap<String, Handle<Mesh>>,
     inline_mesh_cache: HashMap<u64, Handle<Mesh>>,
     mesh_aabb_cache: HashMap<AssetId<Mesh>, Option<(Vec3, Vec3)>>,
+    #[cfg(target_arch = "wasm32")]
+    web_resolved_gltf_urls: HashMap<String, String>,
+    #[cfg(target_arch = "wasm32")]
+    pending_web_gltf: HashMap<String, Vec<PendingWebGltf>>,
+    #[cfg(target_arch = "wasm32")]
+    pending_web_meshes: HashMap<String, Vec<PendingWebMesh>>,
+    #[cfg(target_arch = "wasm32")]
+    pending_web_textures: HashMap<(String, bool), Vec<PendingWebTexture>>,
     bvh: V2BvhCache,
+    #[cfg(not(target_arch = "wasm32"))]
     rt_gpu: Arc<Mutex<V2RaytraceGpuState>>,
+    #[cfg(not(target_arch = "wasm32"))]
     sensor_pools: Arc<Mutex<SensorPoolManager>>,
+    #[cfg(not(target_arch = "wasm32"))]
     deferred_sensor_batches: VecDeque<DeferredSensorBatch>,
+    #[cfg(not(target_arch = "wasm32"))]
     consecutive_flush_ticks: u32,
     env_warmup_ticks: u32,
     quality_sync_ver: u64,
     initial_defaults: Option<InitialRendererDefaults>,
     scene_default_ibl_intensity: Option<f32>,
+    #[cfg(not(target_arch = "wasm32"))]
     next_viewport_tick: Instant,
+    #[cfg(not(target_arch = "wasm32"))]
     last_sensor_batch_at: Option<Instant>,
     last_structural_delta_at: Instant,
+    #[cfg(not(target_arch = "wasm32"))]
     last_render_finish: Arc<Mutex<Option<Instant>>>,
     last_gc_check: Instant,
+    #[cfg(not(target_arch = "wasm32"))]
     total_viewport_frames: Arc<AtomicU64>,
+    #[cfg(not(target_arch = "wasm32"))]
     screenshot_saved: Arc<AtomicBool>,
+    #[cfg(not(target_arch = "wasm32"))]
     screenshot_requested: bool,
+    #[cfg(not(target_arch = "wasm32"))]
     screenshot_start_frame: Option<u64>,
+    #[cfg(not(target_arch = "wasm32"))]
     default_viewport_created: bool,
     /// Shared unit primitive mesh handles (reused across nodes to maximize BLAS sharing!)
     unit_box: Option<Handle<Mesh>>,
@@ -3812,6 +4096,7 @@ pub struct V2ServerState {
 impl V2ServerState {
     pub fn new(cfg: V2ServerConfig) -> Self {
         let transport = V2Transport::open(&cfg.session, &cfg.endpoint);
+        #[cfg(not(target_arch = "wasm32"))]
         let sensor_pools = Arc::new(Mutex::new(SensorPoolManager::new(cfg.session.clone())));
         Self {
             cfg,
@@ -3827,29 +4112,50 @@ impl V2ServerState {
             last_world_scene_config: SceneConfigDelta::default(),
             clients: HashMap::new(),
             namespaces: HashMap::new(),
+            #[cfg(not(target_arch = "wasm32"))]
             viewports: HashMap::new(),
             tex_cache: HashMap::new(),
             mesh_uri_cache: HashMap::new(),
             inline_mesh_cache: HashMap::new(),
             mesh_aabb_cache: HashMap::new(),
+            #[cfg(target_arch = "wasm32")]
+            web_resolved_gltf_urls: HashMap::new(),
+            #[cfg(target_arch = "wasm32")]
+            pending_web_gltf: HashMap::new(),
+            #[cfg(target_arch = "wasm32")]
+            pending_web_meshes: HashMap::new(),
+            #[cfg(target_arch = "wasm32")]
+            pending_web_textures: HashMap::new(),
             bvh: V2BvhCache::default(),
+            #[cfg(not(target_arch = "wasm32"))]
             rt_gpu: Arc::new(Mutex::new(V2RaytraceGpuState::default())),
+            #[cfg(not(target_arch = "wasm32"))]
             sensor_pools,
+            #[cfg(not(target_arch = "wasm32"))]
             deferred_sensor_batches: VecDeque::new(),
+            #[cfg(not(target_arch = "wasm32"))]
             consecutive_flush_ticks: 0,
             env_warmup_ticks: 6,
             quality_sync_ver: 1,
             initial_defaults: None,
             scene_default_ibl_intensity: None,
+            #[cfg(not(target_arch = "wasm32"))]
             next_viewport_tick: Instant::now(),
+            #[cfg(not(target_arch = "wasm32"))]
             last_sensor_batch_at: None,
             last_structural_delta_at: Instant::now(),
+            #[cfg(not(target_arch = "wasm32"))]
             last_render_finish: Arc::new(Mutex::new(None)),
             last_gc_check: Instant::now(),
+            #[cfg(not(target_arch = "wasm32"))]
             total_viewport_frames: Arc::new(AtomicU64::new(0)),
+            #[cfg(not(target_arch = "wasm32"))]
             screenshot_saved: Arc::new(AtomicBool::new(false)),
+            #[cfg(not(target_arch = "wasm32"))]
             screenshot_requested: false,
+            #[cfg(not(target_arch = "wasm32"))]
             screenshot_start_frame: None,
+            #[cfg(not(target_arch = "wasm32"))]
             default_viewport_created: false,
             unit_box: None,
             unit_sphere: None,
@@ -3950,9 +4256,12 @@ impl V2ServerState {
             }
         }
         for (sid, s) in ns.sensors.drain() {
+            #[cfg(not(target_arch = "wasm32"))]
             if let Ok(mut pools) = self.sensor_pools.lock() {
                 pools.remove_sensor(sid);
             }
+            #[cfg(target_arch = "wasm32")]
+            let _ = sid;
             if let Some(ent) = s.cam_entity {
                 if let Ok(mut e) = commands.get_entity(ent) {
                     e.despawn();
@@ -3993,19 +4302,22 @@ impl V2ServerState {
         }
 
         // Destroy any viewports owned by this client & unlink their SHM segments
-        let dead_keys: Vec<ViewportKey> = self
-            .viewports
-            .keys()
-            .copied()
-            .filter(|k| k.client_id == client_id)
-            .collect();
-        for key in dead_keys {
-            if let Some(vp) = self.viewports.remove(&key) {
-                if let Ok(mut w) = vp.shm_writer.lock() {
-                    w.close(true);
-                }
-                if let Ok(mut e) = commands.get_entity(vp.cam_entity) {
-                    e.despawn();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let dead_keys: Vec<ViewportKey> = self
+                .viewports
+                .keys()
+                .copied()
+                .filter(|k| k.client_id == client_id)
+                .collect();
+            for key in dead_keys {
+                if let Some(vp) = self.viewports.remove(&key) {
+                    if let Ok(mut w) = vp.shm_writer.lock() {
+                        w.close(true);
+                    }
+                    if let Ok(mut e) = commands.get_entity(vp.cam_entity) {
+                        e.despawn();
+                    }
                 }
             }
         }
@@ -4097,6 +4409,7 @@ impl V2ServerState {
 
     /// Compute the Bevy Y-up world matrix corresponding to a Gazebo node (matching
     /// `world_root` `-FRAC_PI_2` X rotation composed with the node's parent chain).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     fn compute_world_mat_bevy(&self, ns_prefix: &str, node_id: u64) -> Mat4 {
         let (pos, rot, scale) = self.compute_world_pose_gz(ns_prefix, node_id);
         let geom_scale = self
@@ -4151,6 +4464,7 @@ impl V2ServerState {
     }
 
     fn find_camera_for_pick(&self, client_id: u64, camera_id: u64) -> Option<(Pose3d, f64, u32, u32, bool)> {
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(vp) = self.viewports.get(&ViewportKey { client_id, camera_id }) {
             return Some((
                 vp.config.camera_pose,
@@ -4203,26 +4517,31 @@ impl V2ServerState {
                 ));
             }
         }
-        for (k, vp) in &self.viewports {
-            if camera_id == 0 || k.camera_id == camera_id {
-                return Some((
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            for (k, vp) in &self.viewports {
+                if camera_id == 0 || k.camera_id == camera_id {
+                    return Some((
+                        vp.config.camera_pose,
+                        vp.config.hfov,
+                        vp.width,
+                        vp.height,
+                        vp.config.is_orthographic,
+                    ));
+                }
+            }
+            return self.viewports.values().next().map(|vp| {
+                (
                     vp.config.camera_pose,
                     vp.config.hfov,
                     vp.width,
                     vp.height,
                     vp.config.is_orthographic,
-                ));
-            }
+                )
+            });
         }
-        self.viewports.values().next().map(|vp| {
-            (
-                vp.config.camera_pose,
-                vp.config.hfov,
-                vp.width,
-                vp.height,
-                vp.config.is_orthographic,
-            )
-        })
+        #[cfg(target_arch = "wasm32")]
+        None
     }
 
     fn sensor_world_pose_gz(&self, ns_prefix: &str, spec: &SensorUpsert) -> (Vec3, Quat) {
@@ -4234,6 +4553,7 @@ impl V2ServerState {
         (pp + pr * (ps * lp), (pr * lr).normalize())
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     fn find_sensor_ns_and_id(&self, client_id: u64, sensor_id: u64) -> Option<String> {
         if let Some(cs) = self.clients.get(&client_id) {
             if self
@@ -4266,6 +4586,7 @@ impl V2ServerState {
         clear_color: &mut ClearColor,
         quality: &mut QualityState,
         images: &mut Assets<Image>,
+        #[cfg(target_arch = "wasm32")] web_assets: &mut WebAssetQueue,
     ) {
         if cfg.has_background {
             clear_color.0 = Color::linear_rgba(
@@ -4352,16 +4673,29 @@ impl V2ServerState {
             if target_is_default {
                 let studio = crate::env_map::synthesize_studio_environment(amb_arr, bg_arr, 128);
                 quality.env_map_cubemap = Some(images.add(studio));
-            } else if let Some(env) = target_key
-                .as_deref()
-                .and_then(|p| crate::env_map::load_environment(p, 256))
-            {
-                let ibl = images.add(env.ibl_cubemap);
-                quality.env_sky_cubemap =
-                    Some(env.sky_cubemap.map_or_else(|| ibl.clone(), |s| images.add(s)));
-                quality.env_map_cubemap = Some(ibl);
-                quality.env_sun = env.sun;
-                quality.env_sky = Some(env.sky);
+            } else {
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(env) = target_key
+                    .as_deref()
+                    .and_then(|p| crate::env_map::load_environment(p, 256))
+                {
+                    let ibl = images.add(env.ibl_cubemap);
+                    quality.env_sky_cubemap =
+                        Some(env.sky_cubemap.map_or_else(|| ibl.clone(), |s| images.add(s)));
+                    quality.env_map_cubemap = Some(ibl);
+                    quality.env_sun = env.sun;
+                    quality.env_sky = Some(env.sky);
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    // Provide immediate studio IBL while the real HDRI downloads over HTTP.
+                    let studio = crate::env_map::synthesize_studio_environment(amb_arr, bg_arr, 128);
+                    quality.env_map_cubemap = Some(images.add(studio));
+                    quality.env_map_is_default = true;
+                    if let Some(ref hdr_uri) = target_key {
+                        web_assets.request_hdr_bytes(hdr_uri, false);
+                    }
+                }
             }
             quality.env_map_dirty = true;
             self.env_warmup_ticks = self.env_warmup_ticks.max(4);
@@ -4393,6 +4727,7 @@ impl V2ServerState {
         vis_q: &mut Query<&mut Visibility>,
         meta_q: &mut Query<&mut V2VisualMeta>,
         cam_q: &mut Query<(&mut Camera, &mut Projection, &mut RenderLayers), Without<MainViewportCamera>>,
+        #[cfg(target_arch = "wasm32")] web_assets: &mut WebAssetQueue,
     ) -> (bool, bool) {
         self.ensure_unit_meshes(meshes);
         self.touch_client(batch.client_id);
@@ -4415,6 +4750,23 @@ impl V2ServerState {
                 }
             }
             cs.last_epoch = batch.world_epoch;
+        }
+
+        // On wasm32, ws_bridge mediates authoritative ownership and streams late-join
+        // replays (which may carry client_id=0 before live gz-sim deltas arrive with
+        // client_id=1) as well as server-restart replays (clear_namespace=true).
+        // Adopt the authoritative world client_id before the demotion guard so live
+        // world physics TransformUpdates are never rerouted into gui/<cid>.
+        #[cfg(target_arch = "wasm32")]
+        if batch.namespace_prefix == "world"
+            && (batch.clear_namespace
+                || !self.authoritative_present
+                || self.authoritative_client_id == 0)
+        {
+            self.authoritative_present = true;
+            if batch.client_id != 0 {
+                self.authoritative_client_id = batch.client_id;
+            }
         }
 
         // Guard: if an authoritative server owns "world", any late batch from an
@@ -4474,7 +4826,15 @@ impl V2ServerState {
 
         // Guard: overlay_client GUI must NEVER overwrite authoritative world sky/lighting!
         if batch.has_scene_config && (is_world || !self.authoritative_present) {
-            self.apply_scene_config(&batch.scene_config, &asset_roots, clear_color, quality, images);
+            self.apply_scene_config(
+                &batch.scene_config,
+                &asset_roots,
+                clear_color,
+                quality,
+                images,
+                #[cfg(target_arch = "wasm32")]
+                web_assets,
+            );
             if is_world {
                 self.last_world_scene_config = batch.scene_config.clone();
                 self.has_world_scene_config = true;
@@ -4496,6 +4856,7 @@ impl V2ServerState {
         for &sid in &batch.destroy_sensors {
             if let Some(ns) = self.namespaces.get_mut(&ns_prefix) {
                 if let Some(s) = ns.sensors.remove(&sid) {
+                    #[cfg(not(target_arch = "wasm32"))]
                     if let Ok(mut pools) = self.sensor_pools.lock() {
                         pools.remove_sensor(sid);
                     }
@@ -4545,6 +4906,40 @@ impl V2ServerState {
             }
             let std_mat = build_v2_standard_material(mat, &asset_roots, &mut self.tex_cache, images);
             let handle = materials.add(std_mat);
+            #[cfg(target_arch = "wasm32")]
+            {
+                let mut queue_tex = |uri: &str, srgb: bool, slot: WebTextureSlot| {
+                    let u = uri.trim();
+                    if u.is_empty() || self.tex_cache.contains_key(&(u.to_string(), srgb)) {
+                        return;
+                    }
+                    self.pending_web_textures
+                        .entry((u.to_string(), srgb))
+                        .or_default()
+                        .push(PendingWebTexture {
+                            ns_prefix: ns_prefix.clone(),
+                            material_id: mat.material_id,
+                            slot,
+                        });
+                    web_assets.request_texture_bytes(u, srgb);
+                };
+                queue_tex(&mat.albedo_map.uri, true, WebTextureSlot::BaseColor);
+                queue_tex(&mat.normal_map.uri, false, WebTextureSlot::Normal);
+                if !mat.roughness_map.is_empty() {
+                    queue_tex(&mat.roughness_map.uri, false, WebTextureSlot::MetallicRoughness);
+                } else if !mat.metalness_map.is_empty() {
+                    queue_tex(&mat.metalness_map.uri, false, WebTextureSlot::MetallicRoughness);
+                }
+                queue_tex(&mat.emissive_map.uri, true, WebTextureSlot::Emissive);
+                if let Some(ao_u) = find_prop(&mat.properties, props::AO_MAP)
+                    .and_then(|kv| kv.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    queue_tex(ao_u, false, WebTextureSlot::Occlusion);
+                } else if !mat.light_map.is_empty() {
+                    queue_tex(&mat.light_map.uri, false, WebTextureSlot::Occlusion);
+                }
+            }
             if let Some(ns) = self.namespaces.get_mut(&ns_prefix) {
                 ns.materials.insert(
                     mat.material_id,
@@ -4577,6 +4972,8 @@ impl V2ServerState {
                 meshes,
                 materials,
                 asset_server,
+                #[cfg(target_arch = "wasm32")]
+                web_assets,
             );
         }
         // Pass 2: finalize parent links
@@ -4700,6 +5097,7 @@ impl V2ServerState {
         meshes: &mut Assets<Mesh>,
         materials: &mut Assets<StandardMaterial>,
         asset_server: &AssetServer,
+        #[cfg(target_arch = "wasm32")] web_assets: &mut WebAssetQueue,
     ) {
         if n.node_id == 0 {
             return;
@@ -4877,6 +5275,7 @@ impl V2ServerState {
                 },
                 ChildOf(node_entity),
             ));
+            #[cfg(not(target_arch = "wasm32"))]
             if n.wireframe {
                 ec.insert((Wireframe, WireframeColor { color: Color::WHITE }));
             }
@@ -4965,6 +5364,7 @@ impl V2ServerState {
                 }
             }
             GeometryKind::MeshUri => {
+                #[cfg(not(target_arch = "wasm32"))]
                 if let Some(resolved) = resolve_asset_uri(&n.mesh_asset.uri, asset_roots) {
                     let kind = if n.mesh_asset.kind != AssetKind::Unknown {
                         n.mesh_asset.kind
@@ -5095,6 +5495,98 @@ impl V2ServerState {
                     }
                 } else if self.cfg.verbose {
                     warn!("[bevy-v2] Could not resolve mesh URI '{}'", n.mesh_asset.uri);
+                }
+
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let _ = asset_roots;
+                    let uri = n.mesh_asset.uri.trim();
+                    let kind = if n.mesh_asset.kind != AssetKind::Unknown {
+                        n.mesh_asset.kind
+                    } else {
+                        guess_asset_kind(uri)
+                    };
+                    if !uri.is_empty() {
+                        match kind {
+                            AssetKind::MeshGltf => {
+                                is_gltf = true;
+                                if let Some(canonical_url) = self.web_resolved_gltf_urls.get(uri) {
+                                    let scene_handle: Handle<WorldAsset> = asset_server.load(
+                                        GltfAssetLabel::Scene(0).from_asset(canonical_url.clone()),
+                                    );
+                                    let ge = commands
+                                        .spawn((
+                                            WorldAssetRoot(scene_handle),
+                                            Transform::IDENTITY,
+                                            meta.clone(),
+                                            ChildOf(node_entity),
+                                        ))
+                                        .id();
+                                    mesh_child = Some(ge);
+                                } else {
+                                    self.pending_web_gltf
+                                        .entry(uri.to_string())
+                                        .or_default()
+                                        .push(PendingWebGltf {
+                                            ns_prefix: ns_prefix.to_string(),
+                                            node_id: n.node_id,
+                                            node_entity,
+                                            meta: meta.clone(),
+                                        });
+                                    web_assets.request_gltf_resolve(uri);
+                                }
+                            }
+                            AssetKind::MeshObj | AssetKind::MeshStl | AssetKind::MeshCollada => {
+                                if let Some(mh) = self.mesh_uri_cache.get(uri).cloned() {
+                                    mesh_child = Some(spawn_mesh_child(
+                                        mh,
+                                        Quat::IDENTITY,
+                                        false,
+                                        commands,
+                                        materials,
+                                    ));
+                                } else {
+                                    self.pending_web_meshes
+                                        .entry(uri.to_string())
+                                        .or_default()
+                                        .push(PendingWebMesh {
+                                            ns_prefix: ns_prefix.to_string(),
+                                            node_id: n.node_id,
+                                            node_entity,
+                                            kind,
+                                            spec: n.clone(),
+                                            meta: meta.clone(),
+                                        });
+                                    web_assets.request_mesh_bytes(uri);
+                                }
+                            }
+                            _ => {
+                                if n.has_inline_mesh {
+                                    if let Some(m) = build_inline_mesh(&n.inline_mesh) {
+                                        let mh = meshes.add(m);
+                                        mesh_child = Some(spawn_mesh_child(
+                                            mh,
+                                            Quat::IDENTITY,
+                                            false,
+                                            commands,
+                                            materials,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    } else if n.has_inline_mesh {
+                        if let Some(m) = build_inline_mesh(&n.inline_mesh) {
+                            let mh = meshes.add(m);
+                            mesh_child = Some(spawn_mesh_child(
+                                mh,
+                                Quat::IDENTITY,
+                                false,
+                                commands,
+                                materials,
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -5256,6 +5748,7 @@ impl V2ServerState {
         }
 
         // Check viewports matching camera_id
+        #[cfg(not(target_arch = "wasm32"))]
         for vp in self.viewports.values_mut() {
             if vp.namespace_prefix == ns_prefix && vp.camera_id == t.node_id {
                 vp.config.camera_pose = t.local_pose;
@@ -5323,6 +5816,7 @@ impl V2ServerState {
         }
         let color = Color::srgb(rgb[0], rgb[1], rgb[2]);
         let use_shadows = (quality.flags & QUALITY_SHADOWS) != 0 && l.cast_shadows;
+        #[cfg(not(target_arch = "wasm32"))]
         let use_pcss = use_shadows && (quality.flags & QUALITY_SSAO) != 0;
         let meta = SdfLightMeta {
             cast_shadows: l.cast_shadows,
@@ -5379,6 +5873,7 @@ impl V2ServerState {
                             radius,
                             shadow_maps_enabled: use_shadows,
                             contact_shadows_enabled: false,
+                            #[cfg(not(target_arch = "wasm32"))]
                             soft_shadows_enabled: use_pcss,
                             ..default()
                         },
@@ -5417,6 +5912,7 @@ impl V2ServerState {
                             outer_angle: outer,
                             shadow_maps_enabled: use_shadows,
                             contact_shadows_enabled: false,
+                            #[cfg(not(target_arch = "wasm32"))]
                             soft_shadows_enabled: use_pcss,
                             shadow_depth_bias: 0.03,
                             shadow_normal_bias: 0.6,
@@ -5492,75 +5988,80 @@ impl V2ServerState {
 
         // If this matches an active viewport camera (e.g. RemoteCamera::SyncViewportCamera!),
         // update the viewport camera pose/projection/visibility mask immediately.
-        let vp_key = ViewportKey {
-            client_id,
-            camera_id: s.sensor_id,
-        };
-        if self.viewports.contains_key(&vp_key) {
-            let (wp, wr) = if s.parent_id != 0 {
-                self.sensor_world_pose_gz(ns_prefix, s)
-            } else {
-                pose3d_to_gz_pos_rot(&s.local_pose)
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let vp_key = ViewportKey {
+                client_id,
+                camera_id: s.sensor_id,
             };
-            let world_pose = Pose3d {
-                px: wp.x as f64,
-                py: wp.y as f64,
-                pz: wp.z as f64,
-                qx: wr.x as f64,
-                qy: wr.y as f64,
-                qz: wr.z as f64,
-                qw: wr.w as f64,
-            };
-            if let Some(vp) = self.viewports.get_mut(&vp_key) {
-                let prev_hfov = vp.config.hfov;
-                let prev_near = vp.config.near_clip;
-                let prev_far = vp.config.far_clip;
-                let prev_ortho = vp.config.is_orthographic;
-                let prev_vis = vp.config.visibility_mask;
+            if self.viewports.contains_key(&vp_key) {
+                let (wp, wr) = if s.parent_id != 0 {
+                    self.sensor_world_pose_gz(ns_prefix, s)
+                } else {
+                    pose3d_to_gz_pos_rot(&s.local_pose)
+                };
+                let world_pose = Pose3d {
+                    px: wp.x as f64,
+                    py: wp.y as f64,
+                    pz: wp.z as f64,
+                    qx: wr.x as f64,
+                    qy: wr.y as f64,
+                    qz: wr.z as f64,
+                    qw: wr.w as f64,
+                };
+                if let Some(vp) = self.viewports.get_mut(&vp_key) {
+                    let prev_hfov = vp.config.hfov;
+                    let prev_near = vp.config.near_clip;
+                    let prev_far = vp.config.far_clip;
+                    let prev_ortho = vp.config.is_orthographic;
+                    let prev_vis = vp.config.visibility_mask;
 
-                vp.config.camera_pose = world_pose;
-                if s.hfov > 0.01 && s.hfov < 3.13 {
-                    vp.config.hfov = s.hfov;
-                }
-                if s.near_clip > 0.0 {
-                    vp.config.near_clip = s.near_clip;
-                }
-                if s.far_clip > s.near_clip {
-                    vp.config.far_clip = s.far_clip;
-                }
-                vp.config.visibility_mask = s.visibility_mask;
-                vp.config.is_orthographic = s.is_orthographic;
-
-                let new_tf = gz_pose_to_bevy_camera_transform(&world_pose);
-                if let Ok(mut tf) = transform_q.get_mut(vp.cam_entity) {
-                    if *tf != new_tf {
-                        *tf = new_tf;
+                    vp.config.camera_pose = world_pose;
+                    if s.hfov > 0.01 && s.hfov < 3.13 {
+                        vp.config.hfov = s.hfov;
                     }
-                }
-                let proj_changed = (vp.config.hfov - prev_hfov).abs() > 1e-6
-                    || (vp.config.near_clip - prev_near).abs() > 1e-6
-                    || (vp.config.far_clip - prev_far).abs() > 1e-6
-                    || vp.config.is_orthographic != prev_ortho;
-                let vis_changed = vp.config.visibility_mask != prev_vis;
-                if proj_changed || vis_changed {
-                    if let Ok((_, mut proj, mut layers)) = cam_q.get_mut(vp.cam_entity) {
-                        if proj_changed {
-                            *proj = make_camera_projection(
-                                vp.width,
-                                vp.height,
-                                vp.config.hfov,
-                                vp.config.near_clip,
-                                vp.config.far_clip,
-                                vp.config.is_orthographic,
-                            );
+                    if s.near_clip > 0.0 {
+                        vp.config.near_clip = s.near_clip;
+                    }
+                    if s.far_clip > s.near_clip {
+                        vp.config.far_clip = s.far_clip;
+                    }
+                    vp.config.visibility_mask = s.visibility_mask;
+                    vp.config.is_orthographic = s.is_orthographic;
+
+                    let new_tf = gz_pose_to_bevy_camera_transform(&world_pose);
+                    if let Ok(mut tf) = transform_q.get_mut(vp.cam_entity) {
+                        if *tf != new_tf {
+                            *tf = new_tf;
                         }
-                        if vis_changed {
-                            *layers = visibility_mask_to_render_layers(vp.config.visibility_mask);
+                    }
+                    let proj_changed = (vp.config.hfov - prev_hfov).abs() > 1e-6
+                        || (vp.config.near_clip - prev_near).abs() > 1e-6
+                        || (vp.config.far_clip - prev_far).abs() > 1e-6
+                        || vp.config.is_orthographic != prev_ortho;
+                    let vis_changed = vp.config.visibility_mask != prev_vis;
+                    if proj_changed || vis_changed {
+                        if let Ok((_, mut proj, mut layers)) = cam_q.get_mut(vp.cam_entity) {
+                            if proj_changed {
+                                *proj = make_camera_projection(
+                                    vp.width,
+                                    vp.height,
+                                    vp.config.hfov,
+                                    vp.config.near_clip,
+                                    vp.config.far_clip,
+                                    vp.config.is_orthographic,
+                                );
+                            }
+                            if vis_changed {
+                                *layers = visibility_mask_to_render_layers(vp.config.visibility_mask);
+                            }
                         }
                     }
                 }
             }
         }
+        #[cfg(target_arch = "wasm32")]
+        let _ = (client_id, images, quality);
 
         // Check if existing sensor has same kind & dims -> update in place
         let same_in_place = self
@@ -5638,11 +6139,15 @@ impl V2ServerState {
             }
         }
 
+        #[allow(unused_mut)]
         let mut cam_entity = None;
+        #[allow(unused_mut)]
         let mut color_image = None;
+        #[allow(unused_mut)]
         let mut near_plane = 0.05f32;
 
-        // Raster camera sensors (Camera, DepthCamera, RgbdCamera, WideAngleCamera)
+        // Raster camera sensors (Camera, DepthCamera, RgbdCamera, WideAngleCamera) — native only
+        #[cfg(not(target_arch = "wasm32"))]
         if !s.is_viewport
             && matches!(
                 s.kind,
@@ -5771,6 +6276,10 @@ impl V2ServerState {
         };
 
         let has_vertex_colors = !g.colors.is_empty();
+        let is_triangle_topo = matches!(
+            new_mesh.primitive_topology(),
+            PrimitiveTopology::TriangleList | PrimitiveTopology::TriangleStrip
+        );
         let mat = if g.material_id != 0 {
             if let Some(h) = self.resolve_material_handle(ns_prefix, g.material_id) {
                 let mut m = materials.get(&h).cloned().unwrap_or_default();
@@ -5779,6 +6288,10 @@ impl V2ServerState {
                 m.cull_mode = None;
                 if has_vertex_colors {
                     m.base_color = Color::WHITE;
+                }
+                if !is_triangle_topo {
+                    // WebGPU spec forbids non-zero depthBias on LineList/LineStrip/PointList.
+                    m.depth_bias = 0.0;
                 }
                 m
             } else {
@@ -6018,6 +6531,7 @@ impl V2ServerState {
                             prefix: new_ns.clone(),
                             ..Default::default()
                         });
+                    #[cfg(not(target_arch = "wasm32"))]
                     for vp in self.viewports.values_mut() {
                         if vp.client_id == old_cid {
                             vp.namespace_prefix = new_ns.clone();
@@ -6274,6 +6788,21 @@ impl V2ServerState {
         if let Some(req) = decode_scene_meta_request(data) {
             self.touch_client(req.client_id);
         }
+        let rep = self.build_scene_meta_reply(meshes, mesh_inst_q, bvh_deltas);
+        encode_scene_meta_reply(&rep)
+    }
+
+    pub(crate) fn build_scene_meta_reply(
+        &mut self,
+        meshes: &Assets<Mesh>,
+        mesh_inst_q: &Query<(
+            &GlobalTransform,
+            &Mesh3d,
+            Option<&V2VisualMeta>,
+            Option<&InheritedVisibility>,
+        )>,
+        bvh_deltas: &HashMap<(String, u64), Mat4>,
+    ) -> SceneMetaReply {
         let mut rep = SceneMetaReply {
             world_epoch: self.world_epoch,
             latest_seq: self.world_latest_seq,
@@ -6540,7 +7069,7 @@ impl V2ServerState {
                 });
             }
         }
-        encode_scene_meta_reply(&rep)
+        rep
     }
 
     fn handle_asset_blob(&self, data: &[u8]) -> Vec<u8> {
@@ -6549,22 +7078,25 @@ impl V2ServerState {
             return encode_asset_blob_reply(&rep);
         };
         rep.asset_id = req.asset_id;
-        let mut all_roots = Vec::new();
-        for cs in self.clients.values() {
-            all_roots.extend(cs.asset_root_uris.iter().cloned());
-        }
-        if let Some(resolved) = resolve_asset_uri(&req.uri, &all_roots) {
-            if let Ok(meta) = fs::metadata(&resolved) {
-                if meta.is_file() && meta.len() > 0 && meta.len() <= 128 * 1024 * 1024 {
-                    if let Ok(bytes) = fs::read(&resolved) {
-                        rep.found = 1;
-                        rep.kind = guess_asset_kind(&resolved);
-                        rep.extension = Path::new(&resolved)
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .map(|e| format!(".{e}"))
-                            .unwrap_or_default();
-                        rep.data = bytes;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut all_roots = Vec::new();
+            for cs in self.clients.values() {
+                all_roots.extend(cs.asset_root_uris.iter().cloned());
+            }
+            if let Some(resolved) = resolve_asset_uri(&req.uri, &all_roots) {
+                if let Ok(meta) = fs::metadata(&resolved) {
+                    if meta.is_file() && meta.len() > 0 && meta.len() <= 128 * 1024 * 1024 {
+                        if let Ok(bytes) = fs::read(&resolved) {
+                            rep.found = 1;
+                            rep.kind = guess_asset_kind(&resolved);
+                            rep.extension = Path::new(&resolved)
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .map(|e| format!(".{e}"))
+                                .unwrap_or_default();
+                            rep.data = bytes;
+                        }
                     }
                 }
             }
@@ -6686,6 +7218,7 @@ impl V2ServerState {
         encode_ray_pick_reply(&best.unwrap_or_default())
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[allow(clippy::too_many_arguments)]
     fn handle_viewport_config(
         &mut self,
@@ -6947,7 +7480,7 @@ impl V2ServerState {
         }
     }
 
-    fn snapshot_renderer_settings(
+    pub(crate) fn snapshot_renderer_settings(
         &self,
         quality: &QualityState,
         gi: &GiBakeState,
@@ -6958,7 +7491,10 @@ impl V2ServerState {
         {
             enabled |= FEATURE_IBL;
         }
+        #[cfg(not(target_arch = "wasm32"))]
         let ssao_on = (quality.flags & QUALITY_SSAO) != 0;
+        #[cfg(target_arch = "wasm32")]
+        let ssao_on = false;
         if ssao_on {
             enabled |= FEATURE_SSAO;
         }
@@ -6974,37 +7510,38 @@ impl V2ServerState {
         if (quality.flags & QUALITY_MSAA) != 0 && !ssao_on {
             enabled |= FEATURE_MSAA;
         }
+        #[cfg(not(target_arch = "wasm32"))]
         if gi.enabled {
             enabled |= FEATURE_GI;
         }
+        #[cfg(target_arch = "wasm32")]
+        let _ = gi;
+        #[cfg(not(target_arch = "wasm32"))]
+        let (supported_features, backend_name) = (FEATURE_ALL_BEVY, "Bevy 0.20".to_string());
+        #[cfg(target_arch = "wasm32")]
+        let (supported_features, backend_name) = (
+            FEATURE_ALL_BEVY & !(FEATURE_SSAO | FEATURE_GI),
+            "Bevy 0.20 WebGPU".to_string(),
+        );
         RendererSettings {
             quality_tier: quality.tier.to_wire_code() as u8,
             enabled_features: enabled,
-            supported_features: FEATURE_ALL_BEVY,
+            supported_features,
             exposure_ev: quality.exposure_ev,
             ibl_intensity: quality
                 .ibl_intensity_override
                 .unwrap_or(quality.env_map_intensity),
-            backend_name: "Bevy 0.20".to_string(),
+            backend_name,
         }
     }
 
-    fn handle_renderer_settings(
+    pub(crate) fn apply_renderer_settings_req(
         &mut self,
-        data: &[u8],
+        req: &RendererSettingsRequest,
         quality: &mut QualityState,
         gi: &mut GiBakeState,
         images: &mut Assets<Image>,
-    ) -> Vec<u8> {
-        let Some(req) = decode_renderer_settings_request(data) else {
-            let rep = RendererSettingsReply {
-                ok: 0,
-                error: "Malformed RendererSettingsRequest".into(),
-                current: self.snapshot_renderer_settings(quality, gi),
-            };
-            return encode_renderer_settings_reply(&rep);
-        };
-
+    ) -> RendererSettingsReply {
         let mut ok = 1u8;
         let mut error = String::new();
 
@@ -7050,31 +7587,46 @@ impl V2ServerState {
                 }
 
                 // SSAO+TAA and 4x MSAA are mutually exclusive in Bevy (SSAO requires Msaa::Off).
-                let ssao_req_on = (mask & FEATURE_SSAO) != 0 && (vals & FEATURE_SSAO) != 0;
-                let ssao_req_off = (mask & FEATURE_SSAO) != 0 && (vals & FEATURE_SSAO) == 0;
-                let msaa_req_on = (mask & FEATURE_MSAA) != 0 && (vals & FEATURE_MSAA) != 0;
-                let msaa_req_off = (mask & FEATURE_MSAA) != 0 && (vals & FEATURE_MSAA) == 0;
-                if ssao_req_on {
-                    quality.flags |= QUALITY_SSAO;
-                    quality.flags &= !QUALITY_MSAA;
-                } else {
-                    if ssao_req_off {
-                        quality.flags &= !QUALITY_SSAO;
-                    }
-                    if msaa_req_on {
-                        quality.flags |= QUALITY_MSAA;
-                        quality.flags &= !QUALITY_SSAO;
-                    } else if msaa_req_off {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let ssao_req_on = (mask & FEATURE_SSAO) != 0 && (vals & FEATURE_SSAO) != 0;
+                    let ssao_req_off = (mask & FEATURE_SSAO) != 0 && (vals & FEATURE_SSAO) == 0;
+                    let msaa_req_on = (mask & FEATURE_MSAA) != 0 && (vals & FEATURE_MSAA) != 0;
+                    let msaa_req_off = (mask & FEATURE_MSAA) != 0 && (vals & FEATURE_MSAA) == 0;
+                    if ssao_req_on {
+                        quality.flags |= QUALITY_SSAO;
                         quality.flags &= !QUALITY_MSAA;
+                    } else {
+                        if ssao_req_off {
+                            quality.flags &= !QUALITY_SSAO;
+                        }
+                        if msaa_req_on {
+                            quality.flags |= QUALITY_MSAA;
+                            quality.flags &= !QUALITY_SSAO;
+                        } else if msaa_req_off {
+                            quality.flags &= !QUALITY_MSAA;
+                        }
+                    }
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    if (mask & FEATURE_MSAA) != 0 {
+                        if (vals & FEATURE_MSAA) != 0 {
+                            quality.flags |= QUALITY_MSAA;
+                        } else {
+                            quality.flags &= !QUALITY_MSAA;
+                        }
                     }
                 }
 
+                #[cfg(not(target_arch = "wasm32"))]
                 if (mask & FEATURE_GI) != 0 {
                     gi.enabled = (vals & FEATURE_GI) != 0;
                 }
 
                 if req.has_exposure_ev != 0 && req.exposure_ev.is_finite() {
                     quality.exposure_ev = req.exposure_ev.clamp(2.0, 18.0);
+                    #[cfg(not(target_arch = "wasm32"))]
                     for vp in self.viewports.values_mut() {
                         vp.exposure_override = None;
                     }
@@ -7146,6 +7698,7 @@ impl V2ServerState {
                         .ibl_intensity_override
                         .or(self.scene_default_ibl_intensity)
                         .unwrap_or(defs.env_map_intensity);
+                    #[cfg(not(target_arch = "wasm32"))]
                     for vp in self.viewports.values_mut() {
                         vp.exposure_override = None;
                     }
@@ -7169,14 +7722,95 @@ impl V2ServerState {
             }
         }
 
-        let rep = RendererSettingsReply {
+        RendererSettingsReply {
             ok,
             error,
             current: self.snapshot_renderer_settings(quality, gi),
+        }
+    }
+
+    fn handle_renderer_settings(
+        &mut self,
+        data: &[u8],
+        quality: &mut QualityState,
+        gi: &mut GiBakeState,
+        images: &mut Assets<Image>,
+    ) -> Vec<u8> {
+        let Some(req) = decode_renderer_settings_request(data) else {
+            let rep = RendererSettingsReply {
+                ok: 0,
+                error: "Malformed RendererSettingsRequest".into(),
+                current: self.snapshot_renderer_settings(quality, gi),
+            };
+            return encode_renderer_settings_reply(&rep);
         };
+        let rep = self.apply_renderer_settings_req(&req, quality, gi, images);
         encode_renderer_settings_reply(&rep)
     }
 
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn stats_counts(&self) -> (usize, usize, bool, u64) {
+        let mut nodes = 0usize;
+        let mut lights = 0usize;
+        for ns in self.namespaces.values() {
+            nodes += ns.nodes.len();
+            lights += ns.lights.len();
+        }
+        let (ws_connected, deltas_received) = self
+            .transport
+            .as_ref()
+            .map(|tr| {
+                (
+                    tr.connected.load(Ordering::Relaxed),
+                    tr.deltas_received.load(Ordering::Relaxed),
+                )
+            })
+            .unwrap_or((false, 0));
+        (nodes, lights, ws_connected, deltas_received)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn resolve_entity_id_for_visual(&self, visual_id: u64) -> u64 {
+        for ns in self.namespaces.values() {
+            let mut cur = visual_id;
+            for _ in 0..32 {
+                let Some(rec) = ns.nodes.get(&cur) else { break };
+                if rec.spec.entity_id != 0 {
+                    return rec.spec.entity_id;
+                }
+                if rec.spec.parent_id == 0 {
+                    break;
+                }
+                cur = rec.spec.parent_id;
+            }
+        }
+        0
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn rebuild_and_clone_bvh(
+        &mut self,
+        geometry_version: u64,
+        meshes: &Assets<Mesh>,
+        mesh_snaps: &[MeshInstanceSnap],
+    ) -> (u64, Option<Arc<V2BvhCache>>) {
+        let prev = self.bvh.tlas_version;
+        self.bvh.rebuild_tlas_if_needed(geometry_version, meshes, mesh_snaps);
+        let cur = self.bvh.tlas_version;
+        let cloned = if cur != prev {
+            Some(Arc::new(self.bvh.clone()))
+        } else {
+            None
+        };
+        (cur, cloned)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn bvh_snapshot(&self) -> Arc<V2BvhCache> {
+        Arc::new(self.bvh.clone())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn prepare_compute_sensor_job(
         &self,
         item_index: usize,
@@ -7470,6 +8104,7 @@ impl V2ServerState {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn execute_compute_job(
         &mut self,
         job: &V2ComputeSensorJob,
@@ -7488,6 +8123,7 @@ impl V2ServerState {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn hits_to_sensor_result_item(
     job: &V2ComputeSensorJob,
     hits: &[V2RayHitOut],
@@ -7740,6 +8376,7 @@ fn hits_to_sensor_result_item(
 // Camera Helpers
 // ============================================================================
 
+#[cfg(not(target_arch = "wasm32"))]
 fn create_rgba_render_image(images: &mut Assets<Image>, width: u32, height: u32) -> Handle<Image> {
     let size = Extent3d {
         width: width.max(1),
@@ -7759,7 +8396,8 @@ fn create_rgba_render_image(images: &mut Assets<Image>, width: u32, height: u32)
     images.add(img)
 }
 
-fn make_camera_projection(
+#[allow(dead_code)]
+pub(crate) fn make_camera_projection(
     width: u32,
     height: u32,
     hfov_rad: f64,
@@ -7792,7 +8430,8 @@ fn make_camera_projection(
     }
 }
 
-fn apply_v2_camera_quality(
+#[allow(dead_code)]
+pub(crate) fn apply_v2_camera_quality(
     ecmd: &mut EntityCommands,
     quality: &QualityState,
     gi: Option<&GiBakeState>,
@@ -7803,7 +8442,10 @@ fn apply_v2_camera_quality(
 ) {
     let use_agx = (quality.flags & QUALITY_AGX) != 0;
     let use_bloom = is_viewport && (quality.flags & QUALITY_BLOOM) != 0;
+    #[cfg(not(target_arch = "wasm32"))]
     let use_ssao = is_viewport && (quality.flags & QUALITY_SSAO) != 0;
+    #[cfg(target_arch = "wasm32")]
+    let use_ssao = false;
     let use_msaa = is_viewport && (quality.flags & QUALITY_MSAA) != 0 && !use_ssao;
     let use_ibl = (quality.flags & QUALITY_IBL) != 0;
     let ibl_forced_off = quality.env_map_override == EnvMapOverride::Disabled
@@ -7819,9 +8461,12 @@ fn apply_v2_camera_quality(
     // target allocation, tile flush, and full-screen `tonemapping_pass`.
     let need_hdr = is_viewport || (!is_depth_only && want_sky);
 
+    #[cfg(not(target_arch = "wasm32"))]
     let ao_radius = gi
         .map(|g| g.ambient_occlusion_radius(SSAO_RADIUS))
         .unwrap_or(SSAO_RADIUS);
+    #[cfg(target_arch = "wasm32")]
+    let _ = gi;
 
     let tonemapping = match tonemapper_override.map(|s| s.to_ascii_lowercase()).as_deref() {
         Some("none") => Tonemapping::None,
@@ -7862,6 +8507,7 @@ fn apply_v2_camera_quality(
     }
 
     if is_viewport {
+        #[cfg(not(target_arch = "wasm32"))]
         if use_ssao {
             ecmd.insert((
                 Msaa::Off,
@@ -7882,6 +8528,10 @@ fn apply_v2_camera_quality(
                 .remove::<MotionVectorPrepass>()
                 .insert(if use_msaa { Msaa::Sample4 } else { Msaa::Off });
         }
+        #[cfg(target_arch = "wasm32")]
+        {
+            ecmd.insert(if use_msaa { Msaa::Sample4 } else { Msaa::Off });
+        }
     } else {
         ecmd.insert(Msaa::Off);
     }
@@ -7899,6 +8549,7 @@ fn apply_v2_camera_quality(
 // Main World Systems
 // ============================================================================
 
+#[cfg(not(target_arch = "wasm32"))]
 fn spawn_v2_anchor_camera_system(
     mut commands: Commands,
     state: Res<V2ServerState>,
@@ -7995,8 +8646,9 @@ fn spawn_v2_anchor_camera_system(
 /// wireframe, cast_shadows) onto newly spawned glTF descendant `Mesh3d` entities AND updates
 /// existing meshes whenever `flags_version` increments, preserving original PBR base colors & textures!
 #[allow(clippy::type_complexity)]
-pub(crate) fn sync_v2_visual_overrides_system(
+pub fn sync_v2_visual_overrides_system(
     mut commands: Commands,
+    meshes: Res<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     quality: Res<QualityState>,
     gi: Res<GiBakeState>,
@@ -8004,10 +8656,11 @@ pub(crate) fn sync_v2_visual_overrides_system(
     meta_q: Query<&V2VisualMeta>,
     mut mesh_q: Query<(
         Entity,
+        &Mesh3d,
         &MeshMaterial3d<StandardMaterial>,
         Option<&V2VisualMeta>,
         Option<&mut V2MeshOverrideState>,
-    ), With<Mesh3d>>,
+    )>,
     new_mesh_q: Query<(), (With<Mesh3d>, Without<V2MeshOverrideState>)>,
     env_lights_q: Query<
         Entity,
@@ -8017,8 +8670,8 @@ pub(crate) fn sync_v2_visual_overrides_system(
         ),
     >,
     inactive_atmo_q: Query<Entity, (With<MainViewportCamera>, With<AtmosphereEnvironmentMapLight>)>,
-    mut vp_ssao_q: Query<&mut ScreenSpaceAmbientOcclusion, With<V2ViewportCamera>>,
-    anchor_env_q: Query<Option<&EnvironmentMapLight>, With<MainViewportCamera>>,
+    #[cfg(not(target_arch = "wasm32"))] mut vp_ssao_q: Query<&mut ScreenSpaceAmbientOcclusion, With<V2ViewportCamera>>,
+    anchor_env_q: Query<(Entity, Option<&EnvironmentMapLight>, Option<&bevy::light::cluster::ClusterConfig>), With<MainViewportCamera>>,
     v2_cams_q: Query<
         (
             Entity,
@@ -8038,22 +8691,29 @@ pub(crate) fn sync_v2_visual_overrides_system(
 ) {
     // Strip AtmosphereEnvironmentMapLight from the inactive v2 anchor camera so Bevy 0.20's
     // atmosphere probe pass cannot unwrap on an empty AtmosphereTransforms buffer during idle ticks.
+    #[cfg(not(target_arch = "wasm32"))]
     let prof_sync_t0 = if sensor_prof_enabled() { Some(Instant::now()) } else { None };
+    #[cfg(not(target_arch = "wasm32"))]
     for ent in &inactive_atmo_q {
         commands
             .entity(ent)
             .remove::<AtmosphereSettings>()
             .remove::<AtmosphereEnvironmentMapLight>();
     }
+    #[cfg(target_arch = "wasm32")]
+    let _ = &inactive_atmo_q;
     // Ensure HDR-extracted sun, sun shadow samples, and baked GI probes illuminate all 32 layers
     for ent in &env_lights_q {
         commands.entity(ent).insert(all_render_layers());
     }
     // Keep SSAO radius synced with baked GI voxel cell size on every v2 viewport camera
-    let target_ao_radius = gi.ambient_occlusion_radius(SSAO_RADIUS);
-    for mut ssao in &mut vp_ssao_q {
-        if (ssao.radius - target_ao_radius).abs() > 1e-4 {
-            ssao.radius = target_ao_radius;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let target_ao_radius = gi.ambient_occlusion_radius(SSAO_RADIUS);
+        for mut ssao in &mut vp_ssao_q {
+            if (ssao.radius - target_ao_radius).abs() > 1e-4 {
+                ssao.radius = target_ao_radius;
+            }
         }
     }
 
@@ -8075,7 +8735,8 @@ pub(crate) fn sync_v2_visual_overrides_system(
         && !ibl_forced_off
         && effective_ibl_intensity > 1e-4
         && quality.env_map_cubemap.is_some();
-    let anchor_env = anchor_env_q.iter().next().flatten();
+    let anchor_tuple = anchor_env_q.iter().next();
+    let anchor_env = anchor_tuple.and_then(|(_, env, _)| env);
 
     let want_sky = want_ibl && quality.world_has_sky && !quality.env_map_is_default;
     let target_sky_img = if want_sky {
@@ -8104,6 +8765,30 @@ pub(crate) fn sync_v2_visual_overrides_system(
     } else {
         2
     };
+
+    // On wasm32, MainViewportCamera IS the active <canvas> camera — keep its ClusterConfig adaptive too!
+    #[cfg(target_arch = "wasm32")]
+    if let Some((anchor_ent, _, cur_cluster)) = anchor_tuple {
+        let cur_tier: u8 = match cur_cluster {
+            Some(bevy::light::cluster::ClusterConfig::Single) => 0,
+            Some(bevy::light::cluster::ClusterConfig::FixedZ { total: 512, .. }) => 1,
+            Some(_) => 2,
+            None => 255,
+        };
+        if cur_tier != desired_cluster_tier {
+            let new_cfg = match desired_cluster_tier {
+                0 => bevy::light::cluster::ClusterConfig::Single,
+                1 => bevy::light::cluster::ClusterConfig::FixedZ {
+                    total: 512,
+                    z_slices: 12,
+                    z_config: bevy::light::cluster::ClusterZConfig::default(),
+                    dynamic_resizing: true,
+                },
+                _ => bevy::light::cluster::ClusterConfig::default(),
+            };
+            commands.entity(anchor_ent).insert(new_cfg);
+        }
+    }
 
     for (cam_ent, sensor_cam, cur_hdr, cur_env, cur_sky, cur_cluster) in &v2_cams_q {
         let is_depth_only = sensor_cam.is_some_and(|s| s.is_depth_only);
@@ -8194,13 +8879,14 @@ pub(crate) fn sync_v2_visual_overrides_system(
     // no newly loaded glTF descendant Mesh3d awaits override initialization, skip the
     // full mesh scan completely.
     if !flags_dirty && new_mesh_q.is_empty() {
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(t0) = prof_sync_t0 {
             LAST_SYNC_OVERRIDES_US.store(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
         return;
     }
 
-    for (ent, mat_comp, own_meta, mut ov_state) in &mut mesh_q {
+    for (ent, mesh3d, mat_comp, own_meta, mut ov_state) in &mut mesh_q {
         // Fast path: when mesh already has own_meta + applied override state and
         // no VisualFlagsUpdate/NodeUpsert occurred since last tick, skip ancestor walk & String clones.
         if !flags_dirty {
@@ -8251,6 +8937,7 @@ pub(crate) fn sync_v2_visual_overrides_system(
             .entity(ent)
             .insert(visibility_mask_to_render_layers(meta.visibility_mask));
 
+        #[cfg(not(target_arch = "wasm32"))]
         if meta.wireframe {
             commands
                 .entity(ent)
@@ -8264,6 +8951,15 @@ pub(crate) fn sync_v2_visual_overrides_system(
         } else {
             commands.entity(ent).remove::<NotShadowCaster>();
         }
+
+        // WebGPU spec requires depthBias == 0 on LineList / LineStrip / PointList pipelines.
+        let allow_depth_bias = !cfg!(target_arch = "wasm32")
+            || meshes.get(&mesh3d.0).is_none_or(|mesh| {
+                matches!(
+                    mesh.primitive_topology(),
+                    PrimitiveTopology::TriangleList | PrimitiveTopology::TriangleStrip
+                )
+            });
 
         // Preserve original PBR colors & glTF textures when applying transparency / depth_check!
         if let Some(ref mut state) = ov_state {
@@ -8291,7 +8987,7 @@ pub(crate) fn sync_v2_visual_overrides_system(
                         m.base_color.set_alpha(state.base_alpha);
                         m.alpha_mode = state.orig_alpha_mode;
                     }
-                    m.depth_bias = if meta.depth_check_enabled {
+                    m.depth_bias = if meta.depth_check_enabled || !allow_depth_bias {
                         0.0
                     } else {
                         500_000.0
@@ -8303,7 +8999,7 @@ pub(crate) fn sync_v2_visual_overrides_system(
             let base_alpha = orig.base_color.alpha();
             let orig_alpha_mode = orig.alpha_mode;
             let mut cloned_flag = false;
-            if meta.transparency > 0.001 || !meta.depth_check_enabled {
+            if meta.transparency > 0.001 || (!meta.depth_check_enabled && allow_depth_bias) {
                 let mut m = orig;
                 if meta.transparency > 0.001 {
                     m.base_color.set_alpha(
@@ -8311,7 +9007,7 @@ pub(crate) fn sync_v2_visual_overrides_system(
                     );
                     m.alpha_mode = AlphaMode::Blend;
                 }
-                if !meta.depth_check_enabled {
+                if !meta.depth_check_enabled && allow_depth_bias {
                     m.depth_bias = 500_000.0;
                 }
                 let h = materials.add(m);
@@ -8326,6 +9022,7 @@ pub(crate) fn sync_v2_visual_overrides_system(
             });
         }
     }
+    #[cfg(not(target_arch = "wasm32"))]
     if let Some(t0) = prof_sync_t0 {
         LAST_SYNC_OVERRIDES_US.store(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
@@ -8338,6 +9035,7 @@ pub(crate) fn sync_v2_visual_overrides_system(
 /// (within 500 µs slack). This prevents OS timer early wakeups and async
 /// `SceneDeltaBatch` packets from triggering idle `Camera::is_active = false`
 /// ticks that advance `FrameCount` and corrupt Bevy's TAA history ping-pong.
+#[cfg(not(target_arch = "wasm32"))]
 fn v2_pace_and_wake_system(state: Res<V2ServerState>) {
     let Some(ref tr) = state.transport else {
         return;
@@ -8412,8 +9110,51 @@ fn v2_pace_and_wake_system(state: Res<V2ServerState>) {
     }
 }
 
+/// Helper to capture current mesh instances for BVH (used by RayPick + GPU Compute sensors).
+pub(crate) fn collect_v2_mesh_snaps(
+    mesh_inst_q: &Query<(
+        &GlobalTransform,
+        &Mesh3d,
+        Option<&V2VisualMeta>,
+        Option<&InheritedVisibility>,
+    )>,
+    bvh_deltas: &HashMap<(String, u64), Mat4>,
+) -> Vec<MeshInstanceSnap> {
+    let mut snaps = Vec::new();
+    for (gtf, mesh3d, meta_opt, inh_vis) in mesh_inst_q.iter() {
+        if inh_vis.is_some_and(|v| !v.get()) {
+            continue;
+        }
+        let Some(meta) = meta_opt else {
+            continue;
+        };
+        let mut world_mat = gtf.to_matrix();
+        if !bvh_deltas.is_empty() {
+            if let Some(delta) = bvh_deltas.get(&(meta.namespace.clone(), meta.node_id)) {
+                world_mat = *delta * world_mat;
+            }
+        }
+        snaps.push(MeshInstanceSnap {
+            mesh_id: mesh3d.0.id(),
+            world_mat,
+            visibility_mask: meta.visibility_mask,
+            entity_id: meta.entity_id,
+            visual_id: meta.node_id,
+            visual_name: meta.name.clone(),
+            label: meta.label,
+            instance_id: meta.instance_id,
+            has_temperature: meta.has_temperature,
+            temperature: meta.temperature,
+            reflectivity: meta.reflectivity,
+            lin_vel_bevy: meta.lin_vel_bevy,
+            ang_vel_bevy: meta.ang_vel_bevy,
+        });
+    }
+    snaps
+}
+
 #[derive(SystemParam)]
-pub(crate) struct V2ServerAssets<'w> {
+pub struct V2ServerAssets<'w> {
     meshes: ResMut<'w, Assets<Mesh>>,
     materials: ResMut<'w, Assets<StandardMaterial>>,
     images: ResMut<'w, Assets<Image>>,
@@ -8421,7 +9162,7 @@ pub(crate) struct V2ServerAssets<'w> {
 }
 
 #[derive(SystemParam)]
-pub(crate) struct V2ServerQueries<'w, 's> {
+pub struct V2ServerQueries<'w, 's> {
     meta_set: ParamSet<
         'w,
         's,
@@ -8451,7 +9192,9 @@ pub(crate) struct V2ServerQueries<'w, 's> {
         ),
         Without<MainViewportCamera>,
     >,
+    #[cfg(not(target_arch = "wasm32"))]
     taa_q: Query<'w, 's, &'static mut TemporalAntiAliasing, With<V2ViewportCamera>>,
+    #[cfg(not(target_arch = "wasm32"))]
     anchor_q: Query<
         'w,
         's,
@@ -8464,14 +9207,15 @@ pub(crate) struct V2ServerQueries<'w, 's> {
     >,
 }
 
-/// Main Protocol v2 server loop system:
+/// Main Protocol v2 server loop system (native):
 /// 1. Drains disconnects & runs idle client GC.
 /// 2. Drains ALL pending `SceneDeltaBatch` updates first.
 /// 3. Processes HIGH-PRIORITY `SensorBatchTrigger` RPCs (preempting viewport frames).
 /// 4. Processes control RPCs (`Handshake`, `Snapshot`, `SceneMeta`, `RayPick`, `ViewportConfig`, `AssetBlob`).
 /// 5. Schedules due GUI viewport frames into `V2ExtractedFrame` (and handles `--screenshot` / `--max-frames`).
+#[cfg(not(target_arch = "wasm32"))]
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-pub(crate) fn v2_server_update_system(
+pub fn v2_server_update_system(
     mut commands: Commands,
     mut state: ResMut<V2ServerState>,
     mut extracted: ResMut<V2ExtractedFrame>,
@@ -8789,46 +9533,7 @@ pub(crate) fn v2_server_update_system(
     }
 
     // Helper to capture current mesh instances for BVH (used by RayPick + GPU Compute sensors)
-    let collect_mesh_snaps = |mesh_inst_q: &Query<(
-        &GlobalTransform,
-        &Mesh3d,
-        Option<&V2VisualMeta>,
-        Option<&InheritedVisibility>,
-    )>,
-                              bvh_deltas: &HashMap<(String, u64), Mat4>|
-     -> Vec<MeshInstanceSnap> {
-        let mut snaps = Vec::new();
-        for (gtf, mesh3d, meta_opt, inh_vis) in mesh_inst_q.iter() {
-            if inh_vis.is_some_and(|v| !v.get()) {
-                continue;
-            }
-            let Some(meta) = meta_opt else {
-                continue;
-            };
-            let mut world_mat = gtf.to_matrix();
-            if !bvh_deltas.is_empty() {
-                if let Some(delta) = bvh_deltas.get(&(meta.namespace.clone(), meta.node_id)) {
-                    world_mat = *delta * world_mat;
-                }
-            }
-            snaps.push(MeshInstanceSnap {
-                mesh_id: mesh3d.0.id(),
-                world_mat,
-                visibility_mask: meta.visibility_mask,
-                entity_id: meta.entity_id,
-                visual_id: meta.node_id,
-                visual_name: meta.name.clone(),
-                label: meta.label,
-                instance_id: meta.instance_id,
-                has_temperature: meta.has_temperature,
-                temperature: meta.temperature,
-                reflectivity: meta.reflectivity,
-                lin_vel_bevy: meta.lin_vel_bevy,
-                ang_vel_bevy: meta.ang_vel_bevy,
-            });
-        }
-        snaps
-    };
+    let collect_mesh_snaps = collect_v2_mesh_snaps;
 
     // 3. STRICT PRIORITY: Process pending SensorBatch RPCs before viewport frames!
     let mut next_sensor_batch: Option<DeferredSensorBatch> =
@@ -9532,14 +10237,464 @@ pub(crate) fn v2_server_update_system(
     }
 }
 
+/// Main Protocol v2 update loop on `wasm32-unknown-unknown` (WebSocket transport +
+/// direct `<canvas>` rendering, zero SHM/sensor readback overhead).
+#[cfg(target_arch = "wasm32")]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn v2_server_update_system(
+    mut commands: Commands,
+    mut state: ResMut<V2ServerState>,
+    mut sync: ResMut<SceneSyncState>,
+    assets: V2ServerAssets,
+    mut clear_color: ResMut<ClearColor>,
+    mut quality: ResMut<QualityState>,
+    mut gi: ResMut<GiBakeState>,
+    mut vp_enabled: ResMut<ViewportEnabled>,
+    mut web_assets: ResMut<WebAssetQueue>,
+    queries: V2ServerQueries,
+) {
+    let V2ServerAssets {
+        mut meshes,
+        mut materials,
+        mut images,
+        asset_server,
+    } = assets;
+    let V2ServerQueries {
+        mut meta_set,
+        mut transform_q,
+        mut vis_q,
+        mut cam_q,
+    } = queries;
+
+    let Some(world_root) = sync.world_root else {
+        return;
+    };
+
+    if state.initial_defaults.is_none() {
+        state.initial_defaults = Some(InitialRendererDefaults {
+            tier: quality.tier,
+            flags: quality.flags,
+            gi_enabled: gi.enabled,
+            exposure_ev: quality.exposure_ev,
+            env_map_override: quality.env_map_override.clone(),
+            ibl_intensity_override: quality.ibl_intensity_override,
+            env_map_intensity: quality.env_map_intensity,
+        });
+    }
+
+    if state.env_warmup_ticks > 0 {
+        state.env_warmup_ticks -= 1;
+    }
+    if !vp_enabled.0 {
+        vp_enabled.0 = true;
+    }
+
+    // 1. Drain disconnects & idle overlay client GC
+    let disconnects: Vec<ClientDisconnect> = state
+        .transport
+        .as_ref()
+        .map(|tr| {
+            let mut out = Vec::new();
+            while let Ok(s) = tr.disconnect_rx.try_recv() {
+                if let Some(dc) = decode_client_disconnect(&s.data) {
+                    out.push(dc);
+                }
+            }
+            out
+        })
+        .unwrap_or_default();
+    for dc in disconnects {
+        state.remove_client(dc.client_id, &dc.namespace_prefix, &mut commands);
+        sync.geometry_version = sync.geometry_version.wrapping_add(1);
+    }
+
+    if state.last_gc_check.elapsed() >= Duration::from_millis(500) {
+        state.gc_timed_out_clients(&mut commands);
+        state.last_gc_check = Instant::now();
+    }
+
+    // 2. Drain ALL pending SceneDeltaBatch updates from the WebSocket bridge
+    let deltas: Vec<SceneDeltaBatch> = state
+        .transport
+        .as_ref()
+        .map(|tr| {
+            let mut out = Vec::new();
+            while let Ok(s) = tr.delta_rx.try_recv() {
+                if let Some(b) = decode_scene_delta_batch(&s.data) {
+                    out.push(b);
+                }
+            }
+            out
+        })
+        .unwrap_or_default();
+
+    let mut any_structural_change = false;
+    for batch in &deltas {
+        let mut meta_q = meta_set.p1();
+        let (sc, _) = state.apply_delta_batch(
+            batch,
+            world_root,
+            &mut commands,
+            &mut meshes,
+            &mut materials,
+            &mut images,
+            &asset_server,
+            &mut clear_color,
+            &mut quality,
+            &mut sync,
+            &mut transform_q,
+            &mut vis_q,
+            &mut meta_q,
+            &mut cam_q,
+            &mut web_assets,
+        );
+        any_structural_change |= sc;
+    }
+    if any_structural_change {
+        state.last_structural_delta_at = Instant::now();
+    }
+
+    // 3. Process incoming control RPCs from the WebSocket bridge
+    let empty_deltas: HashMap<(String, u64), Mat4> = HashMap::new();
+    while let Some(rpc) = state
+        .transport
+        .as_ref()
+        .and_then(|tr| tr.ctrl_rpc_rx.try_recv().ok())
+    {
+        match rpc.kind {
+            RpcKind::Handshake => {
+                let prev_epoch = state.world_epoch;
+                let rep = state.handle_handshake(&rpc.payload, &mut commands);
+                if state.world_epoch != prev_epoch {
+                    sync.geometry_version = sync.geometry_version.wrapping_add(1);
+                    quality.dirty = true;
+                }
+                let _ = rpc.reply_tx.send(vec![rep]);
+            }
+            RpcKind::Snapshot => {
+                let chunks = state.handle_snapshot(&rpc.payload);
+                let _ = rpc.reply_tx.send(chunks);
+            }
+            RpcKind::SceneMeta => {
+                let rep = state.handle_scene_meta(
+                    &rpc.payload,
+                    &meshes,
+                    &meta_set.p0(),
+                    &empty_deltas,
+                );
+                let _ = rpc.reply_tx.send(vec![rep]);
+            }
+            RpcKind::AssetBlob => {
+                let rep = state.handle_asset_blob(&rpc.payload);
+                let _ = rpc.reply_tx.send(vec![rep]);
+            }
+            RpcKind::RayPick => {
+                let snaps = collect_v2_mesh_snaps(&meta_set.p0(), &empty_deltas);
+                let rep = state.handle_ray_pick(
+                    &rpc.payload,
+                    sync.geometry_version,
+                    &meshes,
+                    &snaps,
+                );
+                let _ = rpc.reply_tx.send(vec![rep]);
+            }
+            RpcKind::RendererSettings => {
+                let rep = state.handle_renderer_settings(
+                    &rpc.payload,
+                    &mut quality,
+                    &mut gi,
+                    &mut images,
+                );
+                let _ = rpc.reply_tx.send(vec![rep]);
+            }
+            RpcKind::ViewportConfig => {
+                let rep = ViewportConfigReply {
+                    ok: 0,
+                    error_message: "WebGPU Wasm renders directly to HTML canvas".into(),
+                    ..Default::default()
+                };
+                let _ = rpc.reply_tx.send(vec![encode_viewport_config_reply(&rep)]);
+            }
+            RpcKind::SensorBatch => {}
+        }
+    }
+
+    // Drain any unused sensor batch RPCs cleanly with an empty result
+    while let Some(rpc) = state
+        .transport
+        .as_ref()
+        .and_then(|tr| tr.sensor_batch_rx.try_recv().ok())
+    {
+        let empty = SensorBatchResult {
+            world_epoch: state.world_epoch,
+            ..Default::default()
+        };
+        let _ = rpc.reply_tx.send(vec![encode_sensor_batch_result(&empty)]);
+    }
+
+    // 4. Flush pending WebSocket replies back to the bridge
+    if let Some(ref mut tr) = state.transport {
+        tr.flush_replies();
+    }
+}
+
+/// Drains completed asynchronous browser `fetch()` asset resolutions (glTF URLs,
+/// OBJ/STL/DAE meshes, textures, and HDRI environment maps) into Bevy ECS.
+#[cfg(target_arch = "wasm32")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn drain_web_assets_system(
+    mut commands: Commands,
+    mut state: ResMut<V2ServerState>,
+    mut sync: ResMut<SceneSyncState>,
+    mut quality: ResMut<QualityState>,
+    web_assets: Res<WebAssetQueue>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut images: ResMut<Assets<Image>>,
+    asset_server: Res<AssetServer>,
+    mesh_mat_q: Query<&MeshMaterial3d<StandardMaterial>>,
+) {
+    while let Ok(ev) = web_assets.rx.try_recv() {
+        match ev {
+            WebAssetEvent::GltfResolved { uri, canonical_url } => {
+                state
+                    .web_resolved_gltf_urls
+                    .insert(uri.clone(), canonical_url.clone());
+                if let Some(waiters) = state.pending_web_gltf.remove(&uri) {
+                    let mut spawned_any = false;
+                    for w in waiters {
+                        let is_live = state
+                            .namespaces
+                            .get(&w.ns_prefix)
+                            .and_then(|ns| ns.nodes.get(&w.node_id))
+                            .is_some_and(|r| r.entity == w.node_entity);
+                        if !is_live {
+                            continue;
+                        }
+                        let scene_handle: Handle<WorldAsset> = asset_server.load(
+                            GltfAssetLabel::Scene(0).from_asset(canonical_url.clone()),
+                        );
+                        let ge = commands
+                            .spawn((
+                                WorldAssetRoot(scene_handle),
+                                Transform::IDENTITY,
+                                w.meta,
+                                ChildOf(w.node_entity),
+                            ))
+                            .id();
+                        if let Some(rec) = state
+                            .namespaces
+                            .get_mut(&w.ns_prefix)
+                            .and_then(|ns| ns.nodes.get_mut(&w.node_id))
+                        {
+                            rec.mesh_child = Some(ge);
+                            rec.is_gltf = true;
+                        }
+                        spawned_any = true;
+                    }
+                    if spawned_any {
+                        sync.geometry_version = sync.geometry_version.wrapping_add(1);
+                        VISUAL_FLAGS_EPOCH.fetch_add(1, Ordering::Release);
+                        info!("[bevy-v2-web] Loaded glTF '{uri}' -> '{canonical_url}'");
+                    }
+                }
+            }
+            WebAssetEvent::MeshBytes {
+                uri,
+                final_url,
+                bytes,
+            } => {
+                let waiters = state.pending_web_meshes.remove(&uri).unwrap_or_default();
+                if waiters.is_empty() {
+                    continue;
+                }
+                let kind = waiters
+                    .first()
+                    .map(|w| w.kind)
+                    .filter(|&k| k != AssetKind::Unknown)
+                    .unwrap_or_else(|| guess_asset_kind(&final_url));
+                let parsed = match kind {
+                    AssetKind::MeshObj => {
+                        std::str::from_utf8(&bytes).ok().and_then(parse_obj_mesh_str)
+                    }
+                    AssetKind::MeshStl => parse_stl_mesh_bytes(&bytes),
+                    AssetKind::MeshCollada => {
+                        std::str::from_utf8(&bytes).ok().and_then(parse_dae_mesh_str)
+                    }
+                    _ => None,
+                };
+                let Some(mesh) = parsed else {
+                    warn!(
+                        "[bevy-v2-web] Failed to parse fetched mesh '{uri}' ({} bytes, kind={:?})",
+                        bytes.len(),
+                        kind
+                    );
+                    continue;
+                };
+                let mh = meshes.add(mesh);
+                state.mesh_uri_cache.insert(uri.clone(), mh.clone());
+
+                let mut spawned_any = false;
+                for w in waiters {
+                    let is_live = state
+                        .namespaces
+                        .get(&w.ns_prefix)
+                        .and_then(|ns| ns.nodes.get(&w.node_id))
+                        .is_some_and(|r| r.entity == w.node_entity);
+                    if !is_live {
+                        continue;
+                    }
+                    let base_mat_handle =
+                        state.resolve_material_handle(&w.ns_prefix, w.spec.material_id);
+                    let mut std_mat = base_mat_handle
+                        .as_ref()
+                        .and_then(|h| materials.get(h).cloned())
+                        .unwrap_or_else(|| StandardMaterial {
+                            base_color: Color::srgb(0.72, 0.72, 0.72),
+                            perceptual_roughness: 0.5,
+                            metallic: 0.0,
+                            ..default()
+                        });
+                    let orig_alpha = std_mat.base_color.alpha();
+                    let orig_mode = std_mat.alpha_mode;
+                    if w.spec.transparency > 0.001 {
+                        std_mat.base_color.set_alpha(
+                            (orig_alpha * (1.0 - w.spec.transparency.clamp(0.0, 1.0)))
+                                .clamp(0.0, 1.0),
+                        );
+                        std_mat.alpha_mode = AlphaMode::Blend;
+                    }
+                    if !w.spec.depth_check_enabled {
+                        std_mat.depth_bias = 500_000.0;
+                    }
+                    let mat_h = materials.add(std_mat);
+                    let render_layers = visibility_mask_to_render_layers(w.spec.visibility_flags);
+                    let mut ec = commands.spawn((
+                        Mesh3d(mh.clone()),
+                        MeshMaterial3d(mat_h),
+                        Transform::IDENTITY,
+                        render_layers,
+                        w.meta,
+                        V2MeshOverrideState {
+                            base_alpha: orig_alpha,
+                            orig_alpha_mode: orig_mode,
+                            applied_flags_version: 1,
+                            cloned_for_override: true,
+                        },
+                        ChildOf(w.node_entity),
+                    ));
+                    if !w.spec.cast_shadows {
+                        ec.insert(NotShadowCaster);
+                    }
+                    let mc = ec.id();
+                    if let Some(rec) = state
+                        .namespaces
+                        .get_mut(&w.ns_prefix)
+                        .and_then(|ns| ns.nodes.get_mut(&w.node_id))
+                    {
+                        rec.mesh_child = Some(mc);
+                    }
+                    spawned_any = true;
+                }
+                if spawned_any {
+                    sync.geometry_version = sync.geometry_version.wrapping_add(1);
+                    VISUAL_FLAGS_EPOCH.fetch_add(1, Ordering::Release);
+                }
+            }
+            WebAssetEvent::TextureBytes {
+                uri,
+                is_srgb,
+                bytes,
+            } => {
+                let Some(img_h) = decode_texture_image_from_bytes(&bytes, is_srgb, &mut images)
+                else {
+                    warn!("[bevy-v2-web] Failed to decode texture '{uri}'");
+                    continue;
+                };
+                state
+                    .tex_cache
+                    .insert((uri.clone(), is_srgb), img_h.clone());
+                if let Some(waiters) = state.pending_web_textures.remove(&(uri, is_srgb)) {
+                    let apply_slot = |mat: &mut StandardMaterial, slot: WebTextureSlot, h: &Handle<Image>| {
+                        match slot {
+                            WebTextureSlot::BaseColor => mat.base_color_texture = Some(h.clone()),
+                            WebTextureSlot::Normal => mat.normal_map_texture = Some(h.clone()),
+                            WebTextureSlot::MetallicRoughness => {
+                                mat.metallic_roughness_texture = Some(h.clone());
+                            }
+                            WebTextureSlot::Emissive => mat.emissive_texture = Some(h.clone()),
+                            WebTextureSlot::Occlusion => mat.occlusion_texture = Some(h.clone()),
+                        }
+                    };
+                    for w in waiters {
+                        if let Some(ns) = state.namespaces.get(&w.ns_prefix) {
+                            if let Some(mrec) = ns.materials.get(&w.material_id) {
+                                if let Some(mut mat) = materials.get_mut(&mrec.handle) {
+                                    apply_slot(&mut mat, w.slot, &img_h);
+                                }
+                            }
+                            for nrec in ns.nodes.values() {
+                                if nrec.spec.material_id == w.material_id {
+                                    if let Some(mc) = nrec.mesh_child {
+                                        if let Ok(mat_comp) = mesh_mat_q.get(mc) {
+                                            if let Some(mut mat) = materials.get_mut(&mat_comp.0) {
+                                                apply_slot(&mut mat, w.slot, &img_h);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            WebAssetEvent::HdrBytes {
+                label,
+                bytes,
+                is_startup_override,
+            } => {
+                if let Some(env) = crate::env_map::load_environment_from_bytes(&label, &bytes, 256)
+                {
+                    let ibl = images.add(env.ibl_cubemap);
+                    quality.env_sky_cubemap =
+                        Some(env.sky_cubemap.map_or_else(|| ibl.clone(), |s| images.add(s)));
+                    quality.env_map_cubemap = Some(ibl);
+                    quality.env_sun = env.sun;
+                    quality.env_sky = Some(env.sky);
+                    quality.env_map_path = Some(label.clone());
+                    quality.env_map_is_default = false;
+                    if is_startup_override {
+                        quality.world_has_sky = true;
+                    }
+                    if let Some(inten) = quality.ibl_intensity_override {
+                        quality.env_map_intensity = inten;
+                    }
+                    quality.env_map_dirty = true;
+                    quality.dirty = true;
+                    state.quality_sync_ver = state.quality_sync_ver.wrapping_add(1);
+                    state.env_warmup_ticks = state.env_warmup_ticks.max(4);
+                    info!(
+                        "[bevy-v2-web] Loaded HDR environment '{label}' (intensity={:.1})",
+                        quality.env_map_intensity
+                    );
+                } else {
+                    warn!("[bevy-v2-web] Failed to decode HDR environment '{label}'");
+                }
+            }
+        }
+    }
+}
+
 // ============================================================================
 // Render World Systems: Async 2-Slot Staging SHM Producer + Raster Sensor Readback
 // ============================================================================
 
+#[cfg(not(target_arch = "wasm32"))]
 fn align_to_256(n: u32) -> u32 {
     (n + 255) & !255
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct InFlightViewportCopy {
     slot_idx: usize,
     submit_seq: u64,
@@ -9557,6 +10712,7 @@ struct InFlightViewportCopy {
     render_ms: f32,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct ViewportStagingRing {
     width: u32,
     height: u32,
@@ -9567,6 +10723,7 @@ struct ViewportStagingRing {
     next_submit_seq: u64,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct SensorRgbdGpuBufs {
     width: u32,
     height: u32,
@@ -9588,6 +10745,7 @@ struct MetalSensorSlotPool {
     _backing: Arc<crate::sensor_ring::IosurfaceBacking>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Resource, Default)]
 struct V2RenderPipelines {
     rgbd_layout: Option<wgpu::BindGroupLayout>,
@@ -9599,6 +10757,7 @@ struct V2RenderPipelines {
     viewport_rings: HashMap<(u64, u64), ViewportStagingRing>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl V2RenderPipelines {
     fn ensure_rgbd(&mut self, dev: &wgpu::Device) {
         if self.rgbd_pipeline.is_some() {
@@ -9862,6 +11021,7 @@ impl V2RenderPipelines {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn capture_v2_gpu_handles_system(
     shared: Res<V2SharedGpuHandles>,
     render_device: Res<RenderDevice>,
@@ -9872,6 +11032,7 @@ fn capture_v2_gpu_handles_system(
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn publish_shm_frame_from_mapped(
     mapped: &[u8],
     padded_bpr: u32,
@@ -9955,6 +11116,7 @@ fn publish_shm_frame_from_mapped(
     Some(slot)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn save_shm_screenshot_png(shm_writer: &Arc<Mutex<ShmViewportWriter>>, path: &Path) -> bool {
     let shm_name = match shm_writer.lock() {
         Ok(w) if w.is_open() => w.shm_name().to_string(),
@@ -10003,6 +11165,7 @@ fn save_shm_screenshot_png(shm_writer: &Arc<Mutex<ShmViewportWriter>>, path: &Pa
 /// Unpack strided GPU `RGBA8` readback pixels straight into a destination slice
 /// (either a zero-copy `IOSurface` / `PosixShmRing` slot or an inline wire buffer)
 /// in the exact requested Gazebo pixel format (`PF_R8G8B8`, `PF_R8G8B8A8`, `PF_B8G8R8`, `PF_L8`).
+#[cfg(not(target_arch = "wasm32"))]
 fn write_rgba_mapped_to_dst(
     mapped: &[u8],
     bpr: usize,
@@ -10082,6 +11245,7 @@ fn write_rgba_mapped_to_dst(
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn v2_render_finish_system(
     extracted: Option<Res<V2ExtractedFrame>>,
     mut pipes: ResMut<V2RenderPipelines>,
@@ -11141,65 +12305,89 @@ pub struct RemoteV2Plugin {
 impl Plugin for RemoteV2Plugin {
     fn build(&self, app: &mut App) {
         let server = V2ServerState::new(self.config.clone());
-        let extracted = V2ExtractedFrame {
-            viewport_jobs: Vec::new(),
-            sensor_batch: None,
-            total_viewport_frames: server.total_viewport_frames.clone(),
-            screenshot_saved: server.screenshot_saved.clone(),
-            last_render_finish: server.last_render_finish.clone(),
-        };
-        let shared_gpu = V2SharedGpuHandles::default();
 
-        app.insert_resource(server)
-            .insert_resource(extracted)
-            .insert_resource(shared_gpu.clone())
-            .add_plugins(ExtractResourcePlugin::<V2ExtractedFrame>::default())
-            .add_systems(Startup, spawn_v2_anchor_camera_system)
-            .add_systems(First, v2_pace_and_wake_system)
-            .add_systems(
-                Update,
-                (
-                    v2_server_update_system,
-                    sync_v2_visual_overrides_system,
-                )
-                    .chain(),
-            )
-            .add_systems(
-                PostUpdate,
-                trim_sensor_shadow_cascades_system
-                    .after(bevy::light::SimulationLightSystems::UpdateDirectionalLightCascades)
-                    .before(bevy::light::SimulationLightSystems::UpdateLightFrusta),
-            );
-        if sensor_prof_enabled() {
-            app.add_systems(Last, prof_mark_main_last_system);
-        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let extracted = V2ExtractedFrame {
+                viewport_jobs: Vec::new(),
+                sensor_batch: None,
+                total_viewport_frames: server.total_viewport_frames.clone(),
+                screenshot_saved: server.screenshot_saved.clone(),
+                last_render_finish: server.last_render_finish.clone(),
+            };
+            let shared_gpu = V2SharedGpuHandles::default();
 
-        if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
-            render_app
-                .insert_resource(shared_gpu)
-                .insert_resource(V2RenderPipelines::default())
-                .add_systems(Render, capture_v2_gpu_handles_system)
+            app.insert_resource(server)
+                .insert_resource(extracted)
+                .insert_resource(shared_gpu.clone())
+                .add_plugins(ExtractResourcePlugin::<V2ExtractedFrame>::default())
+                .add_systems(Startup, spawn_v2_anchor_camera_system)
+                .add_systems(First, v2_pace_and_wake_system)
                 .add_systems(
-                    RenderGraph,
-                    v2_render_finish_system.in_set(RenderGraphSystems::Finish),
+                    Update,
+                    (
+                        v2_server_update_system,
+                        sync_v2_visual_overrides_system,
+                    )
+                        .chain(),
+                )
+                .add_systems(
+                    PostUpdate,
+                    trim_sensor_shadow_cascades_system
+                        .after(bevy::light::SimulationLightSystems::UpdateDirectionalLightCascades)
+                        .before(bevy::light::SimulationLightSystems::UpdateLightFrusta),
                 );
             if sensor_prof_enabled() {
+                app.add_systems(Last, prof_mark_main_last_system);
+            }
+
+            if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
                 render_app
-                    .add_systems(
-                        Render,
-                        (
-                            prof_mark_prepare_start_system.before(RenderSystems::Prepare),
-                            prof_mark_queue_start_system.before(RenderSystems::Queue),
-                        ),
-                    )
+                    .insert_resource(shared_gpu)
+                    .insert_resource(V2RenderPipelines::default())
+                    .add_systems(Render, capture_v2_gpu_handles_system)
                     .add_systems(
                         RenderGraph,
-                        (
-                            prof_mark_graph_begin_system.in_set(RenderGraphSystems::Begin),
-                            prof_mark_graph_submit_system.in_set(RenderGraphSystems::Submit),
-                        ),
+                        v2_render_finish_system.in_set(RenderGraphSystems::Finish),
                     );
+                if sensor_prof_enabled() {
+                    render_app
+                        .add_systems(
+                            Render,
+                            (
+                                prof_mark_prepare_start_system.before(RenderSystems::Prepare),
+                                prof_mark_queue_start_system.before(RenderSystems::Queue),
+                            ),
+                        )
+                        .add_systems(
+                            RenderGraph,
+                            (
+                                prof_mark_graph_begin_system.in_set(RenderGraphSystems::Begin),
+                                prof_mark_graph_submit_system.in_set(RenderGraphSystems::Submit),
+                            ),
+                        );
+                }
             }
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            app.insert_resource(server)
+                .add_systems(
+                    Update,
+                    (
+                        v2_server_update_system,
+                        drain_web_assets_system,
+                        sync_v2_visual_overrides_system,
+                    )
+                        .chain(),
+                )
+                .add_systems(
+                    PostUpdate,
+                    trim_sensor_shadow_cascades_system
+                        .after(bevy::light::SimulationLightSystems::UpdateDirectionalLightCascades)
+                        .before(bevy::light::SimulationLightSystems::UpdateLightFrusta),
+                );
         }
     }
 
@@ -11243,7 +12431,7 @@ impl Plugin for RemoteV2Plugin {
 // Unit Tests (RayPick, RayTable rolling shutter, RenderLayers visibility mask)
 // ============================================================================
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
 

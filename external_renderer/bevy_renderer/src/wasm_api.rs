@@ -1,0 +1,1221 @@
+//! WebAssembly (`wasm32-unknown-unknown`) JavaScript/TypeScript bindings for the
+//! Bevy 0.20 WebGPU Wire Protocol v2 External Renderer.
+//!
+//! Exports the exact `#[wasm_bindgen]` API locked with `gzweb`'s `BevyWasmScene.ts`:
+//! - Direct HTML `<canvas>` WebGPU rendering (zero SHM / staging readback)
+//! - Runtime quality tier, feature toggles, exposure EV, IBL intensity, reset defaults
+//! - Camera pose control, orbit/pan/zoom, reset camera, camera pose readout
+//! - Local zero-latency CPU two-level SAH BVH ray picking & 3D drag-plane unprojection
+//! - Real-time selected entity AABB wireframe & translucent red X-ray force arrow overlays
+
+#![cfg(target_arch = "wasm32")]
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use bevy::asset::{AssetEventSystems, AssetMetaCheck};
+use bevy::asset::io::web::WebAssetPlugin;
+use bevy::camera::{Exposure, Hdr, ShadowLodOrigin};
+use bevy::core_pipeline::tonemapping::Tonemapping;
+use bevy::gltf::GltfPlugin;
+use bevy::image::ImageSamplerDescriptor;
+use bevy::light::{
+    DirectionalLightShadowMap, NotShadowCaster, NotShadowReceiver, PointLightShadowMap,
+};
+use bevy::log::LogPlugin;
+use bevy::mesh::PrimitiveTopology;
+use bevy::pbr::PbrPlugin;
+use bevy::platform::time::Instant;
+use bevy::prelude::*;
+use bevy::render::view::Msaa;
+use bevy::transform::TransformSystems;
+use bevy::window::{PrimaryWindow, Window, WindowPlugin};
+use wasm_bindgen::prelude::*;
+
+use crate::camera_control::{MainViewportCamera, OrbitCameraState, ViewportEnabled};
+use crate::env_map::{gz_to_bevy_dir, synthesize_studio_environment};
+use crate::gi_bake::GiBakeState;
+use crate::mipmap::{self, MipmapConfig};
+use crate::protocol_v2::{
+    FEATURE_ALL_BEVY, FEATURE_GI, FEATURE_SSAO, Pose3d, RENDERER_OP_RESET_DEFAULTS,
+    RENDERER_OP_SET_FEATURES, RENDERER_OP_SET_TIER, RayPickReply, RendererSettingsRequest,
+    SceneMetaEntry,
+};
+use crate::quality::{
+    EnvMapOverride, EnvMapOneShotPlugin, QualityState, QualityTier, apply_quality_settings_system,
+};
+use crate::remote_v2::{
+    RemoteV2Plugin, V2BvhCache, V2ServerConfig, V2ServerState, V2VisualMeta, all_render_layers,
+    bevy_camera_transform_to_gz_pose, camera_uv_to_gz_ray, collect_v2_mesh_snaps,
+    cpu_hit_aabb, pose3d_to_gz_pos_rot,
+};
+use crate::scene_sync::{SceneSyncState, spawn_world_root_system};
+use crate::sun_shadows::{SunShadowSettings, sun_shadow_system};
+use crate::web_transport::WebAssetQueue;
+
+// ============================================================================
+// Shared JS <-> Bevy ECS Bridge
+// ============================================================================
+
+#[derive(Clone, Debug)]
+enum WebCmd {
+    SetQualityTier(String),
+    SetFeature { mask: u32, values: u32 },
+    SetExposureEv(f32),
+    SetIblIntensity(f32),
+    ResetDefaults,
+    SetCameraPose {
+        pos_gz: Vec3,
+        quat_gz: Quat,
+    },
+    OrbitPanZoom {
+        mode: u32,
+        dx: f32,
+        dy: f32,
+    },
+    ResetCamera,
+    SetSelectedEntity(Option<u64>),
+    SetForceArrow {
+        visible: bool,
+        start_gz: Vec3,
+        end_gz: Vec3,
+    },
+}
+
+#[derive(Clone)]
+struct WebPickSnapshot {
+    cam_pose: Pose3d,
+    hfov_rad: f64,
+    width: u32,
+    height: u32,
+    bvh: Arc<V2BvhCache>,
+    entries: Vec<SceneMetaEntry>,
+    visual_to_entity: HashMap<u64, u64>,
+}
+
+impl Default for WebPickSnapshot {
+    fn default() -> Self {
+        Self {
+            cam_pose: Pose3d::default(),
+            hfov_rad: 1.0472,
+            width: 1280,
+            height: 720,
+            bvh: Arc::new(V2BvhCache::default()),
+            entries: Vec::new(),
+            visual_to_entity: HashMap::new(),
+        }
+    }
+}
+
+struct WebSharedBridge {
+    cmds: Vec<WebCmd>,
+    settings_json: String,
+    stats_json: String,
+    entities_json: String,
+    camera_pose_json: String,
+    pick: WebPickSnapshot,
+}
+
+impl Default for WebSharedBridge {
+    fn default() -> Self {
+        let supported = FEATURE_ALL_BEVY & !(FEATURE_SSAO | FEATURE_GI);
+        Self {
+            cmds: Vec::new(),
+            settings_json: format!(
+                "{{\"backend\":\"Bevy 0.20 WebGPU\",\"tier\":\"high\",\"tier_code\":2,\"feature_flags\":0,\"supported_features\":{supported},\"exposure_ev\":11.0,\"ibl_intensity\":350.0,\"env_map_url\":\"\",\"gi_enabled\":false}}"
+            ),
+            stats_json: "{\"fps\":0.0,\"frame_ms\":0.0,\"visual_count\":0,\"mesh_count\":0,\"light_count\":0,\"node_count\":0,\"ws_connected\":false,\"backend\":\"Bevy 0.20 WebGPU\",\"tier\":\"high\",\"width\":1280,\"height\":720,\"deltas_received\":0}".to_string(),
+            entities_json: "[]".to_string(),
+            camera_pose_json: "{\"pos\":[3.5,-3.8,2.4],\"quat\":[0.0,0.0,0.0,1.0],\"hfov_rad\":1.0472,\"aspect\":1.7778,\"width\":1280,\"height\":720}".to_string(),
+            pick: WebPickSnapshot::default(),
+        }
+    }
+}
+
+static WEB_BRIDGE: OnceLock<Arc<Mutex<WebSharedBridge>>> = OnceLock::new();
+static APP_STARTED: OnceLock<()> = OnceLock::new();
+
+fn bridge() -> Arc<Mutex<WebSharedBridge>> {
+    WEB_BRIDGE
+        .get_or_init(|| Arc::new(Mutex::new(WebSharedBridge::default())))
+        .clone()
+}
+
+fn push_cmd(cmd: WebCmd) {
+    if let Ok(mut g) = bridge().lock() {
+        g.cmds.push(cmd);
+    }
+}
+
+// ============================================================================
+// JSON Formatting Helpers (zero serde bloat in Wasm binary!)
+// ============================================================================
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+#[inline]
+fn clean_f32(v: f32) -> f32 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
+#[inline]
+fn clean_f64(v: f64) -> f64 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
+fn format_ray_pick_json(rep: Option<&RayPickReply>) -> String {
+    match rep {
+        Some(r) if r.hit != 0 => format!(
+            "{{\"hit\":true,\"entity_id\":{},\"visual_id\":{},\"name\":{},\"hit_pos\":[{:.6},{:.6},{:.6}],\"hit_normal\":[{:.6},{:.6},{:.6}],\"distance\":{:.6}}}",
+            r.entity_id,
+            r.visual_id,
+            json_escape(&r.visual_name),
+            clean_f64(r.hit_pos[0]),
+            clean_f64(r.hit_pos[1]),
+            clean_f64(r.hit_pos[2]),
+            clean_f64(r.hit_normal[0]),
+            clean_f64(r.hit_normal[1]),
+            clean_f64(r.hit_normal[2]),
+            clean_f64(r.distance),
+        ),
+        _ => "{\"hit\":false,\"entity_id\":0,\"visual_id\":0,\"name\":\"\",\"hit_pos\":[0,0,0],\"hit_normal\":[0,0,1],\"distance\":0}".to_string(),
+    }
+}
+
+fn format_camera_pose_json(pose: &Pose3d, hfov_rad: f64, width: u32, height: u32) -> String {
+    let w = width.max(1);
+    let h = height.max(1);
+    let aspect = (w as f64) / (h as f64);
+    format!(
+        "{{\"pos\":[{:.6},{:.6},{:.6}],\"quat\":[{:.6},{:.6},{:.6},{:.6}],\"hfov_rad\":{:.6},\"aspect\":{:.6},\"width\":{},\"height\":{}}}",
+        clean_f64(pose.px),
+        clean_f64(pose.py),
+        clean_f64(pose.pz),
+        clean_f64(pose.qx),
+        clean_f64(pose.qy),
+        clean_f64(pose.qz),
+        clean_f64(pose.qw),
+        clean_f64(hfov_rad),
+        clean_f64(aspect),
+        w,
+        h,
+    )
+}
+
+fn format_scene_entities_json(entries: &[SceneMetaEntry]) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(entries.len() * 160 + 2);
+    out.push('[');
+    let mut first = true;
+    for e in entries {
+        if e.is_light {
+            continue;
+        }
+        if !first {
+            out.push(',');
+        }
+        first = false;
+        let _ = write!(
+            out,
+            "{{\"entity_id\":{},\"visual_id\":{},\"node_id\":{},\"parent_id\":{},\"name\":{},\"is_visual\":{},\"world_pose\":[{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6}],\"aabb_min\":[{:.6},{:.6},{:.6}],\"aabb_max\":[{:.6},{:.6},{:.6}]}}",
+            e.entity_id,
+            e.visual_id,
+            e.visual_id,
+            e.parent_id,
+            json_escape(&e.name),
+            e.is_visual,
+            clean_f64(e.world_pose.px),
+            clean_f64(e.world_pose.py),
+            clean_f64(e.world_pose.pz),
+            clean_f64(e.world_pose.qx),
+            clean_f64(e.world_pose.qy),
+            clean_f64(e.world_pose.qz),
+            clean_f64(e.world_pose.qw),
+            clean_f64(e.aabb_min.x),
+            clean_f64(e.aabb_min.y),
+            clean_f64(e.aabb_min.z),
+            clean_f64(e.aabb_max.x),
+            clean_f64(e.aabb_max.y),
+            clean_f64(e.aabb_max.z),
+        );
+    }
+    out.push(']');
+    out
+}
+
+// ============================================================================
+// ECS Resources & Overlay Components
+// ============================================================================
+
+#[derive(Resource)]
+struct WebStartupConfig {
+    env_map_url: String,
+}
+
+#[derive(Resource)]
+struct WebOverlayState {
+    selected_entity_id: Option<u64>,
+    selection_entity: Option<Entity>,
+    selection_mesh: Option<Handle<Mesh>>,
+    force_visible: bool,
+    force_start_gz: Vec3,
+    force_end_gz: Vec3,
+    force_shaft_entity: Option<Entity>,
+    force_head_entity: Option<Entity>,
+    cached_entries: Vec<SceneMetaEntry>,
+    cached_bvh_ver: u64,
+    cached_meta_geom_ver: u64,
+    cached_meta_mesh_count: usize,
+    meta_refresh_countdown: u32,
+    last_frame_at: Instant,
+    ema_frame_ms: f32,
+}
+
+impl Default for WebOverlayState {
+    fn default() -> Self {
+        Self {
+            selected_entity_id: None,
+            selection_entity: None,
+            selection_mesh: None,
+            force_visible: false,
+            force_start_gz: Vec3::ZERO,
+            force_end_gz: Vec3::ZERO,
+            force_shaft_entity: None,
+            force_head_entity: None,
+            cached_entries: Vec::new(),
+            cached_bvh_ver: 0,
+            cached_meta_geom_ver: u64::MAX,
+            cached_meta_mesh_count: usize::MAX,
+            meta_refresh_countdown: 0,
+            last_frame_at: Instant::now(),
+            ema_frame_ms: 16.6,
+        }
+    }
+}
+
+fn build_aabb_wireframe_mesh(min_gz: Vec3, max_gz: Vec3) -> Mesh {
+    let pad = Vec3::splat(0.008);
+    let mn = min_gz - pad;
+    let mx = max_gz + pad;
+    let c = [
+        gz_to_bevy_dir(Vec3::new(mn.x, mn.y, mn.z)),
+        gz_to_bevy_dir(Vec3::new(mx.x, mn.y, mn.z)),
+        gz_to_bevy_dir(Vec3::new(mx.x, mx.y, mn.z)),
+        gz_to_bevy_dir(Vec3::new(mn.x, mx.y, mn.z)),
+        gz_to_bevy_dir(Vec3::new(mn.x, mn.y, mx.z)),
+        gz_to_bevy_dir(Vec3::new(mx.x, mn.y, mx.z)),
+        gz_to_bevy_dir(Vec3::new(mx.x, mx.y, mx.z)),
+        gz_to_bevy_dir(Vec3::new(mn.x, mx.y, mx.z)),
+    ];
+    let edges: [(usize, usize); 12] = [
+        (0, 1), (1, 2), (2, 3), (3, 0),
+        (4, 5), (5, 6), (6, 7), (7, 4),
+        (0, 4), (1, 5), (2, 6), (3, 7),
+    ];
+    // WebGPU requires `depthBias == 0` on LineList/LineStrip topologies; render the
+    // 12 wireframe edges as thin 4-sided TriangleList prisms so crisp X-ray depth_bias
+    // is 100% WebGPU-legal and clearly visible on HiDPI displays.
+    let diag = (mx - mn).length();
+    let half_w = (diag * 0.0045).clamp(0.004, 0.02);
+    let mut positions: Vec<[f32; 3]> = Vec::with_capacity(12 * 24);
+    let mut normals: Vec<[f32; 3]> = Vec::with_capacity(12 * 24);
+
+    for (ia, ib) in edges {
+        let a = c[ia];
+        let b = c[ib];
+        let d = b - a;
+        let len = d.length();
+        if len < 1e-6 {
+            continue;
+        }
+        let dir = d / len;
+        let ref_up = if dir.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
+        let u = dir.cross(ref_up).normalize() * half_w;
+        let v = dir.cross(u).normalize() * half_w;
+        // Extend ends slightly by half_w so corners join cleanly
+        let a0 = a - dir * half_w;
+        let b0 = b + dir * half_w;
+
+        let ring_a = [a0 - u - v, a0 + u - v, a0 + u + v, a0 - u + v];
+        let ring_b = [b0 - u - v, b0 + u - v, b0 + u + v, b0 - u + v];
+        let face_n = [
+            (-v).normalize_or(Vec3::Y),
+            u.normalize_or(Vec3::X),
+            v.normalize_or(Vec3::Y),
+            (-u).normalize_or(Vec3::X),
+        ];
+
+        for side in 0..4 {
+            let next = (side + 1) % 4;
+            let p0 = ring_a[side].to_array();
+            let p1 = ring_a[next].to_array();
+            let p2 = ring_b[next].to_array();
+            let p3 = ring_b[side].to_array();
+            let n = face_n[side].to_array();
+            positions.extend_from_slice(&[p0, p1, p2, p0, p2, p3]);
+            normals.extend_from_slice(&[n, n, n, n, n, n]);
+        }
+    }
+
+    if positions.is_empty() {
+        positions.extend_from_slice(&[[0.0, 0.0, 0.0]; 3]);
+        normals.extend_from_slice(&[[0.0, 1.0, 0.0]; 3]);
+    }
+    let mut mesh = Mesh::new(
+        PrimitiveTopology::TriangleList,
+        bevy::asset::RenderAssetUsages::default(),
+    );
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
+    mesh
+}
+
+fn spawn_web_viewport_camera_system(
+    mut commands: Commands,
+    orbit: Res<OrbitCameraState>,
+    startup_cfg: Res<WebStartupConfig>,
+    mut quality: ResMut<QualityState>,
+    mut images: ResMut<Assets<Image>>,
+    mut web_assets: ResMut<WebAssetQueue>,
+) {
+    // Provide immediate studio IBL on frame 1 so PBR surfaces look great even before any HDRI finishes fetching.
+    if quality.env_map_cubemap.is_none() && quality.env_map_override != EnvMapOverride::Disabled {
+        let studio = synthesize_studio_environment([0.4, 0.4, 0.4, 1.0], [0.2, 0.2, 0.2, 1.0], 128);
+        quality.env_map_cubemap = Some(images.add(studio));
+        quality.env_map_is_default = true;
+        quality.env_map_dirty = true;
+    }
+
+    let env_url = startup_cfg.env_map_url.trim();
+    if !env_url.is_empty()
+        && !env_url.eq_ignore_ascii_case("none")
+        && !env_url.eq_ignore_ascii_case("off")
+    {
+        quality.env_map_override = EnvMapOverride::Path(env_url.to_string());
+        web_assets.request_hdr_bytes(env_url, true);
+    } else if env_url.eq_ignore_ascii_case("none") || env_url.eq_ignore_ascii_case("off") {
+        quality.env_map_override = EnvMapOverride::Disabled;
+    }
+    quality.dirty = true;
+
+    let tf = orbit.compute_transform();
+    let aspect = 16.0f32 / 9.0f32;
+    let vfov = 2.0 * ((orbit.hfov_rad * 0.5).tan() / aspect).atan();
+
+    commands.spawn((
+        MainViewportCamera,
+        ShadowLodOrigin,
+        Camera3d::default(),
+        bevy::light::cluster::ClusterConfig::Single,
+        Camera {
+            order: 0,
+            is_active: true,
+            ..default()
+        },
+        Hdr,
+        Exposure {
+            ev100: quality.exposure_ev,
+        },
+        Tonemapping::AgX,
+        Msaa::Sample4,
+        Projection::Perspective(PerspectiveProjection {
+            fov: vfov.clamp(0.05, 3.0),
+            aspect_ratio: aspect,
+            near: 0.05,
+            far: 1000.0,
+            ..default()
+        }),
+        tf,
+        all_render_layers(),
+    ));
+}
+
+fn spawn_web_overlays_system(
+    mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut overlay: ResMut<WebOverlayState>,
+) {
+    let layers = all_render_layers();
+
+    // 1. Selection AABB wireframe (bright cyan X-ray thin TriangleList edge prisms)
+    let sel_mesh = meshes.add(build_aabb_wireframe_mesh(Vec3::ZERO, Vec3::ZERO));
+    let sel_mat = materials.add(StandardMaterial {
+        base_color: Color::srgba(0.22, 0.92, 1.0, 0.95),
+        emissive: LinearRgba::rgb(0.25, 0.95, 1.0),
+        unlit: true,
+        alpha_mode: AlphaMode::Blend,
+        depth_bias: 500_000.0,
+        double_sided: true,
+        cull_mode: None,
+        ..default()
+    });
+    let sel_ent = commands
+        .spawn((
+            Mesh3d(sel_mesh.clone()),
+            MeshMaterial3d(sel_mat),
+            Transform::IDENTITY,
+            Visibility::Hidden,
+            NotShadowCaster,
+            NotShadowReceiver,
+            layers.clone(),
+        ))
+        .id();
+    overlay.selection_entity = Some(sel_ent);
+    overlay.selection_mesh = Some(sel_mesh);
+
+    // 2. Translucent red X-ray force arrow (shaft cylinder + arrowhead cone)
+    let arrow_mat = materials.add(StandardMaterial {
+        base_color: Color::srgba(1.0, 0.14, 0.14, 0.65),
+        emissive: LinearRgba::rgb(0.95, 0.12, 0.12),
+        unlit: true,
+        alpha_mode: AlphaMode::Blend,
+        depth_bias: 500_000.0,
+        double_sided: true,
+        cull_mode: None,
+        ..default()
+    });
+    let shaft_mesh = meshes.add(Cylinder::new(1.0, 1.0));
+    let head_mesh = meshes.add(Cone::new(1.0, 1.0));
+    let shaft_ent = commands
+        .spawn((
+            Mesh3d(shaft_mesh),
+            MeshMaterial3d(arrow_mat.clone()),
+            Transform::IDENTITY,
+            Visibility::Hidden,
+            NotShadowCaster,
+            NotShadowReceiver,
+            layers.clone(),
+        ))
+        .id();
+    let head_ent = commands
+        .spawn((
+            Mesh3d(head_mesh),
+            MeshMaterial3d(arrow_mat),
+            Transform::IDENTITY,
+            Visibility::Hidden,
+            NotShadowCaster,
+            NotShadowReceiver,
+            layers,
+        ))
+        .id();
+    overlay.force_shaft_entity = Some(shaft_ent);
+    overlay.force_head_entity = Some(head_ent);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn web_bridge_input_system(
+    mut state: ResMut<V2ServerState>,
+    mut quality: ResMut<QualityState>,
+    mut gi: ResMut<GiBakeState>,
+    mut images: ResMut<Assets<Image>>,
+    mut orbit: ResMut<OrbitCameraState>,
+    mut overlay: ResMut<WebOverlayState>,
+    mut cam_q: Query<(&mut Transform, &mut Projection), With<MainViewportCamera>>,
+    win_q: Query<&Window, With<PrimaryWindow>>,
+) {
+    let cmds: Vec<WebCmd> = if let Ok(mut g) = bridge().lock() {
+        std::mem::take(&mut g.cmds)
+    } else {
+        Vec::new()
+    };
+
+    for cmd in cmds {
+        match cmd {
+            WebCmd::SetQualityTier(tier_str) => {
+                if let Some(tier) = QualityTier::parse(&tier_str) {
+                    let req = RendererSettingsRequest {
+                        op: RENDERER_OP_SET_TIER,
+                        quality_tier: tier.to_wire_code() as u8,
+                        ..Default::default()
+                    };
+                    let _ = state.apply_renderer_settings_req(&req, &mut quality, &mut gi, &mut images);
+                }
+            }
+            WebCmd::SetFeature { mask, values } => {
+                let req = RendererSettingsRequest {
+                    op: RENDERER_OP_SET_FEATURES,
+                    feature_mask: mask,
+                    feature_values: values,
+                    ..Default::default()
+                };
+                let _ = state.apply_renderer_settings_req(&req, &mut quality, &mut gi, &mut images);
+            }
+            WebCmd::SetExposureEv(ev) => {
+                let req = RendererSettingsRequest {
+                    op: RENDERER_OP_SET_FEATURES,
+                    has_exposure_ev: 1,
+                    exposure_ev: ev,
+                    ..Default::default()
+                };
+                let _ = state.apply_renderer_settings_req(&req, &mut quality, &mut gi, &mut images);
+            }
+            WebCmd::SetIblIntensity(lux) => {
+                let req = RendererSettingsRequest {
+                    op: RENDERER_OP_SET_FEATURES,
+                    has_ibl_intensity: 1,
+                    ibl_intensity: lux,
+                    ..Default::default()
+                };
+                let _ = state.apply_renderer_settings_req(&req, &mut quality, &mut gi, &mut images);
+            }
+            WebCmd::ResetDefaults => {
+                let req = RendererSettingsRequest {
+                    op: RENDERER_OP_RESET_DEFAULTS,
+                    ..Default::default()
+                };
+                let _ = state.apply_renderer_settings_req(&req, &mut quality, &mut gi, &mut images);
+            }
+            WebCmd::SetCameraPose { pos_gz, quat_gz } => {
+                orbit.set_from_gz_pose(pos_gz, quat_gz, None);
+            }
+            WebCmd::OrbitPanZoom { mode, dx, dy } => {
+                orbit.apply_orbit_pan_zoom(mode, dx, dy);
+            }
+            WebCmd::ResetCamera => {
+                orbit.reset();
+            }
+            WebCmd::SetSelectedEntity(ent_opt) => {
+                overlay.selected_entity_id = ent_opt;
+            }
+            WebCmd::SetForceArrow {
+                visible,
+                start_gz,
+                end_gz,
+            } => {
+                overlay.force_visible = visible;
+                overlay.force_start_gz = start_gz;
+                overlay.force_end_gz = end_gz;
+            }
+        }
+    }
+
+    // Apply OrbitCameraState + live canvas aspect ratio to the primary WebGPU camera
+    let (w, h) = win_q
+        .single()
+        .map(|win| (win.width().max(1.0), win.height().max(1.0)))
+        .unwrap_or((1280.0, 720.0));
+    let aspect = (w / h).max(0.05);
+    if let Ok((mut tf, mut proj)) = cam_q.single_mut() {
+        if orbit.dirty {
+            *tf = orbit.compute_transform();
+            orbit.dirty = false;
+        }
+        let vfov = (2.0 * ((orbit.hfov_rad * 0.5).tan() / aspect).atan()).clamp(0.05, 3.0);
+        if let Projection::Perspective(ref mut p) = *proj {
+            if (p.aspect_ratio - aspect).abs() > 1e-4 || (p.fov - vfov).abs() > 1e-4 {
+                p.aspect_ratio = aspect;
+                p.fov = vfov;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn web_bridge_publish_and_overlay_system(
+    mut state: ResMut<V2ServerState>,
+    sync: Res<SceneSyncState>,
+    quality: Res<QualityState>,
+    gi: Res<GiBakeState>,
+    orbit: Res<OrbitCameraState>,
+    mut overlay: ResMut<WebOverlayState>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    win_q: Query<&Window, With<PrimaryWindow>>,
+    cam_q: Query<&Transform, With<MainViewportCamera>>,
+    mesh_inst_q: Query<(
+        &GlobalTransform,
+        &Mesh3d,
+        Option<&V2VisualMeta>,
+        Option<&InheritedVisibility>,
+    )>,
+    mut overlay_xform_q: Query<
+        (&mut Transform, &mut Visibility),
+        Without<MainViewportCamera>,
+    >,
+) {
+    // 1. Frame timing EMA
+    let now = Instant::now();
+    let dt_ms = now.duration_since(overlay.last_frame_at).as_secs_f32() * 1000.0;
+    overlay.last_frame_at = now;
+    if dt_ms > 0.1 && dt_ms < 2000.0 {
+        overlay.ema_frame_ms = overlay.ema_frame_ms * 0.9 + dt_ms * 0.1;
+    }
+    let fps = if overlay.ema_frame_ms > 0.05 {
+        1000.0 / overlay.ema_frame_ms
+    } else {
+        60.0
+    };
+
+    let (width, height) = win_q
+        .single()
+        .map(|w| (w.physical_width().max(1), w.physical_height().max(1)))
+        .unwrap_or((1280, 720));
+
+    let cam_pose = cam_q
+        .single()
+        .map(bevy_camera_transform_to_gz_pose)
+        .unwrap_or_else(|_| bevy_camera_transform_to_gz_pose(&orbit.compute_transform()));
+    let cam_pose_json = format_camera_pose_json(&cam_pose, orbit.hfov_rad as f64, width, height);
+
+    // 2. Refresh SceneMeta + two-level SAH BVH when geometry changes or meshes finish streaming
+    let mesh_count = mesh_inst_q.iter().count();
+    let need_meta_refresh = overlay.cached_meta_geom_ver != sync.geometry_version
+        || overlay.cached_meta_mesh_count != mesh_count
+        || overlay.meta_refresh_countdown == 0;
+
+    let mut new_entities_json: Option<String> = None;
+    let mut new_bvh_arc: Option<Arc<V2BvhCache>> = None;
+    let mut new_visual_to_entity: Option<HashMap<u64, u64>> = None;
+
+    if need_meta_refresh {
+        let empty_deltas: HashMap<(String, u64), Mat4> = HashMap::new();
+        let meta_reply = state.build_scene_meta_reply(&meshes, &mesh_inst_q, &empty_deltas);
+        new_entities_json = Some(format_scene_entities_json(&meta_reply.entries));
+
+        let mut v2e = HashMap::with_capacity(meta_reply.entries.len());
+        for e in &meta_reply.entries {
+            if e.visual_id != 0 {
+                let eid = if e.entity_id != 0 {
+                    e.entity_id
+                } else {
+                    state.resolve_entity_id_for_visual(e.visual_id)
+                };
+                if eid != 0 {
+                    v2e.insert(e.visual_id, eid);
+                }
+            }
+        }
+        new_visual_to_entity = Some(v2e);
+        overlay.cached_entries = meta_reply.entries;
+
+        let snaps = collect_v2_mesh_snaps(&mesh_inst_q, &empty_deltas);
+        let (tlas_ver, maybe_bvh) =
+            state.rebuild_and_clone_bvh(sync.geometry_version, &meshes, &snaps);
+        if maybe_bvh.is_some() || overlay.cached_bvh_ver != tlas_ver {
+            overlay.cached_bvh_ver = tlas_ver;
+            new_bvh_arc = maybe_bvh.or_else(|| Some(state.bvh_snapshot()));
+        }
+        overlay.cached_meta_geom_ver = sync.geometry_version;
+        overlay.cached_meta_mesh_count = mesh_count;
+        overlay.meta_refresh_countdown = 15; // periodic refresh while async glTFs finish loading
+    } else {
+        overlay.meta_refresh_countdown = overlay.meta_refresh_countdown.saturating_sub(1);
+    }
+
+    // 3. Update Selection AABB Wireframe overlay
+    if let (Some(sel_ent), Some(sel_mesh_h)) = (overlay.selection_entity, overlay.selection_mesh.clone()) {
+        let mut bounds: Option<(Vec3, Vec3)> = None;
+        if let Some(sel_id) = overlay.selected_entity_id {
+            let mut mn = Vec3::splat(f32::INFINITY);
+            let mut mx = Vec3::splat(f32::NEG_INFINITY);
+            let mut found = false;
+            for e in &overlay.cached_entries {
+                if e.entity_id == sel_id || (sel_id != 0 && e.visual_id == sel_id) {
+                    let bmin = Vec3::new(e.aabb_min.x as f32, e.aabb_min.y as f32, e.aabb_min.z as f32);
+                    let bmax = Vec3::new(e.aabb_max.x as f32, e.aabb_max.y as f32, e.aabb_max.z as f32);
+                    if (bmax - bmin).length_squared() > 1e-8 && bmin.is_finite() && bmax.is_finite() {
+                        mn = mn.min(bmin);
+                        mx = mx.max(bmax);
+                        found = true;
+                    }
+                }
+            }
+            if found {
+                bounds = Some((mn, mx));
+            }
+        }
+        if let Some((bmin, bmax)) = bounds {
+            if let Some(mut mesh_asset) = meshes.get_mut(&sel_mesh_h) {
+                *mesh_asset = build_aabb_wireframe_mesh(bmin, bmax);
+            }
+            if let Ok((_, mut vis)) = overlay_xform_q.get_mut(sel_ent) {
+                *vis = Visibility::Visible;
+            }
+        } else if let Ok((_, mut vis)) = overlay_xform_q.get_mut(sel_ent) {
+            *vis = Visibility::Hidden;
+        }
+    }
+
+    // 4. Update Translucent Red X-Ray Force Arrow overlay
+    if let (Some(shaft_ent), Some(head_ent)) = (overlay.force_shaft_entity, overlay.force_head_entity) {
+        let start_b = gz_to_bevy_dir(overlay.force_start_gz);
+        let end_b = gz_to_bevy_dir(overlay.force_end_gz);
+        let delta = end_b - start_b;
+        let len = delta.length();
+        if overlay.force_visible && len > 1e-4 && len.is_finite() {
+            let dir = delta / len;
+            let rot = Quat::from_rotation_arc(Vec3::Y, dir);
+            let head_len = (len * 0.25).clamp(0.06, 0.35).min(len * 0.6);
+            let shaft_len = (len - head_len).max(0.001);
+            let shaft_r = (len * 0.024).clamp(0.012, 0.05);
+            let head_r = shaft_r * 2.4;
+
+            if let Ok((mut stf, mut svis)) = overlay_xform_q.get_mut(shaft_ent) {
+                stf.translation = start_b + dir * (shaft_len * 0.5);
+                stf.rotation = rot;
+                stf.scale = Vec3::new(shaft_r, shaft_len, shaft_r);
+                *svis = Visibility::Visible;
+            }
+            if let Ok((mut htf, mut hvis)) = overlay_xform_q.get_mut(head_ent) {
+                htf.translation = start_b + dir * (shaft_len + head_len * 0.5);
+                htf.rotation = rot;
+                htf.scale = Vec3::new(head_r, head_len, head_r);
+                *hvis = Visibility::Visible;
+            }
+        } else {
+            if let Ok((_, mut svis)) = overlay_xform_q.get_mut(shaft_ent) {
+                *svis = Visibility::Hidden;
+            }
+            if let Ok((_, mut hvis)) = overlay_xform_q.get_mut(head_ent) {
+                *hvis = Visibility::Hidden;
+            }
+        }
+    }
+
+    // 5. Publish JSON snapshots + pick state for synchronous JS getters
+    let settings = state.snapshot_renderer_settings(&quality, &gi);
+    let env_url = quality
+        .env_map_path
+        .as_deref()
+        .filter(|p| !p.starts_with("__default_studio__"))
+        .unwrap_or("");
+    let settings_json = format!(
+        "{{\"backend\":{},\"tier\":{},\"tier_code\":{},\"feature_flags\":{},\"supported_features\":{},\"exposure_ev\":{:.3},\"ibl_intensity\":{:.1},\"env_map_url\":{},\"gi_enabled\":{}}}",
+        json_escape(&settings.backend_name),
+        json_escape(quality.tier.name()),
+        settings.quality_tier,
+        settings.enabled_features,
+        settings.supported_features,
+        clean_f32(settings.exposure_ev),
+        clean_f32(settings.ibl_intensity),
+        json_escape(env_url),
+        gi.enabled,
+    );
+
+    let (node_count, light_count, ws_connected, deltas_received) = state.stats_counts();
+    let visual_count = overlay
+        .cached_entries
+        .iter()
+        .filter(|e| e.is_visual)
+        .count();
+    let stats_json = format!(
+        "{{\"fps\":{:.1},\"frame_ms\":{:.2},\"visual_count\":{},\"mesh_count\":{},\"light_count\":{},\"node_count\":{},\"ws_connected\":{},\"backend\":{},\"tier\":{},\"width\":{},\"height\":{},\"deltas_received\":{}}}",
+        clean_f32(fps),
+        clean_f32(overlay.ema_frame_ms),
+        visual_count,
+        mesh_count,
+        light_count,
+        node_count,
+        ws_connected,
+        json_escape(&settings.backend_name),
+        json_escape(quality.tier.name()),
+        width,
+        height,
+        deltas_received,
+    );
+
+    if let Ok(mut g) = bridge().lock() {
+        g.settings_json = settings_json;
+        g.stats_json = stats_json;
+        g.camera_pose_json = cam_pose_json;
+        g.pick.cam_pose = cam_pose;
+        g.pick.hfov_rad = orbit.hfov_rad as f64;
+        g.pick.width = width;
+        g.pick.height = height;
+        if let Some(ej) = new_entities_json {
+            g.entities_json = ej;
+            g.pick.entries = overlay.cached_entries.clone();
+        }
+        if let Some(v2e) = new_visual_to_entity {
+            g.pick.visual_to_entity = v2e;
+        }
+        if let Some(bvh_arc) = new_bvh_arc {
+            g.pick.bvh = bvh_arc;
+        }
+    }
+}
+
+// ============================================================================
+// Exported #[wasm_bindgen] Public API (18 functions matching #174 contract)
+// ============================================================================
+
+#[wasm_bindgen]
+pub fn start_bevy_v2(
+    canvas_selector: &str,
+    ws_url: &str,
+    asset_base_url: &str,
+    env_map_url: &str,
+    quality_str: &str,
+) {
+    console_error_panic_hook::set_once();
+
+    if APP_STARTED.set(()).is_err() {
+        warn!("[bevy-v2-web] start_bevy_v2 called more than once; ignoring duplicate start");
+        return;
+    }
+
+    let initial_tier = QualityTier::parse(quality_str).unwrap_or(QualityTier::High);
+    let mut quality = QualityState::default();
+    quality.tier = initial_tier;
+    quality.flags = initial_tier.default_flags();
+    quality.world_has_sky = !env_map_url.trim().is_empty()
+        && !env_map_url.trim().eq_ignore_ascii_case("none")
+        && !env_map_url.trim().eq_ignore_ascii_case("off");
+
+    let aniso = initial_tier.anisotropy();
+    let mut default_sampler = ImageSamplerDescriptor::linear();
+    default_sampler.set_anisotropic_filter(aniso);
+
+    let v2_cfg = V2ServerConfig {
+        session: "web".to_string(),
+        endpoint: ws_url.to_string(),
+        width: 1280,
+        height: 720,
+        target_fps: 60.0,
+        client_timeout_sec: 0.0,
+        enable_default_viewport: false,
+        screenshot_out: None,
+        screenshot_after_frames: 0,
+        exit_after_screenshot: false,
+        camera_pose_override: None,
+        camera_hfov: 1.0472,
+        max_frames: 0,
+        verbose: false,
+        rect_lights: Vec::new(),
+    };
+
+    let canvas = if canvas_selector.trim().is_empty() {
+        "#bevy-canvas".to_string()
+    } else {
+        canvas_selector.trim().to_string()
+    };
+
+    let default_plugins = DefaultPlugins
+        .set(LogPlugin {
+            filter: "info,bevy_gltf::loader=warn,wgpu=warn".into(),
+            ..default()
+        })
+        .set(WebAssetPlugin {
+            silence_startup_warning: true,
+        })
+        .set(AssetPlugin {
+            meta_check: AssetMetaCheck::Never,
+            ..default()
+        })
+        .set(ImagePlugin {
+            default_sampler: default_sampler.clone(),
+        })
+        .set(GltfPlugin {
+            default_sampler,
+            ..default()
+        })
+        .set(WindowPlugin {
+            primary_window: Some(Window {
+                title: "Gazebo Bevy WebGPU".to_string(),
+                canvas: Some(canvas),
+                fit_canvas_to_parent: true,
+                prevent_default_event_handling: false,
+                ..default()
+            }),
+            ..default()
+        })
+        .set(PbrPlugin {
+            add_default_deferred_lighting_plugin: false,
+            use_gpu_instance_buffer_builder: false,
+            ..default()
+        });
+
+    let mut app = App::new();
+    app.add_plugins(default_plugins)
+        .add_plugins(EnvMapOneShotPlugin)
+        .add_plugins(RemoteV2Plugin { config: v2_cfg })
+        .insert_resource(WebStartupConfig {
+            env_map_url: env_map_url.to_string(),
+        })
+        .insert_resource(WebAssetQueue::new(asset_base_url.to_string()))
+        .insert_resource(WebOverlayState::default())
+        .insert_resource(OrbitCameraState::default())
+        .insert_resource(ViewportEnabled(true))
+        .insert_resource(DirectionalLightShadowMap {
+            size: initial_tier.dir_shadow_map_size(),
+        })
+        .insert_resource(PointLightShadowMap {
+            size: initial_tier.local_shadow_map_size(),
+        })
+        .insert_resource(MipmapConfig { anisotropy: aniso })
+        .insert_resource(quality)
+        .insert_resource(GiBakeState::new(false))
+        .insert_resource(SunShadowSettings::default())
+        .insert_resource(SceneSyncState::default())
+        .add_systems(
+            Startup,
+            (
+                spawn_world_root_system,
+                spawn_web_viewport_camera_system,
+                spawn_web_overlays_system,
+            )
+                .chain(),
+        )
+        .add_systems(
+            Update,
+            (
+                web_bridge_input_system.before(crate::remote_v2::v2_server_update_system),
+                (apply_quality_settings_system, sun_shadow_system)
+                    .chain()
+                    .after(crate::remote_v2::drain_web_assets_system)
+                    .before(crate::remote_v2::sync_v2_visual_overrides_system),
+            ),
+        )
+        .add_systems(
+            PostUpdate,
+            (
+                web_bridge_publish_and_overlay_system.after(TransformSystems::Propagate),
+                mipmap::generate_texture_mipmaps_system.after(AssetEventSystems),
+            ),
+        );
+
+    app.run();
+}
+
+#[wasm_bindgen]
+pub fn set_quality_tier(tier: &str) {
+    push_cmd(WebCmd::SetQualityTier(tier.to_string()));
+}
+
+#[wasm_bindgen]
+pub fn set_feature(mask: u32, values: u32) {
+    push_cmd(WebCmd::SetFeature { mask, values });
+}
+
+#[wasm_bindgen]
+pub fn set_exposure_ev(ev: f32) {
+    push_cmd(WebCmd::SetExposureEv(ev));
+}
+
+#[wasm_bindgen]
+pub fn set_ibl_intensity(lux: f32) {
+    push_cmd(WebCmd::SetIblIntensity(lux));
+}
+
+#[wasm_bindgen]
+pub fn reset_defaults() {
+    push_cmd(WebCmd::ResetDefaults);
+}
+
+#[wasm_bindgen]
+pub fn set_camera_pose(px: f32, py: f32, pz: f32, qx: f32, qy: f32, qz: f32, qw: f32) {
+    push_cmd(WebCmd::SetCameraPose {
+        pos_gz: Vec3::new(px, py, pz),
+        quat_gz: Quat::from_xyzw(qx, qy, qz, qw).normalize(),
+    });
+}
+
+#[wasm_bindgen]
+pub fn orbit_pan_zoom(mode: u32, dx: f32, dy: f32) {
+    push_cmd(WebCmd::OrbitPanZoom { mode, dx, dy });
+}
+
+#[wasm_bindgen]
+pub fn reset_camera() {
+    push_cmd(WebCmd::ResetCamera);
+}
+
+#[wasm_bindgen]
+pub fn set_selected_entity(entity_id: f64) {
+    if entity_id.is_finite() && entity_id > 0.0 {
+        push_cmd(WebCmd::SetSelectedEntity(Some(entity_id as u64)));
+    } else {
+        push_cmd(WebCmd::SetSelectedEntity(None));
+    }
+}
+
+#[wasm_bindgen]
+pub fn clear_selection() {
+    push_cmd(WebCmd::SetSelectedEntity(None));
+}
+
+#[wasm_bindgen]
+pub fn set_force_arrow(
+    visible: bool,
+    sx: f32,
+    sy: f32,
+    sz: f32,
+    ex: f32,
+    ey: f32,
+    ez: f32,
+) {
+    push_cmd(WebCmd::SetForceArrow {
+        visible,
+        start_gz: Vec3::new(sx, sy, sz),
+        end_gz: Vec3::new(ex, ey, ez),
+    });
+}
+
+#[wasm_bindgen]
+pub fn ray_pick(u: f32, v: f32) -> String {
+    let snap = match bridge().lock() {
+        Ok(g) => g.pick.clone(),
+        Err(_) => return format_ray_pick_json(None),
+    };
+    let (origin_gz, dir_gz) = camera_uv_to_gz_ray(
+        &snap.cam_pose,
+        snap.hfov_rad,
+        snap.width,
+        snap.height,
+        u.clamp(0.0, 1.0),
+        v.clamp(0.0, 1.0),
+        false,
+    );
+
+    // Pick selectable world geometry (exclude GUI-only bit 0 overlays)
+    const SELECTABLE_MASK: u32 = 0xFFFF_FFFE;
+    let mut best = snap.bvh.raycast_pick_gz(origin_gz, dir_gz, SELECTABLE_MASK);
+
+    // Fallback to AABB test against SceneMeta entries if BVH missed (e.g. mesh still streaming)
+    if best.is_none() {
+        let inv_dir = Vec3::new(
+            if dir_gz.x.abs() < 1e-12 { 1e12 } else { 1.0 / dir_gz.x },
+            if dir_gz.y.abs() < 1e-12 { 1e12 } else { 1.0 / dir_gz.y },
+            if dir_gz.z.abs() < 1e-12 { 1e12 } else { 1.0 / dir_gz.z },
+        );
+        let mut best_t = f32::INFINITY;
+        for e in &snap.entries {
+            if !e.is_visual || e.is_light {
+                continue;
+            }
+            let bmin = Vec3::new(e.aabb_min.x as f32, e.aabb_min.y as f32, e.aabb_min.z as f32);
+            let bmax = Vec3::new(e.aabb_max.x as f32, e.aabb_max.y as f32, e.aabb_max.z as f32);
+            if (bmax - bmin).length_squared() < 1e-8 {
+                continue;
+            }
+            let t = cpu_hit_aabb(origin_gz, inv_dir, bmin, bmax, best_t);
+            if t < best_t {
+                best_t = t;
+                let hp = origin_gz + dir_gz * t;
+                let n = (-dir_gz).normalize_or(Vec3::Z);
+                best = Some(RayPickReply {
+                    hit: 1,
+                    entity_id: e.entity_id,
+                    visual_id: e.visual_id,
+                    hit_pos: [hp.x as f64, hp.y as f64, hp.z as f64],
+                    hit_normal: [n.x as f64, n.y as f64, n.z as f64],
+                    distance: t as f64,
+                    visual_name: e.name.clone(),
+                });
+            }
+        }
+    }
+
+    if let Some(ref mut rep) = best {
+        if rep.entity_id == 0 && rep.visual_id != 0 {
+            if let Some(&eid) = snap.visual_to_entity.get(&rep.visual_id) {
+                rep.entity_id = eid;
+            }
+        }
+    }
+
+    format_ray_pick_json(best.as_ref())
+}
+
+#[wasm_bindgen]
+pub fn get_camera_pose_json() -> String {
+    bridge()
+        .lock()
+        .map(|g| g.camera_pose_json.clone())
+        .unwrap_or_else(|_| "{}".to_string())
+}
+
+#[wasm_bindgen]
+pub fn unproject_drag_point(u: f32, v: f32, ax: f32, ay: f32, az: f32) -> String {
+    let snap = match bridge().lock() {
+        Ok(g) => g.pick.clone(),
+        Err(_) => {
+            return format!(
+                "{{\"ok\":false,\"pos\":[{:.6},{:.6},{:.6}]}}",
+                clean_f32(ax),
+                clean_f32(ay),
+                clean_f32(az)
+            );
+        }
+    };
+    let (origin_gz, dir_gz) = camera_uv_to_gz_ray(
+        &snap.cam_pose,
+        snap.hfov_rad,
+        snap.width,
+        snap.height,
+        u.clamp(0.0, 1.0),
+        v.clamp(0.0, 1.0),
+        false,
+    );
+    let (_, cam_q_gz) = pose3d_to_gz_pos_rot(&snap.cam_pose);
+    let plane_n = (cam_q_gz * Vec3::X).normalize_or(Vec3::X);
+    let anchor = Vec3::new(ax, ay, az);
+    let denom = dir_gz.dot(plane_n);
+    if denom.abs() < 1e-6 {
+        return format!(
+            "{{\"ok\":false,\"pos\":[{:.6},{:.6},{:.6}]}}",
+            clean_f32(ax),
+            clean_f32(ay),
+            clean_f32(az)
+        );
+    }
+    let t = (anchor - origin_gz).dot(plane_n) / denom;
+    if !t.is_finite() || t <= 0.0 || t > 10_000.0 {
+        return format!(
+            "{{\"ok\":false,\"pos\":[{:.6},{:.6},{:.6}]}}",
+            clean_f32(ax),
+            clean_f32(ay),
+            clean_f32(az)
+        );
+    }
+    let p = origin_gz + dir_gz * t;
+    format!(
+        "{{\"ok\":true,\"pos\":[{:.6},{:.6},{:.6}]}}",
+        clean_f32(p.x),
+        clean_f32(p.y),
+        clean_f32(p.z)
+    )
+}
+
+#[wasm_bindgen]
+pub fn get_renderer_settings_json() -> String {
+    bridge()
+        .lock()
+        .map(|g| g.settings_json.clone())
+        .unwrap_or_else(|_| "{}".to_string())
+}
+
+#[wasm_bindgen]
+pub fn get_live_stats_json() -> String {
+    bridge()
+        .lock()
+        .map(|g| g.stats_json.clone())
+        .unwrap_or_else(|_| "{}".to_string())
+}
+
+#[wasm_bindgen]
+pub fn get_scene_entities_json() -> String {
+    bridge()
+        .lock()
+        .map(|g| g.entities_json.clone())
+        .unwrap_or_else(|_| "[]".to_string())
+}

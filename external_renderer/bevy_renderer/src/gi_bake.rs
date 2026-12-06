@@ -1,3 +1,5 @@
+#![cfg_attr(target_arch = "wasm32", allow(dead_code))]
+
 //! Baked diffuse global illumination.
 //!
 //! Image-based lighting has no visibility term: it lights the inside of a
@@ -21,7 +23,8 @@ use std::collections::HashMap;
 use std::f32::consts::PI;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
-use std::time::Instant;
+
+use bevy::platform::time::Instant;
 
 use bevy::asset::RenderAssetUsages;
 use bevy::light::{
@@ -32,7 +35,10 @@ use bevy::mesh::{Indices, PrimitiveTopology, VertexAttributeValues};
 use bevy::pbr::ScreenSpaceAmbientOcclusion;
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+#[cfg(not(target_arch = "wasm32"))]
 use crossbeam_channel::{Receiver, bounded};
+#[cfg(target_arch = "wasm32")]
+use crossbeam_channel::Receiver;
 
 use crate::env_map::{
     SkyEquirect, bevy_to_gz_dir, cube_face_dir, cubemap_image_from_rgba16f, f32_to_f16_bits,
@@ -622,6 +628,7 @@ struct Baker {
 }
 
 /// Run `f(i)` for `i in 0..n` across worker threads, preserving order.
+#[cfg(not(target_arch = "wasm32"))]
 fn parallel_map<T: Send, F: Fn(usize) -> T + Sync>(n: usize, f: F) -> Vec<T> {
     let threads = std::thread::available_parallelism()
         .map(|v| v.get().saturating_sub(2))
@@ -640,6 +647,11 @@ fn parallel_map<T: Send, F: Fn(usize) -> T + Sync>(n: usize, f: F) -> Vec<T> {
         }
     });
     out.into_iter().flatten().collect()
+}
+
+#[cfg(target_arch = "wasm32")]
+fn parallel_map<T: Send, F: Fn(usize) -> T + Sync>(n: usize, f: F) -> Vec<T> {
+    (0..n).map(f).collect()
 }
 
 impl Baker {
@@ -1617,7 +1629,8 @@ pub fn gi_bake_system(
         changes.removed_spots.clear();
     }
 
-    let active = gi.enabled
+    let active = !cfg!(target_arch = "wasm32")
+        && gi.enabled
         && (quality.flags & QUALITY_IBL) != 0
         && quality.env_map_cubemap.is_some()
         && !quality.env_map_is_default
@@ -1883,11 +1896,19 @@ pub fn gi_bake_system(
         room_min: bmin + VOLUME_PADDING,
         room_max: bmax - VOLUME_PADDING,
     };
-    let (tx, rx) = bounded(1);
-    gi.running = Some(rx);
-    std::thread::spawn(move || {
-        let _ = tx.send(run_bake(input));
-    });
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let (tx, rx) = bounded(1);
+        gi.running = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(run_bake(input));
+        });
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = input;
+        gi.baked_signature = Some(signature);
+    }
 }
 
 #[cfg(test)]

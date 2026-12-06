@@ -1,19 +1,17 @@
-mod camera_control;
-mod env_map;
-mod gi_bake;
-mod mipmap;
-mod protocol;
-mod protocol_v2;
-mod quality;
-mod remote_v2;
-mod scene_sync;
-mod sensor_ring;
-mod sensors;
-mod shm_ring;
-mod sun_shadows;
-mod swapchain;
-mod tonemap_lut;
-mod zenoh_ffi;
+#[cfg(target_arch = "wasm32")]
+fn main() {}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn main() {
+    native_main::run_native_main();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+mod native_main {
+use gz_bevy_renderer::{
+    camera_control, gi_bake, mipmap, protocol, quality, remote_v2, scene_sync, sensors,
+    sun_shadows, swapchain, tonemap_lut, zenoh_ffi,
+};
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -712,7 +710,7 @@ fn run_protocol_v2(args: CliArgs) {
     app.run();
 }
 
-fn main() {
+pub fn run_native_main() {
     let args = parse_args();
     if args.protocol.eq_ignore_ascii_case("v2") || args.protocol == "2" {
         run_protocol_v2(args);
@@ -922,4 +920,5 @@ fn main() {
     // Keep ZenohSession alive for the full duration of the app
     let _keep_session = z_sess;
     app.run();
+}
 }

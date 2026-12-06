@@ -98,16 +98,37 @@ impl QualityTier {
     }
 
     pub fn default_flags(self) -> u32 {
-        match self {
-            Self::Low => QUALITY_IBL | QUALITY_AGX,
-            Self::Medium => QUALITY_IBL | QUALITY_AGX | QUALITY_SHADOWS,
-            Self::High => QUALITY_IBL | QUALITY_AGX | QUALITY_SHADOWS | QUALITY_SSAO,
-            Self::Ultra => QUALITY_IBL | QUALITY_AGX | QUALITY_SHADOWS | QUALITY_SSAO,
+        #[cfg(target_arch = "wasm32")]
+        {
+            match self {
+                Self::Low => QUALITY_IBL | QUALITY_AGX,
+                Self::Medium => QUALITY_IBL | QUALITY_AGX | QUALITY_SHADOWS,
+                Self::High | Self::Ultra => {
+                    QUALITY_IBL | QUALITY_AGX | QUALITY_SHADOWS | QUALITY_MSAA
+                }
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            match self {
+                Self::Low => QUALITY_IBL | QUALITY_AGX,
+                Self::Medium => QUALITY_IBL | QUALITY_AGX | QUALITY_SHADOWS,
+                Self::High => QUALITY_IBL | QUALITY_AGX | QUALITY_SHADOWS | QUALITY_SSAO,
+                Self::Ultra => QUALITY_IBL | QUALITY_AGX | QUALITY_SHADOWS | QUALITY_SSAO,
+            }
         }
     }
 
     pub fn default_gi(self) -> bool {
-        matches!(self, Self::High | Self::Ultra)
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = self;
+            false
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            matches!(self, Self::High | Self::Ultra)
+        }
     }
 
     pub fn dir_shadow_map_size(self) -> usize {
@@ -311,7 +332,7 @@ pub fn apply_quality_settings_system(
     let viewport_active = vp_enabled.map(|v| v.0).unwrap_or(true);
     let flags = quality.flags;
     let use_ibl = (flags & QUALITY_IBL) != 0;
-    let use_ssao = (flags & QUALITY_SSAO) != 0;
+    let use_ssao = cfg!(not(target_arch = "wasm32")) && (flags & QUALITY_SSAO) != 0;
     let use_bloom = (flags & QUALITY_BLOOM) != 0;
     let use_agx = (flags & QUALITY_AGX) != 0;
     let use_shadows = (flags & QUALITY_SHADOWS) != 0;
@@ -602,13 +623,19 @@ pub fn apply_quality_settings_system(
         let on = use_shadows && meta.cast_shadows && allowed_local.contains(&ent);
         l.shadow_maps_enabled = on;
         l.contact_shadows_enabled = false;
-        l.soft_shadows_enabled = on && use_pcss;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            l.soft_shadows_enabled = on && use_pcss;
+        }
     }
     for (ent, mut l, _, meta) in &mut spot_lights {
         let on = use_shadows && meta.cast_shadows && allowed_local.contains(&ent);
         l.shadow_maps_enabled = on;
         l.contact_shadows_enabled = false;
-        l.soft_shadows_enabled = on && use_pcss;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            l.soft_shadows_enabled = on && use_pcss;
+        }
     }
 
     info!(

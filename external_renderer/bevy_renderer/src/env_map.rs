@@ -388,10 +388,31 @@ fn downsample_equirect(pixels: &[f32], w: usize, h: usize, out_w: usize, out_h: 
     }
 }
 
-/// Load a Radiance `.hdr` equirectangular environment map (Gazebo's Z-up
+/// Load a Radiance `.hdr` equirectangular environment map from in-memory bytes
+/// (Gazebo's Z-up convention), split off any sun, and resample it into power-of-two
+/// `Rgba16Float` cubemaps ready for Bevy's GPU-filtered
+/// `GeneratedEnvironmentMapLight` and `Skybox`.
+pub fn load_environment_from_bytes(
+    label: &str,
+    bytes: &[u8],
+    face_size: u32,
+) -> Option<LoadedEnvironment> {
+    let face_size = face_size.next_power_of_two().clamp(64, 512);
+    let dyn_img = match image::load_from_memory(bytes) {
+        Ok(im) => im,
+        Err(err) => {
+            warn!("Failed to decode environment map '{label}': {err}");
+            return None;
+        }
+    };
+    build_loaded_environment(label, dyn_img, face_size)
+}
+
+/// Load a Radiance `.hdr` equirectangular environment map from disk (Gazebo's Z-up
 /// convention), split off any sun, and resample it into power-of-two
 /// `Rgba16Float` cubemaps ready for Bevy's GPU-filtered
 /// `GeneratedEnvironmentMapLight` and `Skybox`.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn load_environment(path: &str, face_size: u32) -> Option<LoadedEnvironment> {
     let face_size = face_size.next_power_of_two().clamp(64, 512);
     let dyn_img = match image::open(path) {
@@ -401,6 +422,20 @@ pub fn load_environment(path: &str, face_size: u32) -> Option<LoadedEnvironment>
             return None;
         }
     };
+    build_loaded_environment(path, dyn_img, face_size)
+}
+
+#[cfg(target_arch = "wasm32")]
+#[allow(dead_code)]
+pub fn load_environment(_path: &str, _face_size: u32) -> Option<LoadedEnvironment> {
+    None
+}
+
+fn build_loaded_environment(
+    path: &str,
+    dyn_img: image::DynamicImage,
+    face_size: u32,
+) -> Option<LoadedEnvironment> {
     let rgb = dyn_img.into_rgb32f();
     let w = rgb.width() as usize;
     let h = rgb.height() as usize;
