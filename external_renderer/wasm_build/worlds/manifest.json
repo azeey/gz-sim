@@ -1,0 +1,32 @@
+{
+  "worlds": [
+    {
+      "id": "shapes",
+      "label": "Shapes (MuJoCo Physics)",
+      "worldName": "shapes",
+      "sdfUrl": "/worlds/shapes.sdf",
+      "cameraPose": "5.0 -5.0 3.0 0.0 0.42 2.356",
+      "hasSensors": false,
+      "hasDiffDrive": false
+    },
+    {
+      "id": "damaged_helmet",
+      "label": "Damaged Helmet (PBR + HDRI)",
+      "worldName": "damaged_helmet",
+      "sdfUrl": "/worlds/damaged_helmet.sdf",
+      "envMapUrl": "/assets/resolve?uri=brown_photostudio_02_2k.hdr",
+      "cameraPose": "0 -3.2 0.15 0 0.05 1.5708",
+      "hasSensors": false,
+      "hasDiffDrive": false
+    },
+    {
+      "id": "mobile_robot",
+      "label": "Mobile Robot (RGB-D + 3D Lidar)",
+      "worldName": "mobile_robot_sensors",
+      "sdfUrl": "/worlds/mobile_robot_sensors.sdf",
+      "cameraPose": "5.5 -5.5 3.8 0.0 0.48 2.356",
+      "hasSensors": true,
+      "hasDiffDrive": true
+    }
+  ]
+}

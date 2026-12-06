@@ -1,0 +1,899 @@
+#!/usr/bin/env node
+/**
+ * Phase W3 Automated Worker Smoke Test:
+ * Spawns a real Node.js `worker_threads.Worker` hosting our Emscripten
+ * `dist/gz_sim_worker.{js,wasm}` (real MuJoCo 3.11.0 + real gz-physics-mujoco
+ * + real sdformat + real gz-rendering-remote SAB rings + MessagePort shim),
+ * paired concurrently with a main-thread mock Bevy renderer communicating ONLY
+ * via standalone `sab_control` (16 MiB) + `sab_sensor_pool` (64 MiB) + `MessagePort`.
+ *
+ * Verifies:
+ *  1. `shapes.sdf`: Handshake + GZR2 SceneDeltaBatch + MuJoCo gravity dropping
+ *     sphere to z ~= 0.50m + >100% RTF benchmark + EntityWrench moving dynamic
+ *     box along +X + Pause/Step/Reset over MessagePort.
+ *  2. `damaged_helmet.sdf`: Hot world switch emitting MeshUri (`DamagedHelmet.glb`)
+ *     GZR2 SceneDeltaBatch.
+ *  3. `mobile_robot_sensors.sdf`: Articulated DiffDrive `/cmd_vel` driving robot
+ *     forward + SensorBatchTrigger over `sab_control` -> concurrent mock Bevy
+ *     writing RGB (320x240 RGBA), Depth (320x240 f32), and 3D Lidar (640x16
+ *     PF_FLOAT32_RGB) into `sab_sensor_pool` 4-slot Dekker rings (`BufferKind=5`)
+ *     -> Worker `Atomics.wait()` waking, pinning & reading exact sensor frames
+ *     with 0 leaked pins, and publishing all 3 streams over `MessagePort`.
+ */
+
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { Worker, MessageChannel } from "node:worker_threads";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const WASM_BUILD_DIR = path.resolve(__dirname, "..");
+const DIST_JS = path.join(WASM_BUILD_DIR, "dist/gz_sim_worker.js");
+const WORLDS_DIR = path.join(WASM_BUILD_DIR, "worlds");
+
+// Constants matching locked #204 / #206 contract
+const SAB_MAGIC = 0x475a5342; // "GZSB"
+const GZR2_MAGIC = 0x475a5232; // "GZR2"
+const WRAP_SENTINEL = 0xffffffff;
+const BUFFER_KIND_SAB = 5;
+const PF_FLOAT32_R = 8;
+const PF_FLOAT32_RGB = 10;
+const PF_R8G8B8A8 = 12;
+
+const IDX_S2R_WRITE = 16;  // byte 64
+const IDX_S2R_READ = 32;   // byte 128
+const IDX_S2R_SEQ = 33;    // byte 132
+const IDX_R2S_WRITE = 48;  // byte 192
+const IDX_R2S_READ = 64;   // byte 256
+const IDX_R2S_SEQ = 65;    // byte 260
+
+function align4(n) {
+  return (n + 3) & ~3;
+}
+function align64(n) {
+  return (n + 63) & ~63;
+}
+function align256(n) {
+  return (n + 255) & ~255;
+}
+
+function createSabControl(bytes = 16 * 1024 * 1024) {
+  const sab = new SharedArrayBuffer(bytes);
+  const u32 = new Uint32Array(sab);
+  const half = (bytes >>> 1) & ~3;
+  u32[0] = SAB_MAGIC;
+  u32[1] = 1; // version
+  u32[2] = 512; // sim_to_ren_off
+  u32[3] = half - 512; // sim_to_ren_cap
+  u32[4] = half; // ren_to_sim_off
+  u32[5] = (bytes & ~3) - half; // ren_to_sim_cap
+  u32[6] = 0; // flags
+  u32[7] = 0; // reserved
+  return sab;
+}
+
+function popSimToRen(sab) {
+  const u32 = new Uint32Array(sab);
+  const i32 = new Int32Array(sab);
+  const u8 = new Uint8Array(sab);
+  const off = u32[2];
+  const cap = u32[3];
+  const wh = Atomics.load(i32, IDX_S2R_WRITE) >>> 0;
+  let rt = Atomics.load(i32, IDX_S2R_READ) >>> 0;
+  if (rt === wh) return null;
+  if (cap - rt < 4) rt = 0;
+  const dv = new DataView(sab);
+  let recLen = dv.getUint32(off + rt, true);
+  if (recLen === WRAP_SENTINEL) {
+    rt = 0;
+    if (rt === wh) return null;
+    recLen = dv.getUint32(off + rt, true);
+  }
+  const frame = new Uint8Array(recLen);
+  frame.set(u8.subarray(off + rt + 4, off + rt + 4 + recLen));
+  let nextRt = rt + align4(4 + recLen);
+  if (nextRt >= cap) nextRt = 0;
+  Atomics.store(i32, IDX_S2R_READ, nextRt | 0);
+  Atomics.notify(i32, IDX_S2R_READ, 1);
+
+  return {
+    msgType: frame[0],
+    rpcKind: frame[1],
+    reqId: new DataView(frame.buffer).getUint32(2, true),
+    payload: frame.subarray(6),
+  };
+}
+
+function pushRenToSim(sab, msgType, rpcKind, reqId, payload) {
+  const u32 = new Uint32Array(sab);
+  const i32 = new Int32Array(sab);
+  const u8 = new Uint8Array(sab);
+  const dv = new DataView(sab);
+  const off = u32[4];
+  const cap = u32[5];
+  const recLen = 6 + payload.byteLength;
+  const need = align4(4 + recLen);
+
+  let wh = Atomics.load(i32, IDX_R2S_WRITE) >>> 0;
+  const rt = Atomics.load(i32, IDX_R2S_READ) >>> 0;
+  if (wh + need > cap) {
+    if (cap - wh >= 4) dv.setUint32(off + wh, WRAP_SENTINEL, true);
+    wh = 0;
+  }
+  if (wh < rt && rt - wh <= need) {
+    throw new Error("ren_to_sim ring full");
+  }
+  dv.setUint32(off + wh, recLen, true);
+  u8[off + wh + 4] = msgType;
+  u8[off + wh + 5] = rpcKind;
+  dv.setUint32(off + wh + 6, reqId >>> 0, true);
+  u8.set(payload, off + wh + 10);
+
+  let nextWh = wh + need;
+  if (nextWh >= cap) nextWh = 0;
+  Atomics.store(i32, IDX_R2S_WRITE, nextWh | 0);
+  Atomics.add(i32, IDX_R2S_SEQ, 1);
+  Atomics.notify(i32, IDX_R2S_SEQ, 1);
+}
+
+// ---------------------------------------------------------------------------
+// Minimal GZR2 Wire Protocol v2 encoder/decoder for Mock Bevy Renderer
+// ---------------------------------------------------------------------------
+class Gzr2Writer {
+  constructor(cap = 4096) {
+    this.buf = new Uint8Array(cap);
+    this.dv = new DataView(this.buf.buffer);
+    this.pos = 0;
+  }
+  ensure(n) {
+    if (this.pos + n <= this.buf.byteLength) return;
+    let next = this.buf.byteLength * 2;
+    while (next < this.pos + n) next *= 2;
+    const grown = new Uint8Array(next);
+    grown.set(this.buf);
+    this.buf = grown;
+    this.dv = new DataView(this.buf.buffer);
+  }
+  u8(v) { this.ensure(1); this.buf[this.pos++] = v & 0xff; }
+  u16(v) { this.ensure(2); this.dv.setUint16(this.pos, v, true); this.pos += 2; }
+  u32(v) { this.ensure(4); this.dv.setUint32(this.pos, v >>> 0, true); this.pos += 4; }
+  i32(v) { this.ensure(4); this.dv.setInt32(this.pos, v | 0, true); this.pos += 4; }
+  u64(v) { this.ensure(8); this.dv.setBigUint64(this.pos, BigInt(v), true); this.pos += 8; }
+  f32(v) { this.ensure(4); this.dv.setFloat32(this.pos, v, true); this.pos += 4; }
+  f64(v) { this.ensure(8); this.dv.setFloat64(this.pos, v, true); this.pos += 8; }
+  bytes(arr) { this.ensure(arr.byteLength); this.buf.set(arr, this.pos); this.pos += arr.byteLength; }
+  str(s) {
+    const enc = new TextEncoder().encode(s);
+    this.u32(enc.byteLength);
+    this.bytes(enc);
+  }
+  beginMsg(msgType) {
+    this.u32(GZR2_MAGIC);
+    this.u16(2);
+    this.u16(msgType);
+    this.u32(0);
+    this.u32(0); // patched in finish()
+  }
+  finish() {
+    this.dv.setUint32(12, this.pos - 16, true);
+    return this.buf.slice(0, this.pos);
+  }
+}
+
+function encodeHandshakeReply(clientId, worldEpoch) {
+  const w = new Gzr2Writer(256);
+  w.beginMsg(2); // HandshakeReply
+  w.u16(2); // protocol_version
+  w.u8(1); // accepted
+  w.u8(1); // authoritative_present
+  w.u64(clientId);
+  w.u64(worldEpoch);
+  w.u64(0); // capabilities_mask
+  w.u32(1); // supported_transports (SHM)
+  w.bytes(new Uint8Array(16)); // gpu_uuid
+  w.str("mock-bevy-webgpu-sab");
+  w.str("");
+  return w.finish();
+}
+
+function decodeSensorBatchTrigger(payload) {
+  const dv = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+  const magic = dv.getUint32(0, true);
+  const msgType = dv.getUint16(6, true);
+  assert.equal(magic, GZR2_MAGIC, "SensorBatchTrigger magic");
+  assert.equal(msgType, 12, "SensorBatchTrigger MsgType == 12");
+  let p = 16;
+  const clientId = dv.getBigUint64(p, true); p += 8;
+  const worldEpoch = dv.getBigUint64(p, true); p += 8;
+  const batchSeq = dv.getBigUint64(p, true); p += 8;
+  const simTime = dv.getFloat64(p, true); p += 8;
+  const count = dv.getUint32(p, true); p += 4;
+  const items = [];
+  for (let i = 0; i < count; i++) {
+    const sensorId = dv.getBigUint64(p, true); p += 8;
+    p += 7 * 8; // Pose3d
+    const outputMask = dv.getUint32(p, true); p += 4;
+    const width = dv.getUint32(p, true); p += 4;
+    const height = dv.getUint32(p, true); p += 4;
+    items.push({ sensorId, outputMask, width, height });
+  }
+  return { clientId, worldEpoch, batchSeq, simTime, items };
+}
+
+function writeExtBufDesc(w, d) {
+  if (!d) {
+    w.u8(0); // InlineCpu
+    return;
+  }
+  w.u8(d.kind);
+  w.u32(d.poolId);
+  w.u32(d.slotIndex);
+  w.u32(d.generation);
+  w.u64(d.frameSeq);
+  w.u64(d.byteOffset);
+  w.u64(d.byteLength);
+  w.u32(d.width);
+  w.u32(d.height);
+  w.u32(d.strideBytes);
+  w.u32(d.pixelFormat);
+  w.u32(0); // iosurface_id
+  w.i32(-1); // dma_buf_fd
+  w.u64(0); // sync_timeline_val
+  w.str(d.poolName);
+}
+
+function encodeSensorBatchResult(worldEpoch, batchSeq, simTime, results) {
+  const w = new Gzr2Writer(1024);
+  w.beginMsg(13); // SensorBatchResult
+  w.u64(worldEpoch);
+  w.u64(batchSeq);
+  w.f64(simTime);
+  w.u32(results.length);
+  for (const r of results) {
+    w.u64(r.sensorId);
+    w.u8(r.kind);
+    w.u32(r.width);
+    w.u32(r.height);
+    w.u32(r.outputMask);
+    w.u32(r.pixelFormat);
+    w.f32(1.5); // render_ms
+    // Empty inline vectors (all data zero-copy in sab_sensor_pool!)
+    w.u32(0); // rgb_data
+    w.u32(0); // depth_data
+    w.u32(0); // intensity_data
+    w.u32(0); // return_index_data
+    w.u32(0); // semantic_id_data
+    w.u32(0); // thermal_data
+    writeExtBufDesc(w, r.rgbBuf || null);
+    writeExtBufDesc(w, r.depthBuf || null);
+    writeExtBufDesc(w, null); // intensity_buf
+    writeExtBufDesc(w, null); // thermal_buf
+    writeExtBufDesc(w, null); // semantic_buf
+  }
+  return w.finish();
+}
+
+// ---------------------------------------------------------------------------
+// 4-Slot SensorBufferPool Writer inside `sab_sensor_pool` (exact #204/#206 ABI)
+// ---------------------------------------------------------------------------
+class SabSensorPoolSubRing {
+  constructor(sab, poolOffset, poolId, slotBytes) {
+    this.sab = sab;
+    this.poolOffset = align256(poolOffset);
+    this.poolId = poolId;
+    this.generation = 1;
+    this.slotBytes = align64(slotBytes);
+    this.totalBytes = 256 + this.slotBytes * 4;
+    this.poolName = `sab:${this.poolOffset}:${this.totalBytes}`;
+    this.frameSeq = 0;
+    this.nextSlot = 0;
+
+    const dv = new DataView(sab, this.poolOffset, 256);
+    dv.setUint32(0, SAB_MAGIC, true);
+    dv.setUint32(4, 1, true);
+    dv.setUint32(8, this.poolId, true);
+    dv.setUint32(12, this.generation, true);
+    dv.setUint32(16, BUFFER_KIND_SAB, true);
+    dv.setUint32(20, 4, true);
+    dv.setBigUint64(24, BigInt(this.slotBytes), true);
+    dv.setBigUint64(32, BigInt(this.totalBytes), true);
+    dv.setUint32(40, 4, true); // latest_slot = none
+    dv.setUint32(44, 0, true); // overwrite_count
+    for (let s = 0; s < 4; s++) {
+      dv.setBigUint64(128 + s * 8, BigInt(256 + s * this.slotBytes), true);
+    }
+  }
+
+  writeSlot(fillFn) {
+    const i32 = new Int32Array(this.sab);
+    const baseIdx = this.poolOffset >>> 2;
+    const slot = this.nextSlot % 4;
+    this.nextSlot++;
+    const writingIdx = baseIdx + 20 + slot;
+    const seqLoIdx = baseIdx + 24 + slot * 2;
+    const seqHiIdx = seqLoIdx + 1;
+
+    Atomics.store(i32, writingIdx, 1);
+    const slotRelOff = 256 + slot * this.slotBytes;
+    const result = fillFn(slot, slotRelOff, this.poolOffset + slotRelOff);
+    this.frameSeq++;
+    Atomics.store(i32, seqLoIdx, this.frameSeq >>> 0);
+    Atomics.store(i32, seqHiIdx, 0);
+    Atomics.store(i32, writingIdx, 0);
+    Atomics.store(i32, baseIdx + 10, slot); // latest_slot
+    return { slot, slotRelOff, frameSeq: this.frameSeq, ...result };
+  }
+
+  totalPinCount() {
+    const i32 = new Int32Array(this.sab);
+    const baseIdx = this.poolOffset >>> 2;
+    let sum = 0;
+    for (let s = 0; s < 4; s++) {
+      sum += Atomics.load(i32, baseIdx + 16 + s);
+    }
+    return sum;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Inline Node Worker harness executing our real `dist/gz_sim_worker.js`
+// ---------------------------------------------------------------------------
+const WORKER_HARNESS_CODE = `
+const { parentPort, workerData } = require('node:worker_threads');
+const createGzSimWasm = require(workerData.distJs);
+
+let mod = null;
+let port = null;
+
+function postPort(msg, transfer) {
+  if (!port) return;
+  if (transfer && transfer.length) port.postMessage(msg, transfer);
+  else port.postMessage(msg);
+}
+
+globalThis.__gzPostPortJson = (jsonStr) => {
+  postPort(JSON.parse(jsonStr));
+};
+globalThis.__gzPostRgbFrame = (topic, msgType, width, height, pixelFmt, bytes) => {
+  postPort({ type: 'pub', topic, msg_type: msgType, data: { width, height, pixel_format: pixelFmt, data: bytes } }, [bytes.buffer]);
+};
+globalThis.__gzPostDepthFrame = (topic, msgType, width, height, minDepth, maxDepth, floats) => {
+  postPort({ type: 'pub', topic, msg_type: msgType, data: { width, height, min_depth: minDepth, max_depth: maxDepth, data: floats } }, [floats.buffer]);
+};
+globalThis.__gzPostLidarFrame = (topic, msgType, width, height, hMin, hMax, vMin, vMax, rangeMin, rangeMax, ranges, points) => {
+  const transfer = [];
+  if (ranges) transfer.push(ranges.buffer);
+  if (points) transfer.push(points.buffer);
+  postPort({
+    type: 'pub', topic, msg_type: msgType,
+    data: { width, height, h_min: hMin, h_max: hMax, v_min: vMin, v_max: vMax, range_min: rangeMin, range_max: rangeMax, ranges, points }
+  }, transfer);
+};
+
+async function init(msg) {
+  globalThis.__gzSabControl = msg.sabControl;
+  globalThis.__gzSabSensorPool = msg.sabSensorPool;
+  port = msg.port;
+  mod = await createGzSimWasm();
+  mod._gz_wasm_set_sensor_timeout_ms(2000);
+  port.on('message', (pmsg) => {
+    if (pmsg && pmsg.type === 'load_world') {
+      const ok = mod.ccall('gz_wasm_load_sdf', 'number', ['string', 'string', 'number'], [pmsg.sdfXml, pmsg.assetBaseUrl || '', pmsg.paused ? 1 : 0]);
+      parentPort.postMessage({ type: 'cmd_done', cmd: 'load_world', ok });
+    } else if (pmsg && pmsg.type === '__step') {
+      const t0 = performance.now();
+      mod._gz_wasm_step(pmsg.steps >>> 0, pmsg.realDt || 0.016, pmsg.force ? 1 : 0);
+      const elapsedMs = performance.now() - t0;
+      const stats = JSON.parse(mod.UTF8ToString(mod._gz_wasm_get_stats_json()));
+      const poses = JSON.parse(mod.UTF8ToString(mod._gz_wasm_get_poses_json()));
+      parentPort.postMessage({ type: 'step_done', id: pmsg.id, elapsedMs, stats, poses });
+    } else {
+      mod.ccall('gz_wasm_handle_port_message', null, ['string'], [JSON.stringify(pmsg)]);
+    }
+  });
+  const ok = mod.ccall('gz_wasm_load_sdf', 'number', ['string', 'string', 'number'], [msg.sdfXml, msg.assetBaseUrl || '', msg.paused ? 1 : 0]);
+  parentPort.postMessage({ type: 'init_done', ok });
+}
+
+parentPort.on('message', (msg) => {
+  if (msg && msg.type === 'init') {
+    init(msg).catch((err) => parentPort.postMessage({ type: 'fatal', error: String(err && err.stack || err) }));
+  }
+});
+`;
+
+async function main() {
+  assert.ok(fs.existsSync(DIST_JS), `Missing built worker: ${DIST_JS}`);
+  const shapesXml = fs.readFileSync(path.join(WORLDS_DIR, "shapes.sdf"), "utf8");
+  const helmetXml = fs.readFileSync(path.join(WORLDS_DIR, "damaged_helmet.sdf"), "utf8");
+  const robotXml = fs.readFileSync(path.join(WORLDS_DIR, "mobile_robot_sensors.sdf"), "utf8");
+
+  const sabControl = createSabControl(16 * 1024 * 1024);
+  const sabSensorPool = new SharedArrayBuffer(64 * 1024 * 1024);
+
+  // Allocate two 4-slot sensor sub-rings inside sab_sensor_pool
+  const rgbdSlotBytes = align64(320 * 240 * 4) + align64(320 * 240 * 4); // RGBA + Float32 Depth
+  const rgbdRing = new SabSensorPoolSubRing(sabSensorPool, 0, 1, rgbdSlotBytes);
+  const lidarSlotBytes = align64(640 * 16 * 3 * 4); // PF_FLOAT32_RGB
+  const lidarRing = new SabSensorPoolSubRing(sabSensorPool, align256(rgbdRing.totalBytes), 2, lidarSlotBytes);
+
+  // Telemetry & counters on main-thread Mock Bevy Renderer
+  const rendererStats = {
+    handshakes: 0,
+    deltaBatches: 0,
+    sensorTriggers: 0,
+    sensorReplies: 0,
+    sawDamagedHelmetUri: false,
+  };
+
+  // Start non-blocking main-thread SAB poller (simulating Bevy WebGPU main thread)
+  const poller = setInterval(() => {
+    while (true) {
+      const rec = popSimToRen(sabControl);
+      if (!rec) break;
+      const dv = new DataView(rec.payload.buffer, rec.payload.byteOffset, rec.payload.byteLength);
+      assert.equal(dv.getUint32(0, true), GZR2_MAGIC, "GZR2 magic mismatch");
+
+      if (rec.msgType === 1) {
+        // SceneDeltaBatch
+        rendererStats.deltaBatches++;
+        const ascii = Buffer.from(rec.payload).toString("latin1");
+        if (ascii.includes("DamagedHelmet.glb")) {
+          rendererStats.sawDamagedHelmetUri = true;
+        }
+      } else if (rec.msgType === 3 && rec.rpcKind === 1) {
+        // HandshakeRequest
+        rendererStats.handshakes++;
+        const rep = encodeHandshakeReply(1, 1);
+        pushRenToSim(sabControl, 4, 1, rec.reqId, rep);
+      } else if (rec.msgType === 3 && rec.rpcKind === 5) {
+        // SensorBatchTrigger -> write deterministic RGB/Depth/Lidar frames into sab_sensor_pool!
+        rendererStats.sensorTriggers++;
+        const trig = decodeSensorBatchTrigger(rec.payload);
+        const results = [];
+        for (const item of trig.items) {
+          if (item.width === 320 && item.height === 240) {
+            const rgbLen = 320 * 240 * 4;
+            const depthOffInSlot = align64(rgbLen);
+            const depthLen = 320 * 240 * 4;
+            const wr = rgbdRing.writeSlot((_slot, _slotRelOff, slotAbsOff) => {
+              const rgbU8 = new Uint8Array(sabSensorPool, slotAbsOff, rgbLen);
+              for (let i = 0; i < 320 * 240; i++) {
+                rgbU8[i * 4 + 0] = 42;
+                rgbU8[i * 4 + 1] = 180;
+                rgbU8[i * 4 + 2] = 240;
+                rgbU8[i * 4 + 3] = 255;
+              }
+              const depthF32 = new Float32Array(sabSensorPool, slotAbsOff + depthOffInSlot, 320 * 240);
+              depthF32.fill(3.25);
+              return {};
+            });
+            results.push({
+              sensorId: item.sensorId,
+              kind: 2, // RgbdCamera
+              width: 320,
+              height: 240,
+              outputMask: item.outputMask,
+              pixelFormat: PF_R8G8B8A8,
+              rgbBuf: {
+                kind: BUFFER_KIND_SAB,
+                poolId: rgbdRing.poolId,
+                slotIndex: wr.slot,
+                generation: rgbdRing.generation,
+                frameSeq: wr.frameSeq,
+                byteOffset: wr.slotRelOff,
+                byteLength: rgbLen,
+                width: 320,
+                height: 240,
+                strideBytes: 320 * 4,
+                pixelFormat: PF_R8G8B8A8,
+                poolName: rgbdRing.poolName,
+              },
+              depthBuf: {
+                kind: BUFFER_KIND_SAB,
+                poolId: rgbdRing.poolId,
+                slotIndex: wr.slot,
+                generation: rgbdRing.generation,
+                frameSeq: wr.frameSeq,
+                byteOffset: wr.slotRelOff + depthOffInSlot,
+                byteLength: depthLen,
+                width: 320,
+                height: 240,
+                strideBytes: 320 * 4,
+                pixelFormat: PF_FLOAT32_R,
+                poolName: rgbdRing.poolName,
+              },
+            });
+          } else if (item.width === 640 && item.height === 16) {
+            const count = 640 * 16;
+            const lidarBytes = count * 3 * 4;
+            const wr = lidarRing.writeSlot((_slot, _slotRelOff, slotAbsOff) => {
+              const f32 = new Float32Array(sabSensorPool, slotAbsOff, count * 3);
+              for (let i = 0; i < count; i++) {
+                f32[i * 3 + 0] = 4.5; // range (m)
+                f32[i * 3 + 1] = 0.8; // intensity
+                f32[i * 3 + 2] = 0.0;
+              }
+              return {};
+            });
+            results.push({
+              sensorId: item.sensorId,
+              kind: 3, // GpuRays
+              width: 640,
+              height: 16,
+              outputMask: item.outputMask,
+              pixelFormat: PF_FLOAT32_RGB,
+              depthBuf: {
+                kind: BUFFER_KIND_SAB,
+                poolId: lidarRing.poolId,
+                slotIndex: wr.slot,
+                generation: lidarRing.generation,
+                frameSeq: wr.frameSeq,
+                byteOffset: wr.slotRelOff,
+                byteLength: lidarBytes,
+                width: 640,
+                height: 16,
+                strideBytes: 640 * 3 * 4,
+                pixelFormat: PF_FLOAT32_RGB,
+                poolName: lidarRing.poolName,
+              },
+            });
+          }
+        }
+        const rep = encodeSensorBatchResult(trig.worldEpoch, trig.batchSeq, trig.simTime, results);
+        pushRenToSim(sabControl, 4, 5, rec.reqId, rep);
+        rendererStats.sensorReplies++;
+      }
+    }
+  }, 2);
+
+  const worker = new Worker(WORKER_HARNESS_CODE, {
+    eval: true,
+    workerData: { distJs: DIST_JS },
+  });
+
+  const channel = new MessageChannel();
+  const portEvents = {
+    readyWorlds: [],
+    sceneInfos: [],
+    statsMsgs: [],
+    rgbFrames: [],
+    depthFrames: [],
+    lidarFrames: [],
+    errors: [],
+  };
+
+  channel.port1.on("message", (msg) => {
+    if (!msg) return;
+    if (msg.type === "ready") portEvents.readyWorlds.push(msg);
+    else if (msg.type === "scene_info") portEvents.sceneInfos.push(msg);
+    else if (msg.type === "error") portEvents.errors.push(msg);
+    else if (msg.type === "pub") {
+      if (msg.topic.endsWith("/stats")) portEvents.statsMsgs.push(msg);
+      else if (msg.topic.includes("depth")) portEvents.depthFrames.push(msg);
+      else if (msg.topic.includes("image") || msg.topic === "/camera") portEvents.rgbFrames.push(msg);
+      else if (msg.topic.includes("lidar")) portEvents.lidarFrames.push(msg);
+    }
+  });
+
+  const waitWorkerMsg = (pred) =>
+    new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("Timed out waiting for worker message")), 10000);
+      const handler = (m) => {
+        if (m && m.type === "fatal") {
+          clearTimeout(timer);
+          worker.off("message", handler);
+          reject(new Error(m.error));
+          return;
+        }
+        if (pred(m)) {
+          clearTimeout(timer);
+          worker.off("message", handler);
+          resolve(m);
+        }
+      };
+      worker.on("message", handler);
+    });
+
+  let stepSeq = 1;
+  async function stepWorker(steps, realDt = 0.016, force = false) {
+    const id = stepSeq++;
+    const p = waitWorkerMsg((m) => m && m.type === "step_done" && m.id === id);
+    channel.port1.postMessage({ type: "__step", id, steps, realDt, force });
+    return p;
+  }
+
+  try {
+    // -----------------------------------------------------------------------
+    // TEST 1: shapes.sdf (MuJoCo gravity, RTF, EntityWrench, Pause/Step/Reset)
+    // -----------------------------------------------------------------------
+    const initDoneP = waitWorkerMsg((m) => m && m.type === "init_done");
+    worker.postMessage(
+      { type: "init", sabControl, sabSensorPool, port: channel.port2, sdfXml: shapesXml, paused: false },
+      [channel.port2]
+    );
+    const initRes = await initDoneP;
+    assert.equal(initRes.ok, 1, "shapes.sdf failed to load");
+    await new Promise((r) => setTimeout(r, 20));
+
+    assert.equal(portEvents.errors.length, 0, `Unexpected worker errors: ${JSON.stringify(portEvents.errors)}`);
+    assert.equal(rendererStats.handshakes, 1, "Expected 1 Handshake over sab_control");
+    assert.ok(rendererStats.deltaBatches >= 1, "Expected initial SceneDeltaBatch in sab_control");
+    assert.equal(portEvents.readyWorlds[0].world, "shapes", "Expected ready world 'shapes'");
+
+    // Step 250 steps (1.0s sim time at dt=0.004) and measure RTF + sphere gravity fall
+    const s1 = await stepWorker(250, 0.25);
+    const spherePose1 = s1.poses.pose.find((p) => p.name === "sphere");
+    const boxPose1 = s1.poses.pose.find((p) => p.name === "box");
+    const benchRtf = (250 * 0.004) / (s1.elapsedMs / 1000);
+    console.log(
+      `[TEST 1a] shapes.sdf: 250 MuJoCo steps (1.0s sim) in ${s1.elapsedMs.toFixed(1)} ms ` +
+      `(compute RTF = ${(benchRtf * 100).toFixed(0)}%), sphere.z=${spherePose1.position.z.toFixed(3)}m`
+    );
+    assert.ok(benchRtf > 1.0, `Expected compute RTF > 100%, got ${(benchRtf * 100).toFixed(1)}%`);
+    assert.ok(
+      spherePose1.position.z > 0.42 && spherePose1.position.z < 0.62,
+      `Sphere should fall from 1.8m and settle at ~0.50m, got z=${spherePose1.position.z}`
+    );
+
+    // Apply EntityWrench via MessagePort to dynamic `box`
+    const boxXBefore = boxPose1.position.x;
+    channel.port1.postMessage({
+      type: "pub",
+      topic: "/world/shapes/wrench",
+      msg_type: "gz.msgs.EntityWrench",
+      data: { entity_name: "box", force: [120, 0, 0], torque: [0, 0, 0], persistent: true },
+    });
+    const s2 = await stepWorker(100, 0.4);
+    const boxPose2 = s2.poses.pose.find((p) => p.name === "box");
+    const boxDx = boxPose2.position.x - boxXBefore;
+    console.log(`[TEST 1b] EntityWrench on box: dx = +${boxDx.toFixed(3)} m`);
+    assert.ok(boxDx > 0.5, `Expected box to move >0.5m along +X under 120N wrench, got dx=${boxDx}`);
+
+    // Pause, verify frozen, single-step, then Reset
+    channel.port1.postMessage({
+      type: "req",
+      req_id: "ctrl-pause",
+      service: "/world/shapes/control",
+      msg_type: "gz.msgs.WorldControl",
+      data: { pause: true },
+    });
+    const sPaused = await stepWorker(20, 0.08);
+    assert.equal(sPaused.stats.iterations, s2.stats.iterations, "Paused sim must not advance iterations");
+
+    channel.port1.postMessage({
+      type: "req",
+      req_id: "ctrl-step",
+      service: "/world/shapes/control",
+      msg_type: "gz.msgs.WorldControl",
+      data: { step: true },
+    });
+    const sStepped = await stepWorker(1, 0.01);
+    assert.equal(sStepped.stats.iterations, s2.stats.iterations + 1, "Single-step must advance by 1 iteration");
+
+    channel.port1.postMessage({
+      type: "req",
+      req_id: "ctrl-reset",
+      service: "/world/shapes/control",
+      msg_type: "gz.msgs.WorldControl",
+      data: { pause: false, reset: { all: true } },
+    });
+    const sReset = await stepWorker(1, 0.01);
+    const boxReset = sReset.poses.pose.find((p) => p.name === "box");
+    console.log(`[TEST 1c] Reset world: box.x=${boxReset.position.x.toFixed(4)}m (iterations=${sReset.stats.iterations})`);
+    assert.ok(Math.abs(boxReset.position.x) < 0.05, `Reset box should return near x=0, got ${boxReset.position.x}`);
+
+    // -----------------------------------------------------------------------
+    // TEST 2: damaged_helmet.sdf (Hot load_world + MeshUri GZR2 SceneDeltaBatch)
+    // -----------------------------------------------------------------------
+    const loadHelmetP = waitWorkerMsg((m) => m && m.type === "cmd_done" && m.cmd === "load_world");
+    channel.port1.postMessage({ type: "load_world", worldName: "damaged_helmet", sdfXml: helmetXml, paused: false });
+    const lh = await loadHelmetP;
+    assert.equal(lh.ok, 1, "damaged_helmet.sdf failed to load");
+    await new Promise((r) => setTimeout(r, 25));
+    assert.ok(rendererStats.sawDamagedHelmetUri, "Expected DamagedHelmet.glb MeshUri in GZR2 SceneDeltaBatch");
+    console.log("[TEST 2] damaged_helmet.sdf hot-loaded cleanly with DamagedHelmet.glb MeshUri in GZR2");
+
+    // -----------------------------------------------------------------------
+    // TEST 3: mobile_robot_sensors.sdf (DiffDrive /cmd_vel + RGB-D + 3D Lidar over SAB!)
+    // -----------------------------------------------------------------------
+    const loadRobotP = waitWorkerMsg((m) => m && m.type === "cmd_done" && m.cmd === "load_world");
+    channel.port1.postMessage({ type: "load_world", worldName: "mobile_robot_sensors", sdfXml: robotXml, paused: false });
+    const lr = await loadRobotP;
+    assert.equal(lr.ok, 1, "mobile_robot_sensors.sdf failed to load");
+
+    // Drive mobile robot forward via /cmd_vel
+    channel.port1.postMessage({
+      type: "pub",
+      topic: "/cmd_vel",
+      msg_type: "gz.msgs.Twist",
+      data: { linear: { x: 1.0, y: 0, z: 0 }, angular: { x: 0, y: 0, z: 0 } },
+    });
+
+    // Step 200 steps (0.8s sim time) in chunks so sensor triggers fire multiple times
+    let lastRobotRes = null;
+    for (let c = 0; c < 4; c++) {
+      lastRobotRes = await stepWorker(50, 0.2);
+    }
+    await new Promise((r) => setTimeout(r, 30));
+
+    const chassisPose = lastRobotRes.poses.pose.find((p) => p.scoped_name === "mobile_robot::chassis");
+    console.log(
+      `[TEST 3a] mobile_robot_sensors.sdf DiffDrive: chassis.x=+${chassisPose.position.x.toFixed(3)}m ` +
+      `(triggers=${rendererStats.sensorTriggers}, replies=${rendererStats.sensorReplies})`
+    );
+    assert.ok(chassisPose.position.x > 0.2, `Expected DiffDrive robot to move >0.2m along +X, got x=${chassisPose.position.x}`);
+
+    // Verify RGB, Depth, and 3D Lidar frames received from sab_sensor_pool -> MessagePort!
+    assert.ok(rendererStats.sensorTriggers >= 2, `Expected >=2 SensorBatchTrigger RPCs, got ${rendererStats.sensorTriggers}`);
+    assert.ok(portEvents.rgbFrames.length >= 2, `Expected >=2 RGB frames over MessagePort, got ${portEvents.rgbFrames.length}`);
+    assert.ok(portEvents.depthFrames.length >= 2, `Expected >=2 Depth frames over MessagePort, got ${portEvents.depthFrames.length}`);
+    assert.ok(portEvents.lidarFrames.length >= 2, `Expected >=2 Lidar frames over MessagePort, got ${portEvents.lidarFrames.length}`);
+
+    const rgb = portEvents.rgbFrames[0].data;
+    assert.equal(rgb.width, 320);
+    assert.equal(rgb.height, 240);
+    assert.equal(rgb.pixel_format, "R8G8B8A8");
+    assert.equal(rgb.data.byteLength, 320 * 240 * 4);
+    assert.equal(rgb.data[0], 42);
+    assert.equal(rgb.data[1], 180);
+    assert.equal(rgb.data[2], 240);
+    assert.equal(rgb.data[3], 255);
+
+    const depth = portEvents.depthFrames[0].data;
+    assert.equal(depth.width, 320);
+    assert.equal(depth.height, 240);
+    assert.equal(depth.data.length, 320 * 240);
+    assert.ok(Math.abs(depth.data[0] - 3.25) < 1e-4, `Expected depth 3.25m, got ${depth.data[0]}`);
+
+    const lidar = portEvents.lidarFrames[0].data;
+    assert.equal(lidar.width, 640);
+    assert.equal(lidar.height, 16);
+    assert.equal(lidar.ranges.length, 640 * 16);
+    assert.ok(Math.abs(lidar.ranges[0] - 4.5) < 1e-4, `Expected lidar range 4.5m, got ${lidar.ranges[0]}`);
+    assert.equal(lidar.points.length, 640 * 16 * 3, "Expected all 10,240 lidar hits projected to XYZ points");
+
+    // Verify 0 leaked Dekker pins on both sab_sensor_pool sub-rings!
+    assert.equal(rgbdRing.totalPinCount(), 0, "Leaked pin count on RGB-D sab_sensor_pool ring");
+    assert.equal(lidarRing.totalPinCount(), 0, "Leaked pin count on Lidar sab_sensor_pool ring");
+    assert.equal(portEvents.errors.length, 0, `Worker errors: ${JSON.stringify(portEvents.errors)}`);
+
+    console.log(
+      `[TEST 3b] Zero-copy sab_sensor_pool readback verified: ` +
+      `RGB=${rgb.width}x${rgb.height} (${rgb.pixel_format}), ` +
+      `Depth=${depth.width}x${depth.height} (d=${depth.data[0]}m), ` +
+      `3D Lidar=${lidar.width}x${lidar.height} (${lidar.points.length / 3} XYZ pts), ` +
+      `leaked_pins=0, total_GZR2_deltas=${rendererStats.deltaBatches}`
+    );
+
+    // -----------------------------------------------------------------------
+    // TEST 4: Verify Browser WorkerGlobalScope bootstrap in dist/gz_sim_worker.js
+    // -----------------------------------------------------------------------
+    const { default: vm } = await import("node:vm");
+    const distSource = fs.readFileSync(DIST_JS, "utf8");
+    const distWasmBytes = fs.readFileSync(path.join(WASM_BUILD_DIR, "dist/gz_sim_worker.wasm"));
+    const sabCtrl4 = createSabControl(2 * 1024 * 1024);
+    const sabPool4 = new SharedArrayBuffer(4 * 1024 * 1024);
+    const received4 = [];
+    const fakePort = {
+      onmessage: null,
+      start() {},
+      postMessage(m) { received4.push(m); },
+    };
+    const activeTimers = new Set();
+    class FakeWorkerGlobalScope {}
+    const fakeSelf = {
+      location: { href: "http://127.0.0.1:8080/wasm_sim/gz_sim_worker.js", origin: "http://127.0.0.1:8080" },
+      onmessage: null,
+      importScripts() {},
+      fetch: async () => ({
+        ok: true,
+        status: 200,
+        arrayBuffer: async () => distWasmBytes.buffer.slice(distWasmBytes.byteOffset, distWasmBytes.byteOffset + distWasmBytes.byteLength),
+        text: async () => shapesXml,
+      }),
+      WebAssembly: {
+        ...WebAssembly,
+        instantiateStreaming: async (_respPromise, imports) => WebAssembly.instantiate(distWasmBytes, imports),
+      },
+      URL,
+      Uint8Array,
+      Int8Array,
+      Uint16Array,
+      Int16Array,
+      Uint32Array,
+      Int32Array,
+      Float32Array,
+      Float64Array,
+      BigInt64Array,
+      BigUint64Array,
+      DataView,
+      ArrayBuffer,
+      SharedArrayBuffer,
+      Atomics,
+      TextDecoder,
+      TextEncoder,
+      Promise,
+      Object,
+      Array,
+      Error,
+      TypeError,
+      RangeError,
+      Math,
+      Number,
+      String,
+      Boolean,
+      JSON,
+      BigInt,
+      Map,
+      Set,
+      console,
+      performance,
+      setTimeout(fn, ms) {
+        const id = setTimeout(() => { activeTimers.delete(id); fn(); }, ms);
+        activeTimers.add(id);
+        return id;
+      },
+      clearTimeout(id) {
+        activeTimers.delete(id);
+        clearTimeout(id);
+      },
+      WorkerGlobalScope: FakeWorkerGlobalScope,
+    };
+    fakeSelf.self = fakeSelf;
+    fakeSelf.globalThis = fakeSelf;
+
+    // Pre-seed HandshakeReply (reqId=1) into ren_to_sim so single-thread vm sandbox
+    // doesn't block its own event loop during Atomics.wait()
+    pushRenToSim(sabCtrl4, 4, 1, 1, encodeHandshakeReply(1, 1));
+
+    try {
+      vm.runInNewContext(distSource, fakeSelf, { filename: "gz_sim_worker.js" });
+      assert.equal(typeof fakeSelf.onmessage, "function", "worker_bootstrap.js must register self.onmessage outside MODULARIZE");
+      fakeSelf.onmessage({
+        data: {
+          type: "init",
+          sabControl: sabCtrl4,
+          sabSensorPool: sabPool4,
+          port: fakePort,
+          sdfXml: shapesXml,
+          assetBaseUrl: "http://127.0.0.1:8080",
+          paused: false,
+        },
+      });
+      await new Promise((r) => setTimeout(r, 300));
+      const ready4 = received4.find((m) => m && m.type === "ready");
+      const stats4 = received4.filter((m) => m && m.type === "pub" && m.topic === "/world/shapes/stats");
+      assert.ok(ready4 && ready4.world === "shapes", "Browser Worker bootstrap must emit ready(shapes)");
+      assert.ok(stats4.length >= 2, `Expected live ticked /world/shapes/stats messages, got ${stats4.length}`);
+      const lastSimTime = stats4[stats4.length - 1].data.sim_time;
+      assert.ok(lastSimTime > 0.05, `Expected live Worker tick loop to advance sim_time > 0.05s, got ${lastSimTime}`);
+
+      // Verify GZR2 HandshakeRequest + SceneDeltaBatch records landed in sabCtrl4
+      let deltas4 = 0;
+      while (true) {
+        const rec = popSimToRen(sabCtrl4);
+        if (!rec) break;
+        if (rec.msgType === 1) deltas4++;
+      }
+      assert.ok(deltas4 >= 2, `Expected >=2 live GZR2 SceneDeltaBatch records in sabCtrl4, got ${deltas4}`);
+      console.log(`[TEST 4] Browser WorkerGlobalScope bootstrap verified: live tick sim_time=${lastSimTime.toFixed(3)}s (${stats4.length} stats, ${deltas4} GZR2 deltas)`);
+    } finally {
+      for (const id of activeTimers) clearTimeout(id);
+      activeTimers.clear();
+    }
+
+    console.log("ALL PHASE W3 WORKER SMOKE TESTS PASSED!");
+  } finally {
+    clearInterval(poller);
+    channel.port1.close();
+    await worker.terminate();
+  }
+}
+
+main().catch((err) => {
+  console.error("SMOKE TEST FAILED:", err);
+  process.exit(1);
+});

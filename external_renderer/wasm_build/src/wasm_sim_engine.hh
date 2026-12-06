@@ -1,0 +1,262 @@
+#ifndef GZ_SIM_WASM_SIM_ENGINE_HH_
+#define GZ_SIM_WASM_SIM_ENGINE_HH_
+
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include <gz/math/Pose3.hh>
+#include <gz/math/Vector3.hh>
+#include <gz/physics/Entity.hh>
+#include <gz/rendering/remote/RemoteProtocol.hh>
+#include <gz/rendering/remote/RemoteTransport.hh>
+#include <gz/rendering/remote/SensorBufferRing.hh>
+
+#include "gz_transport_shim/gz_transport_shim.hh"
+#include "static_plugin_registry.hh"
+
+namespace gz
+{
+namespace sim
+{
+namespace wasm
+{
+
+struct LinkRecord
+{
+  uint64_t entityId = 0;
+  uint64_t modelEntityId = 0;
+  uint64_t nodeId = 0;
+  std::string modelName;
+  std::string linkName;
+  std::string scopedName;
+  bool isStatic = false;
+  std::optional<gz::physics::Identity> modelPhysId;
+  std::optional<gz::physics::Identity> linkPhysId;
+  std::optional<gz::physics::FrameID> linkFrameId;
+  gz::math::Pose3d initialWorldPose;
+  gz::math::Pose3d lastWorldPose;
+};
+
+struct ModelRecord
+{
+  uint64_t entityId = 0;
+  std::string name;
+  bool isStatic = false;
+  std::optional<gz::physics::Identity> modelPhysId;
+  gz::math::Pose3d initialWorldPose;
+  std::vector<size_t> linkIndices;
+};
+
+struct SensorRecord
+{
+  uint64_t sensorId = 0;
+  uint64_t parentNodeId = 0;
+  size_t linkIndex = 0;
+  std::string name;
+  std::string baseTopic;
+  std::string rgbTopic;
+  std::string depthTopic;
+  std::string lidarTopic;
+  std::string lidarPointsTopic;
+  gz::rendering::remote::SensorKind kind = gz::rendering::remote::SensorKind::Camera;
+  gz::math::Pose3d localPose;
+  uint32_t width = 320;
+  uint32_t height = 240;
+  uint32_t pixelFormat = 12;  // PF_R8G8B8A8
+  uint32_t outputMask = gz::rendering::remote::kSensorOutRgba;
+  double hfov = 1.0471975511965976;
+  double nearClip = 0.05;
+  double farClip = 100.0;
+  double depthNear = 0.1;
+  double depthFar = 10.0;
+  uint32_t hCount = 640;
+  uint32_t vCount = 16;
+  double hAngleMin = -3.141592653589793;
+  double hAngleMax = 3.141592653589793;
+  double vAngleMin = -0.2617993878;
+  double vAngleMax = 0.2617993878;
+  double rangeMin = 0.1;
+  double rangeMax = 30.0;
+  double updateRateHz = 10.0;
+  double lastTriggerSimTime = -1e9;
+};
+
+struct DiffDriveConfig
+{
+  bool enabled = false;
+  std::string modelName;
+  std::string topic = "/cmd_vel";
+  std::string leftJointName;
+  std::string rightJointName;
+  std::optional<gz::physics::Identity> leftJointId;
+  std::optional<gz::physics::Identity> rightJointId;
+  double wheelSeparation = 0.45;
+  double wheelRadius = 0.1;
+  double targetLinearX = 0.0;
+  double targetAngularZ = 0.0;
+};
+
+struct ActiveWrench
+{
+  size_t linkIndex = 0;
+  gz::math::Vector3d force{0.0, 0.0, 0.0};
+  gz::math::Vector3d torque{0.0, 0.0, 0.0};
+  bool persistent = false;
+  double expiresAtSimTime = 0.0;
+};
+
+struct SimStatsSnapshot
+{
+  double simTime = 0.0;
+  double realTime = 0.0;
+  uint64_t iterations = 0;
+  bool paused = false;
+  double realTimeFactor = 0.0;
+  double stepSize = 0.002;
+  uint64_t deltaBatchesSent = 0;
+  uint64_t sensorBatchesSent = 0;
+  uint64_t sensorFramesReceived = 0;
+};
+
+/// \brief Self-contained serverless Gazebo simulation engine running in a
+/// single-threaded Emscripten Web Worker:
+///   - Real `sdformat` (SDF 1.4-1.12 DOM + SemanticPose)
+///   - Real `gz-physics` MuJoCo plugin + MuJoCo 3.11.0
+///   - Real Wire Protocol v2 (`RemoteProtocol.hh`) + `sab_control` (`RemoteTransport.hh`)
+///   - Real `sab_sensor_pool` Dekker reader (`BufferKind::SharedArrayBuffer = 5`)
+///   - In-browser `MessagePort` `gz-transport` shim (`UserCommands`, `SceneBroadcaster`,
+///     `Sensors`, `DiffDrive`)
+class WasmSimEngine
+{
+  public: WasmSimEngine();
+  public: ~WasmSimEngine();
+
+  /// \brief Attach `sab_control` transport (must be called after
+  /// `globalThis.__gzSabControl` is set, if SAB rendering is active).
+  public: bool ConnectSabTransport();
+
+  /// \brief Parse and load an SDF world string, build the MuJoCo physics world,
+  /// advertise topics/services on the MessagePort shim, and publish the initial
+  /// GZR2 SceneDeltaBatch (`clear_namespace = true`).
+  public: bool LoadSdfString(
+      const std::string &_sdfXml,
+      const std::string &_assetBaseUrl = "",
+      bool _startPaused = false);
+
+  /// \brief Advance simulation by `_numSteps` physics steps (even if paused when
+  /// `_forceStep` is true), emit GZR2 TransformUpdates, trigger due sensors over
+  /// SAB, and emit stats/poses over MessagePort.
+  public: void Step(uint32_t _numSteps, double _realDtSec, bool _forceStep = false);
+
+  /// \brief Reset all models to initial SDF poses and zero velocities.
+  public: void ResetWorld();
+
+  /// \brief Set paused state.
+  public: void SetPaused(bool _paused);
+  public: bool IsPaused() const { return this->paused; }
+
+  /// \brief Apply a wrench directly (also called via `/world/<w>/wrench`).
+  public: bool ApplyEntityWrench(
+      uint64_t _entityId,
+      const std::string &_entityName,
+      const gz::math::Vector3d &_force,
+      const gz::math::Vector3d &_torque,
+      bool _persistent,
+      bool _clear = false);
+
+  /// \brief Teleport a model to a world pose (also called via `/world/<w>/set_pose`).
+  public: bool SetEntityPose(
+      uint64_t _entityId,
+      const std::string &_entityName,
+      const gz::math::Pose3d &_pose);
+
+  /// \brief Set DiffDrive velocity command (also called via `/cmd_vel`).
+  public: void SetCmdVel(double _linearX, double _angularZ);
+
+  /// \brief Handle an incoming MessagePort JSON envelope from JS.
+  public: void HandlePortMessageJson(const std::string &_json);
+
+  /// \brief Set sensor RPC timeout in ms (default 250ms).
+  public: void SetSensorTimeoutMs(uint32_t _timeoutMs)
+  {
+    this->sensorTimeoutMs = _timeoutMs;
+  }
+
+  /// \brief Inspect current simulation statistics as JSON.
+  public: std::string GetStatsJson() const;
+
+  /// \brief Inspect current dynamic entity poses as JSON (used by tests & HUD).
+  public: std::string GetPosesJson() const;
+
+  /// \brief Inspect current world name.
+  public: const std::string &WorldName() const { return this->worldName; }
+
+  /// \brief Inspect configured physics step size (seconds).
+  public: double StepSize() const { return this->stepSize; }
+
+  public: SimStatsSnapshot Stats() const { return this->stats; }
+
+  private: void PerformHandshake(uint64_t _timeoutMs);
+  private: void EmitInitialSceneDelta(const std::string &_sceneJson);
+  private: void EmitTransformDelta(bool _forceAll = false);
+  private: void TriggerDueSensors();
+  private: void PublishStats();
+  private: void PublishDynamicPoses();
+  private: void RegisterTopicsAndServices();
+  private: bool ResolveTargetLink(
+      uint64_t _entityId, const std::string &_entityName, size_t &_linkIdxOut) const;
+  private: void DispatchSensorResult(
+      const SensorRecord &_sensor,
+      const gz::rendering::remote::SensorResultItem &_item);
+
+  private: std::unique_ptr<StaticMujocoPhysicsPlugin> physics;
+  private: std::optional<gz::physics::Identity> enginePhysId;
+  private: std::optional<gz::physics::Identity> worldPhysId;
+
+  private: gz::rendering::remote::RemoteTransport remoteTransport;
+  private: std::shared_ptr<gz::rendering::remote::RemoteTransport::Publisher> deltaPub;
+  private: bool sabConnected = false;
+  private: bool handshakeDone = false;
+  private: uint64_t clientId = 1;
+  private: uint64_t worldEpoch = 1;
+  private: uint64_t deltaSeq = 0;
+  private: uint64_t sensorBatchSeq = 0;
+
+  private: gz::transport::wasm::MessagePortNode transportNode;
+
+  private: std::string worldName = "shapes";
+  private: std::string assetBaseUrl;
+  private: double stepSize = 0.002;
+  private: bool paused = false;
+  private: uint32_t pendingForceSteps = 0;
+  private: uint32_t sensorTimeoutMs = 250;
+  private: double sensorBackoffUntilRealTime = 0.0;
+  private: double lastStatsRealTime = -1.0;
+  private: double lastPosePubRealTime = -1.0;
+  private: double rtfWindowSim = 0.0;
+  private: double rtfWindowReal = 0.0;
+
+  private: SimStatsSnapshot stats;
+
+  private: std::vector<ModelRecord> models;
+  private: std::vector<LinkRecord> links;
+  private: std::vector<SensorRecord> sensors;
+  private: std::vector<DiffDriveConfig> diffDrives;
+  private: std::unordered_map<uint64_t, size_t> entityIdToLinkIdx;
+  private: std::unordered_map<std::string, size_t> nameToLinkIdx;
+  private: std::unordered_map<size_t, ActiveWrench> activeWrenches;
+
+  // Initial batch built from SDF for immediate broadcast & scene info
+  private: gz::rendering::remote::SceneDeltaBatch initialBatch;
+  private: gz::rendering::remote::SensorBufferPoolCache sensorPoolCache;
+};
+
+}  // namespace wasm
+}  // namespace sim
+}  // namespace gz
+
+#endif
