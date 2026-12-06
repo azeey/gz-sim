@@ -49,6 +49,7 @@ use crate::remote_v2::{
     bevy_camera_transform_to_gz_pose, camera_uv_to_gz_ray, collect_v2_mesh_snaps,
     cpu_hit_aabb, pose3d_to_gz_pos_rot,
 };
+use crate::sab_ring;
 use crate::scene_sync::{SceneSyncState, spawn_world_root_system};
 use crate::sun_shadows::{SunShadowSettings, sun_shadow_system};
 use crate::web_transport::WebAssetQueue;
@@ -80,6 +81,7 @@ enum WebCmd {
         start_gz: Vec3,
         end_gz: Vec3,
     },
+    ReattachSab,
 }
 
 #[derive(Clone)]
@@ -111,6 +113,7 @@ struct WebSharedBridge {
     cmds: Vec<WebCmd>,
     settings_json: String,
     stats_json: String,
+    sensor_stats_json: String,
     entities_json: String,
     camera_pose_json: String,
     pick: WebPickSnapshot,
@@ -125,6 +128,7 @@ impl Default for WebSharedBridge {
                 "{{\"backend\":\"Bevy 0.20 WebGPU\",\"tier\":\"high\",\"tier_code\":2,\"feature_flags\":0,\"supported_features\":{supported},\"exposure_ev\":11.0,\"ibl_intensity\":350.0,\"env_map_url\":\"\",\"gi_enabled\":false}}"
             ),
             stats_json: "{\"fps\":0.0,\"frame_ms\":0.0,\"visual_count\":0,\"mesh_count\":0,\"light_count\":0,\"node_count\":0,\"ws_connected\":false,\"backend\":\"Bevy 0.20 WebGPU\",\"tier\":\"high\",\"width\":1280,\"height\":720,\"deltas_received\":0}".to_string(),
+            sensor_stats_json: "{\"sensor_count\":0,\"sensor_frames\":0,\"last_batch_seq\":0,\"sab_mode\":false,\"sab_sensor_pool_ready\":false}".to_string(),
             entities_json: "[]".to_string(),
             camera_pose_json: "{\"pos\":[3.5,-3.8,2.4],\"quat\":[0.0,0.0,0.0,1.0],\"hfov_rad\":1.0472,\"aspect\":1.7778,\"width\":1280,\"height\":720}".to_string(),
             pick: WebPickSnapshot::default(),
@@ -524,7 +528,9 @@ fn spawn_web_overlays_system(
 
 #[allow(clippy::too_many_arguments)]
 fn web_bridge_input_system(
+    mut commands: Commands,
     mut state: ResMut<V2ServerState>,
+    mut sync: ResMut<SceneSyncState>,
     mut quality: ResMut<QualityState>,
     mut gi: ResMut<GiBakeState>,
     mut images: ResMut<Assets<Image>>,
@@ -605,6 +611,12 @@ fn web_bridge_input_system(
                 overlay.force_visible = visible;
                 overlay.force_start_gz = start_gz;
                 overlay.force_end_gz = end_gz;
+            }
+            WebCmd::ReattachSab => {
+                state.reattach_sab_transport(&mut commands, &mut sync, &mut quality);
+                overlay.selected_entity_id = None;
+                overlay.cached_entries.clear();
+                overlay.cached_meta_geom_ver = u64::MAX;
             }
         }
     }
@@ -812,6 +824,7 @@ fn web_bridge_publish_and_overlay_system(
     );
 
     let (node_count, light_count, ws_connected, deltas_received) = state.stats_counts();
+    let (sensor_count, sensor_frames, last_batch_seq, sab_mode) = state.sensor_stats();
     let visual_count = overlay
         .cached_entries
         .iter()
@@ -832,10 +845,19 @@ fn web_bridge_publish_and_overlay_system(
         height,
         deltas_received,
     );
+    let sensor_stats_json = format!(
+        "{{\"sensor_count\":{},\"sensor_frames\":{},\"last_batch_seq\":{},\"sab_mode\":{},\"sab_sensor_pool_ready\":{}}}",
+        sensor_count,
+        sensor_frames,
+        last_batch_seq,
+        sab_mode,
+        sab_ring::is_sab_sensor_pool_installed(),
+    );
 
     if let Ok(mut g) = bridge().lock() {
         g.settings_json = settings_json;
         g.stats_json = stats_json;
+        g.sensor_stats_json = sensor_stats_json;
         g.camera_pose_json = cam_pose_json;
         g.pick.cam_pose = cam_pose;
         g.pick.hfov_rad = orbit.hfov_rad as f64;
@@ -855,24 +877,16 @@ fn web_bridge_publish_and_overlay_system(
 }
 
 // ============================================================================
-// Exported #[wasm_bindgen] Public API (18 functions matching #174 contract)
+// Exported #[wasm_bindgen] Public API (18 W1 functions + Phase W2 SAB exports)
 // ============================================================================
 
-#[wasm_bindgen]
-pub fn start_bevy_v2(
+fn launch_bevy_v2_app(
     canvas_selector: &str,
-    ws_url: &str,
+    endpoint: &str,
     asset_base_url: &str,
     env_map_url: &str,
     quality_str: &str,
 ) {
-    console_error_panic_hook::set_once();
-
-    if APP_STARTED.set(()).is_err() {
-        warn!("[bevy-v2-web] start_bevy_v2 called more than once; ignoring duplicate start");
-        return;
-    }
-
     let initial_tier = QualityTier::parse(quality_str).unwrap_or(QualityTier::High);
     let mut quality = QualityState::default();
     quality.tier = initial_tier;
@@ -887,7 +901,7 @@ pub fn start_bevy_v2(
 
     let v2_cfg = V2ServerConfig {
         session: "web".to_string(),
-        endpoint: ws_url.to_string(),
+        endpoint: endpoint.to_string(),
         width: 1280,
         height: 720,
         target_fps: 60.0,
@@ -994,6 +1008,61 @@ pub fn start_bevy_v2(
         );
 
     app.run();
+}
+
+#[wasm_bindgen]
+pub fn start_bevy_v2(
+    canvas_selector: &str,
+    ws_url: &str,
+    asset_base_url: &str,
+    env_map_url: &str,
+    quality_str: &str,
+) {
+    console_error_panic_hook::set_once();
+
+    if APP_STARTED.set(()).is_err() {
+        warn!("[bevy-v2-web] start_bevy_v2 called more than once; ignoring duplicate start");
+        return;
+    }
+
+    launch_bevy_v2_app(
+        canvas_selector,
+        ws_url,
+        asset_base_url,
+        env_map_url,
+        quality_str,
+    );
+}
+
+/// Start (or re-attach) Bevy 0.20 WebGPU in zero-copy in-browser `SharedArrayBuffer`
+/// mode for serverless `gz-sim` Wasm Worker simulation + async WebGPU sensors.
+#[wasm_bindgen]
+pub fn start_bevy_v2_sab(
+    canvas_selector: &str,
+    sab_control: js_sys::SharedArrayBuffer,
+    sab_sensor_pool: js_sys::SharedArrayBuffer,
+    asset_base_url: &str,
+    env_map_url: &str,
+    quality_str: &str,
+) {
+    console_error_panic_hook::set_once();
+
+    let _ = sab_ring::install_sab_control(sab_control);
+    sab_ring::install_sab_sensor_pool(sab_sensor_pool);
+
+    if APP_STARTED.set(()).is_err() {
+        info!("[bevy-v2-sab] Re-attaching SharedArrayBuffer transport to running Bevy app");
+        push_cmd(WebCmd::ReattachSab);
+        return;
+    }
+
+    launch_bevy_v2_app(
+        canvas_selector,
+        "sab://local",
+        asset_base_url,
+        env_map_url,
+        quality_str,
+    );
 }
 
 #[wasm_bindgen]
@@ -1209,6 +1278,14 @@ pub fn get_live_stats_json() -> String {
     bridge()
         .lock()
         .map(|g| g.stats_json.clone())
+        .unwrap_or_else(|_| "{}".to_string())
+}
+
+#[wasm_bindgen]
+pub fn get_sensor_stats_json() -> String {
+    bridge()
+        .lock()
+        .map(|g| g.sensor_stats_json.clone())
         .unwrap_or_else(|_| "{}".to_string())
 }
 

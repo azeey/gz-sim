@@ -23,11 +23,8 @@
 //!   `RayTable` + intensity + multi-return + semantic ID), `ThermalCamera`, and
 //!   `SegmentationCamera`.
 
-#[cfg(not(target_arch = "wasm32"))]
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
-#[cfg(not(target_arch = "wasm32"))]
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI};
 #[cfg(not(target_arch = "wasm32"))]
 use std::fs;
@@ -38,7 +35,7 @@ use std::sync::atomic::AtomicBool;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 #[cfg(target_arch = "wasm32")]
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -49,14 +46,13 @@ use bevy::diagnostic::FrameCount;
 use bevy::ecs::system::SystemParam;
 use bevy::camera::visibility::RenderLayers;
 use bevy::camera::{
-    Exposure, Hdr, OrthographicProjection, ScalingMode,
+    Exposure, Hdr, ImageRenderTarget, OrthographicProjection, RenderTarget, ScalingMode,
 };
 #[cfg(not(target_arch = "wasm32"))]
-use bevy::camera::{ImageRenderTarget, RenderTarget, ShadowLodOrigin};
+use bevy::camera::ShadowLodOrigin;
+use bevy::core_pipeline::prepass::{DepthPrepass, ViewPrepassTextures};
 #[cfg(not(target_arch = "wasm32"))]
-use bevy::core_pipeline::prepass::{
-    DepthPrepass, MotionVectorPrepass, NormalPrepass, ViewPrepassTextures,
-};
+use bevy::core_pipeline::prepass::{MotionVectorPrepass, NormalPrepass};
 use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::gltf::GltfAssetLabel;
 use bevy::image::{ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor};
@@ -80,25 +76,16 @@ use bevy::post_process::bloom::Bloom;
 use bevy::prelude::*;
 #[cfg(not(target_arch = "wasm32"))]
 use bevy::render::camera::{MipBias, TemporalJitter};
-#[cfg(not(target_arch = "wasm32"))]
 use bevy::render::extract_resource::{ExtractResource, ExtractResourcePlugin};
-#[cfg(not(target_arch = "wasm32"))]
 use bevy::render::render_asset::RenderAssets;
-use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
-#[cfg(not(target_arch = "wasm32"))]
-use bevy::render::render_resource::TextureUsages;
-#[cfg(not(target_arch = "wasm32"))]
+use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat, TextureUsages};
 use bevy::render::renderer::{RenderDevice, RenderGraph, RenderGraphSystems, RenderQueue};
-#[cfg(not(target_arch = "wasm32"))]
 use bevy::render::sync_world::MainEntity;
-#[cfg(not(target_arch = "wasm32"))]
 use bevy::render::texture::GpuImage;
+use bevy::render::view::{ExtractedView, Msaa, ViewDepthStencilTexture};
+use bevy::render::{Render, RenderApp};
 #[cfg(not(target_arch = "wasm32"))]
-use bevy::render::view::{ExtractedView, ViewDepthStencilTexture};
-use bevy::render::view::Msaa;
-use bevy::render::RenderApp;
-#[cfg(not(target_arch = "wasm32"))]
-use bevy::render::{Render, RenderSystems};
+use bevy::render::RenderSystems;
 use bytemuck::{Pod, Zeroable};
 use crossbeam_channel::Sender;
 #[cfg(not(target_arch = "wasm32"))]
@@ -129,6 +116,8 @@ use crate::zenoh_ffi::{
     ReceivedSample, ZenohPublisher, ZenohQueryable, ZenohSession, ZenohWakeSubscriber,
 };
 #[cfg(target_arch = "wasm32")]
+use crate::sab_ring;
+#[cfg(target_arch = "wasm32")]
 use crate::web_transport::{WebAssetEvent, WebAssetQueue, WebSocketTransport};
 #[cfg(target_arch = "wasm32")]
 type V2Transport = WebSocketTransport;
@@ -137,7 +126,6 @@ type V2Transport = WebSocketTransport;
 // WGSL Compute Shaders (Unified Two-Level SAH BVH Raytracer + RGB-D Depth)
 // ============================================================================
 
-#[cfg(not(target_arch = "wasm32"))]
 const V2_RGBD_DEPTH_WGSL: &str = r#"
 struct RgbdDepthParams {
     width: u32,
@@ -164,8 +152,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let d = textureLoad(depth_tex, vec2<i32>(i32(gid.x), i32(gid.y)), 0);
-    let pos_inf = bitcast<f32>(0x7f800000u);
-    let neg_inf = bitcast<f32>(0xff800000u);
+    var pos_inf_bits: u32 = 0x7f800000u;
+    var neg_inf_bits: u32 = 0xff800000u;
+    let pos_inf = bitcast<f32>(pos_inf_bits);
+    let neg_inf = bitcast<f32>(neg_inf_bits);
     var res = pos_inf;
     if (d > 1e-12) {
         let z = params.near_plane / d;
@@ -186,7 +176,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#;
 
-#[cfg(not(target_arch = "wasm32"))]
 const V2_RAYTRACE_WGSL: &str = r#"
 struct BvhNode {
     bmin: vec3<f32>,
@@ -357,8 +346,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
-    let pos_inf = bitcast<f32>(0x7f800000u);
-    let neg_inf = bitcast<f32>(0xff800000u);
+    var pos_inf_bits: u32 = 0x7f800000u;
+    var neg_inf_bits: u32 = 0xff800000u;
+    let pos_inf = bitcast<f32>(pos_inf_bits);
+    let neg_inf = bitcast<f32>(neg_inf_bits);
 
     if (params.tlas_node_count == 0u) {
         let miss_aux = select(0.0, params.ambient_temp, params.mode == 2u);
@@ -497,7 +488,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 // GPU POD Structs
 // ============================================================================
 
-#[cfg(not(target_arch = "wasm32"))]
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 struct V2RgbdDepthParams {
@@ -589,7 +579,6 @@ pub struct V2TraceParams {
     seg_type: u32,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 struct V2RayHitOut {
@@ -3184,7 +3173,6 @@ impl V2BvhCache {
     }
 
     /// CPU fallback for GPU compute raytracing (used only if GPU handles are not yet captured on frame 0).
-    #[cfg(not(target_arch = "wasm32"))]
     fn trace_rays_cpu(
         &self,
         params: &V2TraceParams,
@@ -3364,7 +3352,6 @@ pub(crate) struct MeshInstanceSnap {
 // GPU Compute Pipeline for Direct Lidar / RayTable / Thermal / Segmentation
 // ============================================================================
 
-#[cfg(not(target_arch = "wasm32"))]
 #[derive(Resource, Clone, Default)]
 pub struct V2SharedGpuHandles(pub Arc<OnceLock<(RenderDevice, RenderQueue)>>);
 
@@ -3894,7 +3881,6 @@ pub struct V2ViewportRenderJob {
     pub started_at: Instant,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone)]
 pub struct V2RasterSensorJob {
     pub item_index: usize,
@@ -3915,7 +3901,6 @@ pub struct V2RasterSensorJob {
     pub started_at: Instant,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone)]
 pub struct V2ComputeSensorJob {
     pub item_index: usize,
@@ -3966,11 +3951,32 @@ pub struct V2ExtractedFrame {
 }
 
 /// Deferred sensor batch waiting 1 frame for newly spawned sensor cameras to materialize.
-#[cfg(not(target_arch = "wasm32"))]
 struct DeferredSensorBatch {
     trig: SensorBatchTrigger,
     reply_tx: Sender<Vec<Vec<u8>>>,
+    #[allow(dead_code)]
     rx_at: Instant,
+}
+
+#[cfg(target_arch = "wasm32")]
+#[derive(Clone)]
+pub struct V2WasmPendingSensorBatch {
+    pub world_epoch: u64,
+    pub batch_seq: u64,
+    pub sim_time: f64,
+    pub precomputed: Vec<(usize, SensorResultItem)>,
+    pub compute_jobs: Vec<V2ComputeSensorJob>,
+    pub(crate) bvh_snap: Option<Arc<V2BvhCache>>,
+    pub raster_jobs: Vec<V2RasterSensorJob>,
+    pub reply_tx: Sender<Vec<Vec<u8>>>,
+    pub sensor_frames_rendered: Arc<AtomicU64>,
+}
+
+#[cfg(target_arch = "wasm32")]
+#[derive(Resource, Clone, Default, ExtractResource)]
+#[extract_app(RenderApp)]
+pub struct V2WasmExtractedSensors {
+    pub sensor_batch: Option<V2WasmPendingSensorBatch>,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -4059,8 +4065,11 @@ pub struct V2ServerState {
     rt_gpu: Arc<Mutex<V2RaytraceGpuState>>,
     #[cfg(not(target_arch = "wasm32"))]
     sensor_pools: Arc<Mutex<SensorPoolManager>>,
-    #[cfg(not(target_arch = "wasm32"))]
     deferred_sensor_batches: VecDeque<DeferredSensorBatch>,
+    #[cfg(target_arch = "wasm32")]
+    sensor_frames_rendered: Arc<AtomicU64>,
+    #[cfg(target_arch = "wasm32")]
+    last_sensor_batch_seq: u64,
     #[cfg(not(target_arch = "wasm32"))]
     consecutive_flush_ticks: u32,
     env_warmup_ticks: u32,
@@ -4131,8 +4140,11 @@ impl V2ServerState {
             rt_gpu: Arc::new(Mutex::new(V2RaytraceGpuState::default())),
             #[cfg(not(target_arch = "wasm32"))]
             sensor_pools,
-            #[cfg(not(target_arch = "wasm32"))]
             deferred_sensor_batches: VecDeque::new(),
+            #[cfg(target_arch = "wasm32")]
+            sensor_frames_rendered: Arc::new(AtomicU64::new(0)),
+            #[cfg(target_arch = "wasm32")]
+            last_sensor_batch_seq: 0,
             #[cfg(not(target_arch = "wasm32"))]
             consecutive_flush_ticks: 0,
             env_warmup_ticks: 6,
@@ -4261,7 +4273,7 @@ impl V2ServerState {
                 pools.remove_sensor(sid);
             }
             #[cfg(target_arch = "wasm32")]
-            let _ = sid;
+            crate::sab_ring::sab_sensor_remove(sid);
             if let Some(ent) = s.cam_entity {
                 if let Ok(mut e) = commands.get_entity(ent) {
                     e.despawn();
@@ -4860,6 +4872,8 @@ impl V2ServerState {
                     if let Ok(mut pools) = self.sensor_pools.lock() {
                         pools.remove_sensor(sid);
                     }
+                    #[cfg(target_arch = "wasm32")]
+                    crate::sab_ring::sab_sensor_remove(sid);
                     if let Some(ent) = s.cam_entity {
                         if let Ok(mut e) = commands.get_entity(ent) {
                             e.despawn();
@@ -6061,7 +6075,7 @@ impl V2ServerState {
             }
         }
         #[cfg(target_arch = "wasm32")]
-        let _ = (client_id, images, quality);
+        let _ = client_id;
 
         // Check if existing sensor has same kind & dims -> update in place
         let same_in_place = self
@@ -6146,8 +6160,7 @@ impl V2ServerState {
         #[allow(unused_mut)]
         let mut near_plane = 0.05f32;
 
-        // Raster camera sensors (Camera, DepthCamera, RgbdCamera, WideAngleCamera) — native only
-        #[cfg(not(target_arch = "wasm32"))]
+        // Raster camera sensors (Camera, DepthCamera, RgbdCamera, WideAngleCamera)
         if !s.is_viewport
             && matches!(
                 s.kind,
@@ -7810,7 +7823,41 @@ impl V2ServerState {
         Arc::new(self.bvh.clone())
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn sensor_stats(&self) -> (usize, u64, u64, bool) {
+        let sensor_count: usize = self.namespaces.values().map(|ns| ns.sensors.len()).sum();
+        let is_sab = self.transport.as_ref().is_some_and(|tr| tr.is_sab);
+        (
+            sensor_count,
+            self.sensor_frames_rendered.load(Ordering::Relaxed),
+            self.last_sensor_batch_seq,
+            is_sab,
+        )
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn reattach_sab_transport(
+        &mut self,
+        commands: &mut Commands,
+        sync: &mut SceneSyncState,
+        quality: &mut QualityState,
+    ) {
+        let ns_keys: Vec<String> = self.namespaces.keys().cloned().collect();
+        for ns in ns_keys {
+            self.clear_namespace(&ns, commands);
+        }
+        self.clients.clear();
+        self.authoritative_present = false;
+        self.authoritative_client_id = 0;
+        self.world_epoch = self.world_epoch.wrapping_add(1).max(1);
+        self.world_latest_seq = 0;
+        self.deferred_sensor_batches.clear();
+        self.cfg.endpoint = "sab://local".to_string();
+        self.transport = V2Transport::open(&self.cfg.session, &self.cfg.endpoint);
+        sync.geometry_version = sync.geometry_version.wrapping_add(1);
+        quality.dirty = true;
+    }
+
     fn prepare_compute_sensor_job(
         &self,
         item_index: usize,
@@ -8376,7 +8423,6 @@ fn hits_to_sensor_result_item(
 // Camera Helpers
 // ============================================================================
 
-#[cfg(not(target_arch = "wasm32"))]
 fn create_rgba_render_image(images: &mut Assets<Image>, width: u32, height: u32) -> Handle<Image> {
     let size = Extent3d {
         width: width.max(1),
@@ -10237,14 +10283,17 @@ pub fn v2_server_update_system(
     }
 }
 
-/// Main Protocol v2 update loop on `wasm32-unknown-unknown` (WebSocket transport +
-/// direct `<canvas>` rendering, zero SHM/sensor readback overhead).
+/// Main Protocol v2 update loop on `wasm32-unknown-unknown` (WebSocket OR
+/// `SharedArrayBuffer` transport + direct `<canvas>` rendering + non-blocking
+/// async WebGPU raster & compute sensors).
 #[cfg(target_arch = "wasm32")]
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn v2_server_update_system(
     mut commands: Commands,
     mut state: ResMut<V2ServerState>,
     mut sync: ResMut<SceneSyncState>,
+    mut extracted_sensors: ResMut<V2WasmExtractedSensors>,
+    gpu_handles: Res<V2SharedGpuHandles>,
     assets: V2ServerAssets,
     mut clear_color: ResMut<ClearColor>,
     mut quality: ResMut<QualityState>,
@@ -10265,6 +10314,8 @@ pub fn v2_server_update_system(
         mut vis_q,
         mut cam_q,
     } = queries;
+
+    extracted_sensors.sensor_batch = None;
 
     let Some(world_root) = sync.world_root else {
         return;
@@ -10287,6 +10338,11 @@ pub fn v2_server_update_system(
     }
     if !vp_enabled.0 {
         vp_enabled.0 = true;
+    }
+
+    // 0. Poll lock-free SharedArrayBuffer `sim_to_ren` control ring (no-op in WS mode)
+    if let Some(ref mut tr) = state.transport {
+        tr.poll_incoming();
     }
 
     // 1. Drain disconnects & idle overlay client GC
@@ -10313,7 +10369,7 @@ pub fn v2_server_update_system(
         state.last_gc_check = Instant::now();
     }
 
-    // 2. Drain ALL pending SceneDeltaBatch updates from the WebSocket bridge
+    // 2. Drain ALL pending SceneDeltaBatch updates before any sensor batch or RPC
     let deltas: Vec<SceneDeltaBatch> = state
         .transport
         .as_ref()
@@ -10328,10 +10384,54 @@ pub fn v2_server_update_system(
         })
         .unwrap_or_default();
 
+    // Snapshot pre-delta Bevy world matrices ONLY for nodes (and descendants) referenced by
+    // incoming TransformUpdates so same-tick compute sensors & RayPick see exact poses.
+    let mut moved_ids: HashSet<u64> = HashSet::new();
+    for b in &deltas {
+        for t in &b.transforms {
+            moved_ids.insert(t.node_id);
+        }
+    }
+    let old_node_mats: Vec<(String, u64, Mat4)> = if !moved_ids.is_empty() {
+        let mut snap = Vec::new();
+        for (ns_name, ns) in &state.namespaces {
+            if !moved_ids.iter().any(|id| ns.nodes.contains_key(id)) {
+                continue;
+            }
+            for (&nid, rec) in &ns.nodes {
+                let mut affected = moved_ids.contains(&nid);
+                if !affected {
+                    let mut cur_parent = rec.spec.parent_id;
+                    for _ in 0..16 {
+                        if cur_parent == 0 {
+                            break;
+                        }
+                        if moved_ids.contains(&cur_parent) {
+                            affected = true;
+                            break;
+                        }
+                        cur_parent = ns
+                            .nodes
+                            .get(&cur_parent)
+                            .map(|p| p.spec.parent_id)
+                            .unwrap_or(0);
+                    }
+                }
+                if affected {
+                    snap.push((ns_name.clone(), nid, state.compute_world_mat_bevy(ns_name, nid)));
+                }
+            }
+        }
+        snap
+    } else {
+        Vec::new()
+    };
+
     let mut any_structural_change = false;
+    let mut any_mesh_transform_changed = false;
     for batch in &deltas {
         let mut meta_q = meta_set.p1();
-        let (sc, _) = state.apply_delta_batch(
+        let (sc, mc) = state.apply_delta_batch(
             batch,
             world_root,
             &mut commands,
@@ -10349,13 +10449,367 @@ pub fn v2_server_update_system(
             &mut web_assets,
         );
         any_structural_change |= sc;
+        any_mesh_transform_changed |= mc;
     }
     if any_structural_change {
         state.last_structural_delta_at = Instant::now();
     }
 
-    // 3. Process incoming control RPCs from the WebSocket bridge
-    let empty_deltas: HashMap<(String, u64), Mat4> = HashMap::new();
+    let mut tick_bvh_deltas: HashMap<(String, u64), Mat4> = HashMap::new();
+    if any_mesh_transform_changed && !old_node_mats.is_empty() {
+        for (ns_name, nid, old_mat) in old_node_mats {
+            let new_mat = state.compute_world_mat_bevy(&ns_name, nid);
+            if old_mat.abs_diff_eq(new_mat, 1e-6) {
+                continue;
+            }
+            if old_mat.determinant().abs() > 1e-12 {
+                tick_bvh_deltas.insert((ns_name, nid), new_mat * old_mat.inverse());
+            }
+        }
+    }
+
+    // Re-sync sensor camera quality whenever QualityState changed
+    if quality.dirty {
+        state.quality_sync_ver = state.quality_sync_ver.wrapping_add(1);
+    }
+    let q_ver = state.quality_sync_ver;
+    for ns in state.namespaces.values_mut() {
+        for s in ns.sensors.values_mut() {
+            if let Some(ce) = s.cam_entity {
+                if s.synced_quality_ver != q_ver {
+                    let is_depth_only = s.spec.kind == SensorKind::DepthCamera
+                        && (s.spec.output_mask & (SENSOR_OUT_RGB | SENSOR_OUT_RGBA)) == 0;
+                    let mut ec = commands.entity(ce);
+                    apply_v2_camera_quality(
+                        &mut ec,
+                        &quality,
+                        Some(&gi),
+                        false,
+                        is_depth_only,
+                        None,
+                        None,
+                    );
+                    s.synced_quality_ver = q_ver;
+                }
+            }
+        }
+    }
+
+    // 3. STRICT PRIORITY: Process pending SensorBatch RPCs (async WebGPU readback, zero stall!)
+    let mut next_sensor_batch: Option<DeferredSensorBatch> =
+        state.deferred_sensor_batches.pop_front();
+    if next_sensor_batch.is_none() {
+        if let Some(rpc) = state
+            .transport
+            .as_ref()
+            .and_then(|tr| tr.sensor_batch_rx.try_recv().ok())
+        {
+            if let Some(trig) = decode_sensor_batch_trigger(&rpc.payload) {
+                next_sensor_batch = Some(DeferredSensorBatch {
+                    trig,
+                    reply_tx: rpc.reply_tx,
+                    rx_at: rpc.rx_at,
+                });
+            } else {
+                let empty = SensorBatchResult {
+                    world_epoch: state.world_epoch,
+                    ..Default::default()
+                };
+                let _ = rpc.reply_tx.send(vec![encode_sensor_batch_result(&empty)]);
+            }
+        }
+    }
+
+    if let Some(sb) = next_sensor_batch {
+        state.touch_client(sb.trig.client_id);
+
+        // If structural deltas spawned nodes/sensors on this exact tick OR any requested raster
+        // sensor camera hasn't materialized in ECS yet, defer 1 tick so Commands flush cleanly.
+        let mut need_defer = any_structural_change;
+        let mut has_compute = false;
+        for item in &sb.trig.items {
+            if let Some(ns_name) = state.find_sensor_ns_and_id(sb.trig.client_id, item.sensor_id) {
+                if let Some(s) = state
+                    .namespaces
+                    .get(&ns_name)
+                    .and_then(|ns| ns.sensors.get(&item.sensor_id))
+                {
+                    if matches!(
+                        s.spec.kind,
+                        SensorKind::GpuRays
+                            | SensorKind::ThermalCamera
+                            | SensorKind::SegmentationCamera
+                    ) {
+                        has_compute = true;
+                    }
+                    if let Some(ce) = s.cam_entity {
+                        if cam_q.get(ce).is_err() {
+                            need_defer = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if need_defer {
+            state.deferred_sensor_batches.push_front(sb);
+            for ns in state.namespaces.values() {
+                for s in ns.sensors.values() {
+                    if let Some(ce) = s.cam_entity {
+                        if let Ok((mut cam, _, _)) = cam_q.get_mut(ce) {
+                            if cam.is_active {
+                                cam.is_active = false;
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            state.last_sensor_batch_seq = sb.trig.batch_seq;
+
+            if has_compute {
+                let snaps = collect_v2_mesh_snaps(&meta_set.p0(), &tick_bvh_deltas);
+                state
+                    .bvh
+                    .rebuild_tlas_if_needed(sync.geometry_version, &meshes, &snaps);
+            }
+
+            let precomputed: Vec<(usize, SensorResultItem)> = Vec::new();
+            let mut prepared_compute: Vec<V2ComputeSensorJob> = Vec::new();
+            let mut raster_jobs: Vec<V2RasterSensorJob> = Vec::new();
+            let mut activated_sensor_cams: HashSet<Entity> = HashSet::new();
+
+            for (item_idx, item) in sb.trig.items.iter().enumerate() {
+                let Some(ns_name) = state.find_sensor_ns_and_id(sb.trig.client_id, item.sensor_id)
+                else {
+                    continue;
+                };
+                let spec_opt = state
+                    .namespaces
+                    .get(&ns_name)
+                    .and_then(|ns| ns.sensors.get(&item.sensor_id))
+                    .map(|s| s.spec.clone());
+                let Some(spec) = spec_opt else { continue };
+
+                match spec.kind {
+                    SensorKind::GpuRays
+                    | SensorKind::ThermalCamera
+                    | SensorKind::SegmentationCamera => {
+                        if let Some(job) = state.prepare_compute_sensor_job(item_idx, &spec, item) {
+                            prepared_compute.push(job);
+                        }
+                    }
+                    SensorKind::Camera
+                    | SensorKind::DepthCamera
+                    | SensorKind::RgbdCamera
+                    | SensorKind::WideAngleCamera => {
+                        let out_mask = if item.output_mask != 0 {
+                            item.output_mask
+                        } else {
+                            spec.output_mask
+                        };
+                        let w = if item.width > 0 { item.width } else { spec.width }.max(1);
+                        let h = if item.height > 0 { item.height } else { spec.height }.max(1);
+
+                        let want_depth = matches!(
+                            spec.kind,
+                            SensorKind::DepthCamera | SensorKind::RgbdCamera
+                        ) && (out_mask == 0 || (out_mask & SENSOR_OUT_DEPTH) != 0);
+                        let want_rgb = match spec.kind {
+                            SensorKind::Camera | SensorKind::WideAngleCamera => true,
+                            SensorKind::RgbdCamera => {
+                                out_mask == 0
+                                    || (out_mask & (SENSOR_OUT_RGB | SENSOR_OUT_RGBA)) != 0
+                            }
+                            SensorKind::DepthCamera => {
+                                (out_mask & (SENSOR_OUT_RGB | SENSOR_OUT_RGBA)) != 0
+                            }
+                            _ => false,
+                        };
+
+                        let rec = state
+                            .namespaces
+                            .get_mut(&ns_name)
+                            .and_then(|ns| ns.sensors.get_mut(&item.sensor_id));
+                        let Some(rec) = rec else { continue };
+                        let Some(cam_ent) = rec.cam_entity else { continue };
+
+                        // Dynamic resize if requested dimensions differ
+                        if rec.spec.width != w || rec.spec.height != h {
+                            let new_img = create_rgba_render_image(&mut images, w, h);
+                            rec.color_image = Some(new_img.clone());
+                            rec.spec.width = w;
+                            rec.spec.height = h;
+                            rec.color_target_active = true;
+                            commands
+                                .entity(cam_ent)
+                                .insert(RenderTarget::Image(ImageRenderTarget::from(new_img)));
+                        }
+
+                        if want_rgb {
+                            if !rec.color_target_active {
+                                if let Some(ref handle) = rec.color_image {
+                                    commands
+                                        .entity(cam_ent)
+                                        .remove::<DepthPrepass>()
+                                        .insert(RenderTarget::Image(ImageRenderTarget::from(
+                                            handle.clone(),
+                                        )));
+                                    rec.color_target_active = true;
+                                }
+                            }
+                        } else if rec.color_target_active {
+                            commands
+                                .entity(cam_ent)
+                                .insert((
+                                    RenderTarget::None {
+                                        size: UVec2::new(w, h),
+                                    },
+                                    DepthPrepass,
+                                ));
+                            rec.color_target_active = false;
+                        }
+
+                        let new_tf = gz_pose_to_bevy_camera_transform(&item.world_pose);
+                        if let Ok(mut tf) = transform_q.get_mut(cam_ent) {
+                            if *tf != new_tf {
+                                *tf = new_tf;
+                            }
+                        }
+                        if let Ok((mut cam, mut proj, mut layers)) = cam_q.get_mut(cam_ent) {
+                            if !cam.is_active {
+                                cam.is_active = true;
+                            }
+                            let near = rec.near_plane as f64;
+                            let far = (rec.spec.far_clip).max(near + 1.0) * 1.1;
+                            let new_proj = make_camera_projection(
+                                w,
+                                h,
+                                rec.spec.hfov,
+                                near,
+                                far,
+                                rec.spec.is_orthographic,
+                            );
+                            if proj.get_clip_from_view() != new_proj.get_clip_from_view() {
+                                *proj = new_proj;
+                            }
+                            let new_layers =
+                                visibility_mask_to_render_layers(rec.spec.visibility_mask);
+                            if *layers != new_layers {
+                                *layers = new_layers;
+                            }
+                        }
+                        activated_sensor_cams.insert(cam_ent);
+
+                        let depth_near = if rec.spec.depth_near > 0.0 {
+                            rec.spec.depth_near as f32
+                        } else {
+                            (rec.spec.near_clip as f32).max(1e-3)
+                        };
+                        let depth_far = if rec.spec.depth_far > depth_near as f64 {
+                            rec.spec.depth_far as f32
+                        } else {
+                            (rec.spec.far_clip as f32).max(depth_near + 0.1)
+                        };
+                        raster_jobs.push(V2RasterSensorJob {
+                            item_index: item_idx,
+                            sensor_id: rec.spec.sensor_id,
+                            kind: rec.spec.kind,
+                            cam_entity: cam_ent,
+                            color_image_id: if want_rgb {
+                                rec.color_image.as_ref().map(|h| h.id())
+                            } else {
+                                None
+                            },
+                            width: w,
+                            height: h,
+                            hfov: (rec.spec.hfov as f32).clamp(0.05, 3.10),
+                            near_plane: rec.near_plane,
+                            depth_near,
+                            depth_far,
+                            output_mask: out_mask,
+                            pixel_format: rec.spec.pixel_format,
+                            want_rgb,
+                            want_depth,
+                            started_at: Instant::now(),
+                        });
+                    }
+                    _ => {}
+                }
+            }
+
+            // Deactivate untriggered sensor cameras so they incur zero WebGPU cost
+            for ns in state.namespaces.values() {
+                for s in ns.sensors.values() {
+                    if let Some(ce) = s.cam_entity {
+                        if !activated_sensor_cams.contains(&ce) {
+                            if let Ok((mut cam, _, _)) = cam_q.get_mut(ce) {
+                                if cam.is_active {
+                                    cam.is_active = false;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if raster_jobs.is_empty() {
+                // Pure compute batch (GpuRays / Thermal / Segmentation): dispatch async on WebGPU
+                // immediately (or CPU fallback before RenderApp initializes GPU handles) and wake
+                // the Worker as soon as `map_async()` resolves.
+                let bvh_snap = if prepared_compute.is_empty() {
+                    None
+                } else {
+                    Some(state.bvh_snapshot())
+                };
+                execute_wasm_compute_batch_async(
+                    state.world_epoch,
+                    sb.trig.batch_seq,
+                    sb.trig.sim_time,
+                    bvh_snap,
+                    precomputed,
+                    prepared_compute,
+                    sb.reply_tx,
+                    state.sensor_frames_rendered.clone(),
+                    &gpu_handles,
+                );
+            } else {
+                // Raster or combined raster+compute batch: pipeline everything into RenderGraph::Finish
+                // in a single CommandEncoder + non-blocking async `map_async()` readback!
+                let bvh_snap = if prepared_compute.is_empty() {
+                    None
+                } else {
+                    Some(state.bvh_snapshot())
+                };
+                extracted_sensors.sensor_batch = Some(V2WasmPendingSensorBatch {
+                    world_epoch: state.world_epoch,
+                    batch_seq: sb.trig.batch_seq,
+                    sim_time: sb.trig.sim_time,
+                    precomputed,
+                    compute_jobs: prepared_compute,
+                    bvh_snap,
+                    raster_jobs,
+                    reply_tx: sb.reply_tx,
+                    sensor_frames_rendered: state.sensor_frames_rendered.clone(),
+                });
+            }
+        }
+    } else {
+        // No sensor batch this tick -> ensure all offscreen sensor cameras are idle
+        for ns in state.namespaces.values() {
+            for s in ns.sensors.values() {
+                if let Some(ce) = s.cam_entity {
+                    if let Ok((mut cam, _, _)) = cam_q.get_mut(ce) {
+                        if cam.is_active {
+                            cam.is_active = false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Process incoming control RPCs from WebSocket / SharedArrayBuffer
     while let Some(rpc) = state
         .transport
         .as_ref()
@@ -10380,7 +10834,7 @@ pub fn v2_server_update_system(
                     &rpc.payload,
                     &meshes,
                     &meta_set.p0(),
-                    &empty_deltas,
+                    &tick_bvh_deltas,
                 );
                 let _ = rpc.reply_tx.send(vec![rep]);
             }
@@ -10389,7 +10843,7 @@ pub fn v2_server_update_system(
                 let _ = rpc.reply_tx.send(vec![rep]);
             }
             RpcKind::RayPick => {
-                let snaps = collect_v2_mesh_snaps(&meta_set.p0(), &empty_deltas);
+                let snaps = collect_v2_mesh_snaps(&meta_set.p0(), &tick_bvh_deltas);
                 let rep = state.handle_ray_pick(
                     &rpc.payload,
                     sync.geometry_version,
@@ -10419,20 +10873,31 @@ pub fn v2_server_update_system(
         }
     }
 
-    // Drain any unused sensor batch RPCs cleanly with an empty result
-    while let Some(rpc) = state
-        .transport
-        .as_ref()
-        .and_then(|tr| tr.sensor_batch_rx.try_recv().ok())
-    {
-        let empty = SensorBatchResult {
-            world_epoch: state.world_epoch,
-            ..Default::default()
-        };
-        let _ = rpc.reply_tx.send(vec![encode_sensor_batch_result(&empty)]);
+    // Re-sync sensor camera quality if a control RPC (e.g. RendererSettings) updated it
+    let q_ver_post = state.quality_sync_ver;
+    for ns in state.namespaces.values_mut() {
+        for s in ns.sensors.values_mut() {
+            if let Some(ce) = s.cam_entity {
+                if s.synced_quality_ver != q_ver_post {
+                    let is_depth_only = s.spec.kind == SensorKind::DepthCamera
+                        && (s.spec.output_mask & (SENSOR_OUT_RGB | SENSOR_OUT_RGBA)) == 0;
+                    let mut ec = commands.entity(ce);
+                    apply_v2_camera_quality(
+                        &mut ec,
+                        &quality,
+                        Some(&gi),
+                        false,
+                        is_depth_only,
+                        None,
+                        None,
+                    );
+                    s.synced_quality_ver = q_ver_post;
+                }
+            }
+        }
     }
 
-    // 4. Flush pending WebSocket replies back to the bridge
+    // 5. Flush pending replies over WebSocket OR `sab_control` (`ren_to_sim` + `Atomics.notify`)
     if let Some(ref mut tr) = state.transport {
         tr.flush_replies();
     }
@@ -10689,7 +11154,6 @@ pub(crate) fn drain_web_assets_system(
 // Render World Systems: Async 2-Slot Staging SHM Producer + Raster Sensor Readback
 // ============================================================================
 
-#[cfg(not(target_arch = "wasm32"))]
 fn align_to_256(n: u32) -> u32 {
     (n + 255) & !255
 }
@@ -11021,7 +11485,6 @@ impl V2RenderPipelines {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn capture_v2_gpu_handles_system(
     shared: Res<V2SharedGpuHandles>,
     render_device: Res<RenderDevice>,
@@ -11165,7 +11628,6 @@ fn save_shm_screenshot_png(shm_writer: &Arc<Mutex<ShmViewportWriter>>, path: &Pa
 /// Unpack strided GPU `RGBA8` readback pixels straight into a destination slice
 /// (either a zero-copy `IOSurface` / `PosixShmRing` slot or an inline wire buffer)
 /// in the exact requested Gazebo pixel format (`PF_R8G8B8`, `PF_R8G8B8A8`, `PF_B8G8R8`, `PF_L8`).
-#[cfg(not(target_arch = "wasm32"))]
 fn write_rgba_mapped_to_dst(
     mapped: &[u8],
     bpr: usize,
@@ -12238,6 +12700,1250 @@ fn v2_render_finish_system(
 }
 
 // ============================================================================
+// Wasm32 Non-Blocking Async WebGPU Sensor Pipelines & Readback
+// ============================================================================
+
+#[cfg(target_arch = "wasm32")]
+struct MapBufferState {
+    result: Option<Result<(), wgpu::BufferAsyncError>>,
+    waker: Option<std::task::Waker>,
+}
+
+#[cfg(target_arch = "wasm32")]
+struct MapBufferFuture {
+    state: Arc<Mutex<MapBufferState>>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl std::future::Future for MapBufferFuture {
+    type Output = Result<(), wgpu::BufferAsyncError>;
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let mut st = self.state.lock().unwrap();
+        if let Some(res) = st.result.take() {
+            std::task::Poll::Ready(res)
+        } else {
+            st.waker = Some(cx.waker().clone());
+            std::task::Poll::Pending
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn map_buffer_read_async(buf: &wgpu::Buffer, len: u64) -> MapBufferFuture {
+    let state = Arc::new(Mutex::new(MapBufferState {
+        result: None,
+        waker: None,
+    }));
+    let st_cb = state.clone();
+    buf.slice(..len).map_async(wgpu::MapMode::Read, move |res| {
+        let waker = {
+            let mut g = st_cb.lock().unwrap();
+            g.result = Some(res);
+            g.waker.take()
+        };
+        if let Some(w) = waker {
+            w.wake();
+        }
+    });
+    MapBufferFuture { state }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[derive(Default)]
+struct WasmSensorGpuState {
+    rgbd_pipeline: Option<wgpu::ComputePipeline>,
+    rgbd_layout: Option<wgpu::BindGroupLayout>,
+    rt_pipeline: Option<wgpu::ComputePipeline>,
+    rt_layout: Option<wgpu::BindGroupLayout>,
+    blas_nodes_buf: Option<wgpu::Buffer>,
+    blas_tris_buf: Option<wgpu::Buffer>,
+    blas_version: u64,
+    tlas_nodes_buf: Option<wgpu::Buffer>,
+    tlas_nodes_cap: u64,
+    tlas_inst_buf: Option<wgpu::Buffer>,
+    tlas_inst_cap: u64,
+    tlas_version: u64,
+}
+
+#[cfg(target_arch = "wasm32")]
+thread_local! {
+    static WASM_SENSOR_GPU: std::cell::RefCell<WasmSensorGpuState> =
+        std::cell::RefCell::new(WasmSensorGpuState::default());
+}
+
+#[cfg(target_arch = "wasm32")]
+impl WasmSensorGpuState {
+    fn ensure_rgbd(&mut self, dev: &wgpu::Device) {
+        if self.rgbd_pipeline.is_some() {
+            return;
+        }
+        let shader = dev.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("gz_v2_wasm_rgbd_depth_shader"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(V2_RGBD_DEPTH_WGSL)),
+        });
+        let bgl = dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("gz_v2_wasm_rgbd_depth_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let pl = dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("gz_v2_wasm_rgbd_depth_pl"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
+        let pipe = dev.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("gz_v2_wasm_rgbd_depth_pipe"),
+            layout: Some(&pl),
+            module: &shader,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        self.rgbd_layout = Some(bgl);
+        self.rgbd_pipeline = Some(pipe);
+    }
+
+    fn ensure_rt(&mut self, dev: &wgpu::Device) {
+        if self.rt_pipeline.is_some() {
+            return;
+        }
+        let shader = dev.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("gz_v2_wasm_rt_shader"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(V2_RAYTRACE_WGSL)),
+        });
+        let ro_storage = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+        let bgl = dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("gz_v2_wasm_rt_bgl"),
+            entries: &[
+                ro_storage(0),
+                ro_storage(1),
+                ro_storage(2),
+                ro_storage(3),
+                ro_storage(4),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let pl = dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("gz_v2_wasm_rt_pl"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
+        let pipe = dev.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("gz_v2_wasm_rt_pipe"),
+            layout: Some(&pl),
+            module: &shader,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        self.rt_layout = Some(bgl);
+        self.rt_pipeline = Some(pipe);
+    }
+
+    fn upload_bvh_if_needed(
+        &mut self,
+        dev: &wgpu::Device,
+        queue: &wgpu::Queue,
+        bvh: &V2BvhCache,
+    ) {
+        self.ensure_rt(dev);
+
+        if self.blas_nodes_buf.is_none() || self.blas_version != bvh.blas_version {
+            let dummy_node = [V2BvhNode::zeroed()];
+            let nbytes = if bvh.blas_nodes.is_empty() {
+                bytemuck::cast_slice(&dummy_node)
+            } else {
+                bytemuck::cast_slice(&bvh.blas_nodes)
+            };
+            let dummy_tri = [V2Tri::zeroed()];
+            let tbytes = if bvh.blas_tris.is_empty() {
+                bytemuck::cast_slice(&dummy_tri)
+            } else {
+                bytemuck::cast_slice(&bvh.blas_tris)
+            };
+            let nb = dev.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("gz_v2_wasm_blas_nodes"),
+                size: nbytes.len().max(32) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            queue.write_buffer(&nb, 0, nbytes);
+            let tb = dev.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("gz_v2_wasm_blas_tris"),
+                size: tbytes.len().max(48) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            queue.write_buffer(&tb, 0, tbytes);
+            self.blas_nodes_buf = Some(nb);
+            self.blas_tris_buf = Some(tb);
+            self.blas_version = bvh.blas_version;
+        }
+
+        if self.tlas_nodes_buf.is_none() || self.tlas_version != bvh.tlas_version {
+            let dummy_node = [V2BvhNode::zeroed()];
+            let nbytes = if bvh.tlas_nodes.is_empty() {
+                bytemuck::cast_slice(&dummy_node)
+            } else {
+                bytemuck::cast_slice(&bvh.tlas_nodes)
+            };
+            let dummy_inst = [V2GpuInstance::zeroed()];
+            let ibytes = if bvh.tlas_gpu_instances.is_empty() {
+                bytemuck::cast_slice(&dummy_inst)
+            } else {
+                bytemuck::cast_slice(&bvh.tlas_gpu_instances)
+            };
+            let need_n = (nbytes.len().max(32)) as u64;
+            if self.tlas_nodes_buf.is_none() || self.tlas_nodes_cap < need_n {
+                let cap = need_n.next_power_of_two().max(1024);
+                self.tlas_nodes_buf = Some(dev.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("gz_v2_wasm_tlas_nodes"),
+                    size: cap,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }));
+                self.tlas_nodes_cap = cap;
+            }
+            queue.write_buffer(self.tlas_nodes_buf.as_ref().unwrap(), 0, nbytes);
+
+            let need_i = (ibytes.len().max(144)) as u64;
+            if self.tlas_inst_buf.is_none() || self.tlas_inst_cap < need_i {
+                let cap = need_i.next_power_of_two().max(1024);
+                self.tlas_inst_buf = Some(dev.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("gz_v2_wasm_tlas_insts"),
+                    size: cap,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }));
+                self.tlas_inst_cap = cap;
+            }
+            queue.write_buffer(self.tlas_inst_buf.as_ref().unwrap(), 0, ibytes);
+            self.tlas_version = bvh.tlas_version;
+        }
+    }
+
+    /// Encode a single compute raytrace job using fresh per-job params/ray-table/output/staging
+    /// buffers so multiple compute sensors and overlapping async `map_async()` tasks never collide.
+    fn encode_raytrace_fresh(
+        &mut self,
+        dev: &wgpu::Device,
+        queue: &wgpu::Queue,
+        params: &V2TraceParams,
+        ray_table: &[V2RayTableEntry],
+        encoder: &mut wgpu::CommandEncoder,
+    ) -> Option<(wgpu::Buffer, u64)> {
+        let ray_count = params.ray_count as usize;
+        if ray_count == 0 || self.blas_nodes_buf.is_none() || self.tlas_nodes_buf.is_none() {
+            return None;
+        }
+        self.ensure_rt(dev);
+
+        let dummy_rt = [V2RayTableEntry::zeroed()];
+        let rt_bytes = if ray_table.is_empty() {
+            bytemuck::cast_slice(&dummy_rt)
+        } else {
+            bytemuck::cast_slice(ray_table)
+        };
+        let rt_buf = dev.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("gz_v2_wasm_ray_table"),
+            size: rt_bytes.len().max(32) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&rt_buf, 0, rt_bytes);
+
+        let params_buf = dev.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("gz_v2_wasm_rt_params"),
+            size: std::mem::size_of::<V2TraceParams>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&params_buf, 0, bytemuck::bytes_of(params));
+
+        let out_bytes = (ray_count * std::mem::size_of::<V2RayHitOut>()) as u64;
+        let alloc_bytes = out_bytes.max(64);
+        let out_gpu = dev.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("gz_v2_wasm_rt_out"),
+            size: alloc_bytes,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let out_staging = dev.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("gz_v2_wasm_rt_staging"),
+            size: alloc_bytes,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let bg = dev.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("gz_v2_wasm_rt_bg"),
+            layout: self.rt_layout.as_ref().unwrap(),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.blas_nodes_buf.as_ref().unwrap().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.blas_tris_buf.as_ref().unwrap().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.tlas_nodes_buf.as_ref().unwrap().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: self.tlas_inst_buf.as_ref().unwrap().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: rt_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: params_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: out_gpu.as_entire_binding(),
+                },
+            ],
+        });
+
+        {
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("gz_v2_wasm_rt_pass"),
+                timestamp_writes: None,
+            });
+            cpass.set_pipeline(self.rt_pipeline.as_ref().unwrap());
+            cpass.set_bind_group(0, &bg, &[]);
+            cpass.dispatch_workgroups((params.ray_count).div_ceil(64), 1, 1);
+        }
+        encoder.copy_buffer_to_buffer(&out_gpu, 0, &out_staging, 0, out_bytes);
+        Some((out_staging, out_bytes))
+    }
+
+    /// Encode a single RGB-D depth extraction compute pass using fresh per-job buffers.
+    fn encode_rgbd_depth_fresh(
+        &mut self,
+        dev: &wgpu::Device,
+        queue: &wgpu::Queue,
+        depth_view: &wgpu::TextureView,
+        job: &V2RasterSensorJob,
+        encoder: &mut wgpu::CommandEncoder,
+    ) -> Option<(wgpu::Buffer, u64)> {
+        let depth_bytes = (job.width as u64) * (job.height as u64) * 4;
+        if depth_bytes == 0 {
+            return None;
+        }
+        self.ensure_rgbd(dev);
+
+        let fx = (job.width as f32) / (2.0 * (job.hfov * 0.5).tan());
+        let params = V2RgbdDepthParams {
+            width: job.width,
+            height: job.height,
+            near_plane: job.near_plane,
+            depth_near: job.depth_near,
+            depth_far_sq: job.depth_far * job.depth_far,
+            fx,
+            fy: fx,
+            cx: job.width as f32 * 0.5,
+            cy: job.height as f32 * 0.5,
+            _p0: 0.0,
+            _p1: 0.0,
+            _p2: 0.0,
+        };
+        let params_buf = dev.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("gz_v2_wasm_depth_params"),
+            size: std::mem::size_of::<V2RgbdDepthParams>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&params_buf, 0, bytemuck::bytes_of(&params));
+
+        let alloc_bytes = depth_bytes.max(64);
+        let depth_out = dev.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("gz_v2_wasm_depth_out"),
+            size: alloc_bytes,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let depth_staging = dev.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("gz_v2_wasm_depth_staging"),
+            size: alloc_bytes,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let bg = dev.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("gz_v2_wasm_rgbd_bg"),
+            layout: self.rgbd_layout.as_ref().unwrap(),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(depth_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: params_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: depth_out.as_entire_binding(),
+                },
+            ],
+        });
+        {
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("gz_v2_wasm_rgbd_depth_pass"),
+                timestamp_writes: None,
+            });
+            cpass.set_pipeline(self.rgbd_pipeline.as_ref().unwrap());
+            cpass.set_bind_group(0, &bg, &[]);
+            cpass.dispatch_workgroups(job.width.div_ceil(8), job.height.div_ceil(8), 1);
+        }
+        encoder.copy_buffer_to_buffer(&depth_out, 0, &depth_staging, 0, depth_bytes);
+        Some((depth_staging, depth_bytes))
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn wasm_hits_to_sensor_result_item(
+    job: &V2ComputeSensorJob,
+    hits: &[V2RayHitOut],
+) -> SensorResultItem {
+    let mut res = SensorResultItem {
+        sensor_id: job.sensor_id,
+        kind: job.kind,
+        width: job.width,
+        height: job.height,
+        ..Default::default()
+    };
+    let n = hits.len();
+    let sab_ready = sab_ring::is_sab_sensor_pool_installed();
+
+    match job.kind {
+        SensorKind::GpuRays => {
+            res.pixel_format = PF_FLOAT32_RGB;
+            res.output_mask |= SENSOR_OUT_DEPTH;
+            if job.want_intensity {
+                res.output_mask |= SENSOR_OUT_INTENSITY;
+            }
+            if job.want_return_index {
+                res.return_index_data = hits.iter().map(|h| h.return_index as u8).collect();
+                res.output_mask |= SENSOR_OUT_RETURN_INDEX;
+            }
+            if job.want_semantic_id {
+                res.output_mask |= SENSOR_OUT_SEMANTIC_ID;
+            }
+
+            let mut wrote_sab = false;
+            if sab_ready && n > 0 {
+                let mut depth_bytes = Vec::with_capacity(n * 4);
+                for h in hits {
+                    depth_bytes.extend_from_slice(&h.distance.to_le_bytes());
+                }
+                let mut int_bytes = if job.want_intensity {
+                    let mut v = Vec::with_capacity(n * 4);
+                    for h in hits {
+                        v.extend_from_slice(&h.aux.to_le_bytes());
+                    }
+                    v
+                } else {
+                    Vec::new()
+                };
+                let mut sem_bytes = if job.want_semantic_id {
+                    let mut v = Vec::with_capacity(n * 4);
+                    for h in hits {
+                        v.extend_from_slice(&h.semantic_id.to_le_bytes());
+                    }
+                    v
+                } else {
+                    Vec::new()
+                };
+
+                let depth_len = depth_bytes.len() as u64;
+                let int_len = int_bytes.len() as u64;
+                let sem_len = sem_bytes.len() as u64;
+                let depth_off = 0u64;
+                let int_off = sab_ring::align_sensor_plane(depth_off + depth_len);
+                let sem_off = sab_ring::align_sensor_plane(int_off + int_len);
+                let total_needed = sem_off + sem_len;
+
+                let mut planes: Vec<(u64, &[u8])> = Vec::with_capacity(3);
+                planes.push((depth_off, &depth_bytes));
+                if !int_bytes.is_empty() {
+                    planes.push((int_off, &int_bytes));
+                }
+                if !sem_bytes.is_empty() {
+                    planes.push((sem_off, &sem_bytes));
+                }
+
+                if let Some(slot) =
+                    sab_ring::sab_sensor_write_planes(job.sensor_id, total_needed, &planes)
+                {
+                    res.depth_buf = slot.make_descriptor(
+                        depth_off,
+                        depth_len,
+                        job.width,
+                        job.height,
+                        job.width * 4,
+                        PF_FLOAT32_R,
+                    );
+                    if job.want_intensity {
+                        res.intensity_buf = slot.make_descriptor(
+                            int_off,
+                            int_len,
+                            job.width,
+                            job.height,
+                            job.width * 4,
+                            PF_FLOAT32_R,
+                        );
+                    }
+                    if job.want_semantic_id {
+                        res.semantic_buf = slot.make_descriptor(
+                            sem_off,
+                            sem_len,
+                            job.width,
+                            job.height,
+                            job.width * 4,
+                            PF_UNKNOWN,
+                        );
+                    }
+                    wrote_sab = true;
+                }
+                int_bytes.clear();
+                sem_bytes.clear();
+            }
+
+            if !wrote_sab {
+                res.depth_data = hits.iter().map(|h| h.distance).collect();
+                if job.want_intensity {
+                    res.intensity_data = hits.iter().map(|h| h.aux).collect();
+                }
+                if job.want_semantic_id {
+                    res.semantic_id_data = hits.iter().map(|h| h.semantic_id).collect();
+                }
+            }
+        }
+        SensorKind::ThermalCamera => {
+            res.pixel_format = PF_L16;
+            res.output_mask = SENSOR_OUT_THERMAL;
+            let mut wrote_sab = false;
+            if sab_ready && n > 0 {
+                let mut th_bytes = Vec::with_capacity(n * 2);
+                for hit in hits {
+                    let mut temp = hit.aux;
+                    if job.thermal_has_clamp {
+                        temp = temp.clamp(job.thermal_min, job.thermal_max);
+                    }
+                    let q = (temp / job.thermal_resolution).round().clamp(0.0, 65535.0) as u16;
+                    th_bytes.extend_from_slice(&q.to_le_bytes());
+                }
+                let th_len = th_bytes.len() as u64;
+                if let Some(slot) =
+                    sab_ring::sab_sensor_write_planes(job.sensor_id, th_len, &[(0, &th_bytes)])
+                {
+                    res.thermal_buf = slot.make_descriptor(
+                        0,
+                        th_len,
+                        job.width,
+                        job.height,
+                        job.width * 2,
+                        PF_L16,
+                    );
+                    wrote_sab = true;
+                }
+            }
+            if !wrote_sab {
+                res.thermal_data = hits
+                    .iter()
+                    .map(|hit| {
+                        let mut temp = hit.aux;
+                        if job.thermal_has_clamp {
+                            temp = temp.clamp(job.thermal_min, job.thermal_max);
+                        }
+                        (temp / job.thermal_resolution).round().clamp(0.0, 65535.0) as u16
+                    })
+                    .collect();
+            }
+        }
+        SensorKind::SegmentationCamera => {
+            res.pixel_format = PF_R8G8B8;
+            if job.want_semantic_id {
+                res.output_mask |= SENSOR_OUT_SEMANTIC_ID;
+            }
+            if job.want_seg_rgb {
+                res.output_mask |= SENSOR_OUT_RGB;
+            }
+            let mut wrote_sab = false;
+            if sab_ready && n > 0 && (job.want_seg_rgb || job.want_semantic_id) {
+                let rgb_bytes = if job.want_seg_rgb {
+                    let mut v = Vec::with_capacity(n * 3);
+                    for hit in hits {
+                        v.extend_from_slice(&deterministic_seg_color(hit.semantic_id));
+                    }
+                    v
+                } else {
+                    Vec::new()
+                };
+                let sem_bytes = if job.want_semantic_id {
+                    let mut v = Vec::with_capacity(n * 4);
+                    for hit in hits {
+                        v.extend_from_slice(&hit.semantic_id.to_le_bytes());
+                    }
+                    v
+                } else {
+                    Vec::new()
+                };
+                let rgb_len = rgb_bytes.len() as u64;
+                let sem_len = sem_bytes.len() as u64;
+                let rgb_off = 0u64;
+                let sem_off = if rgb_len > 0 {
+                    sab_ring::align_sensor_plane(rgb_len)
+                } else {
+                    0
+                };
+                let total_needed = sem_off + sem_len;
+                let mut planes: Vec<(u64, &[u8])> = Vec::with_capacity(2);
+                if !rgb_bytes.is_empty() {
+                    planes.push((rgb_off, &rgb_bytes));
+                }
+                if !sem_bytes.is_empty() {
+                    planes.push((sem_off, &sem_bytes));
+                }
+                if let Some(slot) =
+                    sab_ring::sab_sensor_write_planes(job.sensor_id, total_needed, &planes)
+                {
+                    if job.want_seg_rgb {
+                        res.rgb_buf = slot.make_descriptor(
+                            rgb_off,
+                            rgb_len,
+                            job.width,
+                            job.height,
+                            job.width * 3,
+                            PF_R8G8B8,
+                        );
+                    }
+                    if job.want_semantic_id {
+                        res.semantic_buf = slot.make_descriptor(
+                            sem_off,
+                            sem_len,
+                            job.width,
+                            job.height,
+                            job.width * 4,
+                            PF_UNKNOWN,
+                        );
+                    }
+                    wrote_sab = true;
+                }
+            }
+            if !wrote_sab {
+                if job.want_semantic_id {
+                    res.semantic_id_data = hits.iter().map(|h| h.semantic_id).collect();
+                }
+                if job.want_seg_rgb {
+                    let mut rgb = Vec::with_capacity(n * 3);
+                    for hit in hits {
+                        rgb.extend_from_slice(&deterministic_seg_color(hit.semantic_id));
+                    }
+                    res.rgb_data = rgb;
+                }
+            }
+        }
+        _ => {}
+    }
+
+    res.render_ms = job.started_at.elapsed().as_secs_f32() * 1000.0;
+    res
+}
+
+#[cfg(target_arch = "wasm32")]
+#[allow(clippy::too_many_arguments)]
+fn execute_wasm_compute_batch_async(
+    world_epoch: u64,
+    batch_seq: u64,
+    sim_time: f64,
+    bvh_snap: Option<Arc<V2BvhCache>>,
+    mut precomputed: Vec<(usize, SensorResultItem)>,
+    compute_jobs: Vec<V2ComputeSensorJob>,
+    reply_tx: Sender<Vec<Vec<u8>>>,
+    sensor_frames_rendered: Arc<AtomicU64>,
+    gpu_handles: &V2SharedGpuHandles,
+) {
+    if compute_jobs.is_empty() {
+        precomputed.sort_by_key(|(idx, _)| *idx);
+        let n_res = precomputed.len() as u64;
+        let result = SensorBatchResult {
+            world_epoch,
+            batch_seq,
+            sim_time,
+            results: precomputed.into_iter().map(|(_, r)| r).collect(),
+        };
+        if n_res > 0 {
+            sensor_frames_rendered.fetch_add(n_res, Ordering::Relaxed);
+        }
+        let _ = reply_tx.send(vec![encode_sensor_batch_result(&result)]);
+        crate::web_transport::flush_active_transport_replies();
+        return;
+    }
+
+    // Prefer non-blocking WebGPU compute once RenderApp has exposed RenderDevice/RenderQueue
+    if let (Some((render_dev, render_queue)), Some(bvh)) = (gpu_handles.0.get(), bvh_snap.as_ref()) {
+        let dev = render_dev.wgpu_device();
+        let queue: &wgpu::Queue = render_queue;
+
+        struct InFlightCompute {
+            job: V2ComputeSensorJob,
+            staging: wgpu::Buffer,
+            out_bytes: u64,
+            fut: MapBufferFuture,
+        }
+
+        let mut encoder = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("gz_v2_wasm_compute_batch_encoder"),
+        });
+        let mut encoded_jobs: Vec<(V2ComputeSensorJob, wgpu::Buffer, u64)> =
+            Vec::with_capacity(compute_jobs.len());
+        WASM_SENSOR_GPU.with(|cell| {
+            let mut gpu = cell.borrow_mut();
+            gpu.upload_bvh_if_needed(dev, queue, bvh);
+            for job in compute_jobs {
+                if let Some((staging, out_bytes)) =
+                    gpu.encode_raytrace_fresh(dev, queue, &job.params, &job.ray_table, &mut encoder)
+                {
+                    encoded_jobs.push((job, staging, out_bytes));
+                } else {
+                    let item = wasm_hits_to_sensor_result_item(&job, &[]);
+                    precomputed.push((job.item_index, item));
+                }
+            }
+        });
+
+        queue.submit(std::iter::once(encoder.finish()));
+
+        let mut in_flight: Vec<InFlightCompute> = Vec::with_capacity(encoded_jobs.len());
+        for (job, staging, out_bytes) in encoded_jobs {
+            let fut = map_buffer_read_async(&staging, out_bytes);
+            in_flight.push(InFlightCompute {
+                job,
+                staging,
+                out_bytes,
+                fut,
+            });
+        }
+
+        wasm_bindgen_futures::spawn_local(async move {
+            let mut items = precomputed;
+            for inf in in_flight {
+                let ray_count = inf.job.params.ray_count as usize;
+                let hit_bytes = ray_count * std::mem::size_of::<V2RayHitOut>();
+                let res_item = if inf.fut.await.is_ok() {
+                    if let Ok(mapped) = inf.staging.slice(..inf.out_bytes).get_mapped_range() {
+                        if mapped.len() >= hit_bytes {
+                            if let Ok(hits) =
+                                bytemuck::try_cast_slice::<u8, V2RayHitOut>(&mapped[..hit_bytes])
+                            {
+                                wasm_hits_to_sensor_result_item(&inf.job, hits)
+                            } else {
+                                let mut hits = vec![V2RayHitOut::zeroed(); ray_count];
+                                bytemuck::cast_slice_mut::<V2RayHitOut, u8>(&mut hits)
+                                    .copy_from_slice(&mapped[..hit_bytes]);
+                                wasm_hits_to_sensor_result_item(&inf.job, &hits)
+                            }
+                        } else {
+                            wasm_hits_to_sensor_result_item(&inf.job, &[])
+                        }
+                    } else {
+                        wasm_hits_to_sensor_result_item(&inf.job, &[])
+                    }
+                } else {
+                    wasm_hits_to_sensor_result_item(&inf.job, &[])
+                };
+                inf.staging.unmap();
+                items.push((inf.job.item_index, res_item));
+            }
+
+            items.sort_by_key(|(idx, _)| *idx);
+            let n_res = items.len() as u64;
+            let result = SensorBatchResult {
+                world_epoch,
+                batch_seq,
+                sim_time,
+                results: items.into_iter().map(|(_, r)| r).collect(),
+            };
+            if n_res > 0 {
+                sensor_frames_rendered.fetch_add(n_res, Ordering::Relaxed);
+            }
+            let _ = reply_tx.send(vec![encode_sensor_batch_result(&result)]);
+            crate::web_transport::flush_active_transport_replies();
+        });
+        return;
+    }
+
+    // Frame-0 CPU fallback before RenderApp initializes GPU device/queue handles
+    let empty_bvh = V2BvhCache::default();
+    let bvh_ref = bvh_snap.as_deref().unwrap_or(&empty_bvh);
+    for job in &compute_jobs {
+        let hits = bvh_ref.trace_rays_cpu(&job.params, &job.ray_table);
+        precomputed.push((job.item_index, wasm_hits_to_sensor_result_item(job, &hits)));
+    }
+    precomputed.sort_by_key(|(idx, _)| *idx);
+    let n_res = precomputed.len() as u64;
+    let result = SensorBatchResult {
+        world_epoch,
+        batch_seq,
+        sim_time,
+        results: precomputed.into_iter().map(|(_, r)| r).collect(),
+    };
+    if n_res > 0 {
+        sensor_frames_rendered.fetch_add(n_res, Ordering::Relaxed);
+    }
+    let _ = reply_tx.send(vec![encode_sensor_batch_result(&result)]);
+    crate::web_transport::flush_active_transport_replies();
+}
+
+/// Non-blocking async WebGPU readback for raster sensors (`Camera`, `DepthCamera`,
+/// `RgbdCamera`, `WideAngleCamera`) and any pipelined compute sensors (`GpuRays`,
+/// `ThermalCamera`, `SegmentationCamera`) inside `RenderGraphSystems::Finish`.
+///
+/// Submits ONE `CommandEncoder`, initiates `GPUBuffer.mapAsync()` for all staging
+/// buffers, returns immediately so Bevy's 60 FPS main `<canvas>` loop NEVER stalls,
+/// and wakes the `gz-sim` Worker via `sab_sensor_pool` + `Atomics.notify` as soon
+/// as the browser resolves the map promises.
+#[cfg(target_arch = "wasm32")]
+#[allow(clippy::type_complexity)]
+fn v2_wasm_render_finish_system(
+    extracted: Option<Res<V2WasmExtractedSensors>>,
+    render_device: Res<RenderDevice>,
+    render_queue: Res<RenderQueue>,
+    gpu_images: Res<RenderAssets<GpuImage>>,
+    views: Query<(
+        MainEntity,
+        Option<&ViewDepthStencilTexture>,
+        Option<&ViewPrepassTextures>,
+        Option<&ExtractedView>,
+    )>,
+) {
+    let Some(ext) = extracted else {
+        return;
+    };
+    let Some(sb) = ext.sensor_batch.clone() else {
+        return;
+    };
+
+    let dev = render_device.wgpu_device();
+    let queue: &wgpu::Queue = &render_queue;
+
+    let mut encoder = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("gz_v2_wasm_sensor_batch_encoder"),
+    });
+
+    struct PendingRasterMap {
+        job: V2RasterSensorJob,
+        rgb: Option<(wgpu::Buffer, u32, u64, MapBufferFuture)>,
+        depth: Option<(wgpu::Buffer, u64, MapBufferFuture)>,
+    }
+    struct PendingComputeMap {
+        job: V2ComputeSensorJob,
+        staging: wgpu::Buffer,
+        out_bytes: u64,
+        fut: MapBufferFuture,
+    }
+
+    let mut raw_raster: Vec<(
+        V2RasterSensorJob,
+        Option<(wgpu::Buffer, u32, u64)>,
+        Option<(wgpu::Buffer, u64)>,
+    )> = Vec::with_capacity(sb.raster_jobs.len());
+
+    for job in &sb.raster_jobs {
+        let padded_bpr = align_to_256(job.width * 4);
+        let mut rgb_staging_opt: Option<(wgpu::Buffer, u32, u64)> = None;
+        if job.want_rgb {
+            if let Some(gpu_img) = job.color_image_id.and_then(|id| gpu_images.get(id)) {
+                let rgb_bytes = (padded_bpr as u64) * (job.height as u64);
+                let staging = dev.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("gz_v2_wasm_rgb_staging"),
+                    size: rgb_bytes.max(256),
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                });
+                encoder.copy_texture_to_buffer(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &gpu_img.texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &staging,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(padded_bpr),
+                            rows_per_image: Some(job.height),
+                        },
+                    },
+                    wgpu::Extent3d {
+                        width: job.width,
+                        height: job.height,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                rgb_staging_opt = Some((staging, padded_bpr, rgb_bytes));
+            }
+        }
+
+        let mut depth_staging_opt: Option<(wgpu::Buffer, u64)> = None;
+        if job.want_depth {
+            let mut depth_view: Option<&wgpu::TextureView> = None;
+            for (main_ent, vd, pp, _) in &views {
+                if main_ent == job.cam_entity {
+                    if let Some(vd) = vd {
+                        depth_view = Some(&vd.attachment.texture.default_view);
+                    } else if let Some(pp) = pp {
+                        if let Some(v) = pp.depth_only_view() {
+                            depth_view = Some(v);
+                        }
+                    }
+                    break;
+                }
+            }
+            if let Some(dv) = depth_view {
+                WASM_SENSOR_GPU.with(|cell| {
+                    let mut gpu = cell.borrow_mut();
+                    depth_staging_opt =
+                        gpu.encode_rgbd_depth_fresh(dev, queue, dv, job, &mut encoder);
+                });
+            }
+        }
+
+        raw_raster.push((job.clone(), rgb_staging_opt, depth_staging_opt));
+    }
+
+    let mut raw_compute: Vec<(V2ComputeSensorJob, wgpu::Buffer, u64)> =
+        Vec::with_capacity(sb.compute_jobs.len());
+    let mut precomputed = sb.precomputed;
+    if !sb.compute_jobs.is_empty() {
+        if let Some(ref bvh) = sb.bvh_snap {
+            WASM_SENSOR_GPU.with(|cell| {
+                let mut gpu = cell.borrow_mut();
+                gpu.upload_bvh_if_needed(dev, queue, bvh);
+                for cjob in sb.compute_jobs {
+                    if let Some((staging, out_bytes)) = gpu.encode_raytrace_fresh(
+                        dev,
+                        queue,
+                        &cjob.params,
+                        &cjob.ray_table,
+                        &mut encoder,
+                    ) {
+                        raw_compute.push((cjob, staging, out_bytes));
+                    } else {
+                        let item = wasm_hits_to_sensor_result_item(&cjob, &[]);
+                        precomputed.push((cjob.item_index, item));
+                    }
+                }
+            });
+        } else {
+            for cjob in sb.compute_jobs {
+                let item = wasm_hits_to_sensor_result_item(&cjob, &[]);
+                precomputed.push((cjob.item_index, item));
+            }
+        }
+    }
+
+    queue.submit(std::iter::once(encoder.finish()));
+
+    let mut pending_raster: Vec<PendingRasterMap> = Vec::with_capacity(raw_raster.len());
+    for (job, rgb_opt, depth_opt) in raw_raster {
+        let rgb = rgb_opt.map(|(buf, bpr, bytes)| {
+            let fut = map_buffer_read_async(&buf, bytes);
+            (buf, bpr, bytes, fut)
+        });
+        let depth = depth_opt.map(|(buf, bytes)| {
+            let fut = map_buffer_read_async(&buf, bytes);
+            (buf, bytes, fut)
+        });
+        pending_raster.push(PendingRasterMap { job, rgb, depth });
+    }
+
+    let mut pending_compute: Vec<PendingComputeMap> = Vec::with_capacity(raw_compute.len());
+    for (job, staging, out_bytes) in raw_compute {
+        let fut = map_buffer_read_async(&staging, out_bytes);
+        pending_compute.push(PendingComputeMap {
+            job,
+            staging,
+            out_bytes,
+            fut,
+        });
+    }
+
+    let world_epoch = sb.world_epoch;
+    let batch_seq = sb.batch_seq;
+    let sim_time = sb.sim_time;
+    let reply_tx = sb.reply_tx;
+    let sensor_frames_rendered = sb.sensor_frames_rendered;
+
+    wasm_bindgen_futures::spawn_local(async move {
+        let mut items: Vec<(usize, SensorResultItem)> = precomputed;
+        let sab_ready = sab_ring::is_sab_sensor_pool_installed();
+
+        // 1. Await and unpack all pipelined compute jobs (Lidar / Thermal / Segmentation)
+        for pc in pending_compute {
+            let ray_count = pc.job.params.ray_count as usize;
+            let hit_bytes = ray_count * std::mem::size_of::<V2RayHitOut>();
+            let item = if pc.fut.await.is_ok() {
+                if let Ok(mapped) = pc.staging.slice(..pc.out_bytes).get_mapped_range() {
+                    if mapped.len() >= hit_bytes {
+                        if let Ok(hits) =
+                            bytemuck::try_cast_slice::<u8, V2RayHitOut>(&mapped[..hit_bytes])
+                        {
+                            wasm_hits_to_sensor_result_item(&pc.job, hits)
+                        } else {
+                            let mut hits = vec![V2RayHitOut::zeroed(); ray_count];
+                            bytemuck::cast_slice_mut::<V2RayHitOut, u8>(&mut hits)
+                                .copy_from_slice(&mapped[..hit_bytes]);
+                            wasm_hits_to_sensor_result_item(&pc.job, &hits)
+                        }
+                    } else {
+                        wasm_hits_to_sensor_result_item(&pc.job, &[])
+                    }
+                } else {
+                    wasm_hits_to_sensor_result_item(&pc.job, &[])
+                }
+            } else {
+                wasm_hits_to_sensor_result_item(&pc.job, &[])
+            };
+            pc.staging.unmap();
+            items.push((pc.job.item_index, item));
+        }
+
+        // 2. Await and unpack all raster sensor jobs (Camera / DepthCamera / RgbdCamera)
+        for pr in pending_raster {
+            let rw = pr.job.width as usize;
+            let rh = pr.job.height as usize;
+            let want_rgba = pr.job.pixel_format == PF_R8G8B8A8
+                || (pr.job.output_mask & SENSOR_OUT_RGBA) != 0;
+            let want_bgr = pr.job.pixel_format == PF_B8G8R8;
+            let want_l8 = pr.job.pixel_format == PF_L8;
+
+            let rgb_mapped = if let Some((buf, bpr, bytes, fut)) = pr.rgb {
+                let ok = fut.await.is_ok();
+                Some((buf, bpr, bytes, ok))
+            } else {
+                None
+            };
+            let depth_mapped = if let Some((buf, bytes, fut)) = pr.depth {
+                let ok = fut.await.is_ok();
+                Some((buf, bytes, ok))
+            } else {
+                None
+            };
+
+            let mut res = SensorResultItem {
+                sensor_id: pr.job.sensor_id,
+                kind: pr.job.kind,
+                width: pr.job.width,
+                height: pr.job.height,
+                pixel_format: pr.job.pixel_format,
+                ..Default::default()
+            };
+
+            {
+                let rgb_view = rgb_mapped.as_ref().and_then(|(buf, bpr, bytes, ok)| {
+                    if *ok {
+                        buf.slice(..*bytes)
+                            .get_mapped_range()
+                            .ok()
+                            .map(|m| (m, *bpr as usize, *bytes as usize))
+                    } else {
+                        None
+                    }
+                });
+                let depth_count = rw * rh;
+                let depth_bytes = depth_count * 4;
+                let depth_view = depth_mapped.as_ref().and_then(|(buf, bytes, ok)| {
+                    if *ok && (*bytes as usize) >= depth_bytes {
+                        buf.slice(..*bytes).get_mapped_range().ok()
+                    } else {
+                        None
+                    }
+                });
+
+                let mut wrote_sab = false;
+                if sab_ready && (rgb_view.is_some() || depth_view.is_some()) {
+                    let rgb_len = rgb_view.as_ref().map(|(_, _, n)| *n as u64).unwrap_or(0);
+                    let d_len = if depth_view.is_some() {
+                        depth_bytes as u64
+                    } else {
+                        0
+                    };
+                    let depth_off = if rgb_len > 0 {
+                        sab_ring::align_sensor_plane(rgb_len)
+                    } else {
+                        0
+                    };
+                    let total_needed = depth_off + d_len;
+                    let mut planes: Vec<(u64, &[u8])> = Vec::with_capacity(2);
+                    if let Some((ref m, _, n)) = rgb_view {
+                        planes.push((0, &m[..n]));
+                    }
+                    if let Some(ref m) = depth_view {
+                        planes.push((depth_off, &m[..depth_bytes]));
+                    }
+                    if let Some(slot) =
+                        sab_ring::sab_sensor_write_planes(pr.job.sensor_id, total_needed, &planes)
+                    {
+                        if let Some((_, bpr, n)) = rgb_view.as_ref() {
+                            res.output_mask |= SENSOR_OUT_RGBA;
+                            res.pixel_format = PF_R8G8B8A8;
+                            res.rgb_buf = slot.make_descriptor(
+                                0,
+                                *n as u64,
+                                pr.job.width,
+                                pr.job.height,
+                                *bpr as u32,
+                                PF_R8G8B8A8,
+                            );
+                        }
+                        if depth_view.is_some() {
+                            res.output_mask |= SENSOR_OUT_DEPTH;
+                            if rgb_view.is_none() {
+                                res.pixel_format = PF_FLOAT32_R;
+                            }
+                            res.depth_buf = slot.make_descriptor(
+                                depth_off,
+                                d_len,
+                                pr.job.width,
+                                pr.job.height,
+                                (rw * 4) as u32,
+                                PF_FLOAT32_R,
+                            );
+                        }
+                        wrote_sab = true;
+                    }
+                }
+
+                if !wrote_sab {
+                    if let Some((ref m, bpr, _)) = rgb_view {
+                        let (out_fmt, out_flag, bpp) = if want_rgba {
+                            (PF_R8G8B8A8, SENSOR_OUT_RGBA, 4usize)
+                        } else if want_l8 {
+                            (PF_L8, SENSOR_OUT_RGB, 1usize)
+                        } else if want_bgr {
+                            (PF_B8G8R8, SENSOR_OUT_RGB, 3usize)
+                        } else {
+                            (PF_R8G8B8, SENSOR_OUT_RGB, 3usize)
+                        };
+                        res.pixel_format = out_fmt;
+                        res.output_mask |= out_flag;
+                        let mut out_rgb = vec![0u8; rw * rh * bpp];
+                        write_rgba_mapped_to_dst(m, bpr, rw, rh, out_fmt, &mut out_rgb);
+                        res.rgb_data = out_rgb;
+                    }
+                    if let Some(ref m) = depth_view {
+                        res.output_mask |= SENSOR_OUT_DEPTH;
+                        if rgb_view.is_none() {
+                            res.pixel_format = PF_FLOAT32_R;
+                        }
+                        let mut depth_f32 = vec![0.0f32; depth_count];
+                        bytemuck::cast_slice_mut::<f32, u8>(&mut depth_f32)
+                            .copy_from_slice(&m[..depth_bytes]);
+                        res.depth_data = depth_f32;
+                    }
+                }
+            }
+
+            if let Some((buf, _, _, _)) = rgb_mapped {
+                buf.unmap();
+            }
+            if let Some((buf, _, _)) = depth_mapped {
+                buf.unmap();
+            }
+
+            res.render_ms = pr.job.started_at.elapsed().as_secs_f32() * 1000.0;
+            items.push((pr.job.item_index, res));
+        }
+
+        items.sort_by_key(|(idx, _)| *idx);
+        let n_res = items.len() as u64;
+        let result = SensorBatchResult {
+            world_epoch,
+            batch_seq,
+            sim_time,
+            results: items.into_iter().map(|(_, r)| r).collect(),
+        };
+        if n_res > 0 {
+            sensor_frames_rendered.fetch_add(n_res, Ordering::Relaxed);
+        }
+        let _ = reply_tx.send(vec![encode_sensor_batch_result(&result)]);
+        crate::web_transport::flush_active_transport_replies();
+    });
+}
+
+// ============================================================================
 // Bevy Protocol v2 Plugin
 // ============================================================================
 
@@ -12372,7 +14078,11 @@ impl Plugin for RemoteV2Plugin {
 
         #[cfg(target_arch = "wasm32")]
         {
+            let shared_gpu = V2SharedGpuHandles::default();
             app.insert_resource(server)
+                .insert_resource(V2WasmExtractedSensors::default())
+                .insert_resource(shared_gpu.clone())
+                .add_plugins(ExtractResourcePlugin::<V2WasmExtractedSensors>::default())
                 .add_systems(
                     Update,
                     (
@@ -12388,6 +14098,15 @@ impl Plugin for RemoteV2Plugin {
                         .after(bevy::light::SimulationLightSystems::UpdateDirectionalLightCascades)
                         .before(bevy::light::SimulationLightSystems::UpdateLightFrusta),
                 );
+            if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
+                render_app
+                    .insert_resource(shared_gpu)
+                    .add_systems(Render, capture_v2_gpu_handles_system)
+                    .add_systems(
+                        RenderGraph,
+                        v2_wasm_render_finish_system.in_set(RenderGraphSystems::Finish),
+                    );
+            }
         }
     }
 

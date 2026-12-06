@@ -1142,6 +1142,7 @@ pub enum BufferKind {
     IosurfaceRing = 2,
     DmaBufRing = 3,
     CudaIpcRing = 4,
+    SharedArrayBuffer = 5,
 }
 
 impl BufferKind {
@@ -1151,6 +1152,7 @@ impl BufferKind {
             2 => Self::IosurfaceRing,
             3 => Self::DmaBufRing,
             4 => Self::CudaIpcRing,
+            5 => Self::SharedArrayBuffer,
             _ => Self::InlineCpu,
         }
     }
@@ -3755,5 +3757,52 @@ mod tests {
             &(MsgType::RendererSettingsReply as u16).to_le_bytes()
         );
         assert_eq!(decode_renderer_settings_reply(&rs_rep_bytes).unwrap(), rs_rep);
+    }
+
+    #[test]
+    fn test_shared_array_buffer_descriptor_wire_parity() {
+        assert_eq!(BufferKind::SharedArrayBuffer as u8, 5);
+        assert_eq!(BufferKind::from_u8(5), BufferKind::SharedArrayBuffer);
+
+        let desc = ExternalBufferDescriptor {
+            kind: BufferKind::SharedArrayBuffer,
+            pool_id: 7,
+            generation: 2,
+            slot_index: 1,
+            frame_seq: 42,
+            byte_offset: 256 + 4096 + 64,
+            byte_length: 640 * 480 * 4,
+            width: 640,
+            height: 480,
+            stride_bytes: 2560,
+            pixel_format: PF_R8G8B8A8,
+            iosurface_id: 0,
+            dma_buf_fd: -1,
+            sync_timeline_val: 0,
+            pool_name: "sab:65536:524288".into(),
+        };
+        assert!(desc.is_external());
+
+        let batch = SensorBatchResult {
+            world_epoch: 3,
+            batch_seq: 19,
+            sim_time: 1.25,
+            results: vec![SensorResultItem {
+                sensor_id: 99,
+                kind: SensorKind::RgbdCamera,
+                width: 640,
+                height: 480,
+                output_mask: SENSOR_OUT_RGBA | SENSOR_OUT_DEPTH,
+                pixel_format: PF_R8G8B8A8,
+                render_ms: 2.35,
+                rgb_buf: desc,
+                ..Default::default()
+            }],
+        };
+        let wire = encode_sensor_batch_result(&batch);
+        let dec = decode_sensor_batch_result(&wire).expect("decode SAB SensorBatchResult");
+        assert_eq!(dec, batch);
+        assert_eq!(dec.results[0].rgb_buf.kind, BufferKind::SharedArrayBuffer);
+        assert_eq!(dec.results[0].rgb_buf.pool_name, "sab:65536:524288");
     }
 }

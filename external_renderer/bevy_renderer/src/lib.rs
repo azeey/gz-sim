@@ -145,6 +145,7 @@ pub mod protocol;
 pub mod protocol_v2;
 pub mod quality;
 pub mod remote_v2;
+pub mod sab_ring;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod scene_sync;

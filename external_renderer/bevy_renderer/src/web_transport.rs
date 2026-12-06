@@ -179,9 +179,24 @@ mod wasm_impl {
 
     use super::*;
     use crate::remote_v2::{PendingRpc, RpcKind};
+    use crate::sab_ring;
+
+    /// Pending RPC reply waiting to be serialized back over WebSocket or `sab_control` (`msg_type=4`).
+    struct PendingWsReply {
+        req_id: u32,
+        rpc_kind: u8,
+        rx: Receiver<Vec<Vec<u8>>>,
+        /// Already-received chunks still waiting to be written (e.g. if `ren_to_sim` ring was briefly full).
+        queued_chunks: Vec<Vec<u8>>,
+    }
 
     thread_local! {
         static ACTIVE_WS: RefCell<Option<WebSocket>> = const { RefCell::new(None) };
+        static ACTIVE_IS_SAB: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static ACTIVE_PENDING_REPLIES_RX: RefCell<Option<Receiver<PendingWsReply>>> =
+            const { RefCell::new(None) };
+        static ACTIVE_PENDING_REPLIES: RefCell<Vec<PendingWsReply>> =
+            const { RefCell::new(Vec::new()) };
     }
 
     pub(crate) fn rpc_kind_from_u8(v: u8) -> Option<RpcKind> {
@@ -211,16 +226,91 @@ mod wasm_impl {
         }
     }
 
-    /// Pending RPC reply waiting to be serialized back over WebSocket (`msg_type=4`).
-    struct PendingWsReply {
-        req_id: u32,
-        rpc_kind: u8,
-        rx: Receiver<Vec<Vec<u8>>>,
+    /// Flush all ready RPC replies immediately over the active browser transport
+    /// (WebSocket OR `sab_control`'s `ren_to_sim` ring + `Atomics.notify`).
+    /// Safe to invoke from BOTH ECS systems and async `map_async()` microtasks!
+    pub fn flush_active_transport_replies() {
+        ACTIVE_PENDING_REPLIES_RX.with(|rx_cell| {
+            if let Some(ref rx) = *rx_cell.borrow() {
+                ACTIVE_PENDING_REPLIES.with(|list_cell| {
+                    let mut list = list_cell.borrow_mut();
+                    while let Ok(p) = rx.try_recv() {
+                        list.push(p);
+                    }
+                });
+            }
+        });
+
+        let is_sab = ACTIVE_IS_SAB.with(|c| c.get());
+        ACTIVE_PENDING_REPLIES.with(|list_cell| {
+            let mut list = list_cell.borrow_mut();
+            if list.is_empty() {
+                return;
+            }
+            let mut still_pending = Vec::new();
+            for mut p in list.drain(..) {
+                if p.queued_chunks.is_empty() {
+                    match p.rx.try_recv() {
+                        Ok(chunks) => {
+                            p.queued_chunks = chunks;
+                        }
+                        Err(crossbeam_channel::TryRecvError::Empty) => {
+                            still_pending.push(p);
+                            continue;
+                        }
+                        Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                            continue;
+                        }
+                    }
+                }
+                if is_sab {
+                    let mut remaining = Vec::new();
+                    let mut blocked = false;
+                    for chunk in p.queued_chunks.drain(..) {
+                        if blocked {
+                            remaining.push(chunk);
+                            continue;
+                        }
+                        let frame =
+                            encode_ws_frame(WS_MSG_RPC_REPLY, p.rpc_kind, p.req_id, &chunk);
+                        if !sab_ring::sab_control_try_write_frame(&frame) {
+                            blocked = true;
+                            remaining.push(chunk);
+                        }
+                    }
+                    if !remaining.is_empty() {
+                        p.queued_chunks = remaining;
+                        still_pending.push(p);
+                    }
+                } else {
+                    ACTIVE_WS.with(|cell| {
+                        if let Some(ref ws) = *cell.borrow() {
+                            if ws.ready_state() == WebSocket::OPEN {
+                                for chunk in p.queued_chunks.drain(..) {
+                                    let frame = encode_ws_frame(
+                                        WS_MSG_RPC_REPLY,
+                                        p.rpc_kind,
+                                        p.req_id,
+                                        &chunk,
+                                    );
+                                    if let Err(err) = ws.send_with_u8_array(&frame) {
+                                        warn!("[bevy-v2-web] WS reply send error: {:?}", err);
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+            *list = still_pending;
+        });
     }
 
-    /// Browser WebSocket implementation of `V2Transport` (`Send + Sync` safe for Bevy ECS).
+    /// Browser Wire Protocol v2 transport supporting BOTH WebSocket (`ws://...`) and
+    /// lock-free `SharedArrayBuffer` (`sab://local`) modes (`Send + Sync` safe for Bevy ECS).
     pub struct WebSocketTransport {
         pub ws_url: String,
+        pub is_sab: bool,
         pub connected: Arc<AtomicBool>,
         pub deltas_received: Arc<AtomicU64>,
         pub reply_buf_pool: Arc<Mutex<Vec<Vec<u8>>>>,
@@ -228,14 +318,18 @@ mod wasm_impl {
         pub(crate) ctrl_rpc_rx: Receiver<PendingRpc>,
         pub delta_rx: Receiver<ReceivedSample>,
         pub disconnect_rx: Receiver<ReceivedSample>,
-        pending_replies_rx: Receiver<PendingWsReply>,
-        pending_replies: Vec<PendingWsReply>,
+        // Senders retained for SAB non-blocking polling inside `poll_incoming()`
+        sensor_tx: Sender<PendingRpc>,
+        ctrl_tx: Sender<PendingRpc>,
+        delta_tx: Sender<ReceivedSample>,
+        disconnect_tx: Sender<ReceivedSample>,
+        pending_replies_tx: Sender<PendingWsReply>,
     }
 
     impl WebSocketTransport {
-        pub fn open(_session_name: &str, ws_url: &str) -> Option<Self> {
-            let resolved_ws_url = resolve_ws_url(ws_url);
-            let connected = Arc::new(AtomicBool::new(false));
+        pub fn open(_session_name: &str, endpoint: &str) -> Option<Self> {
+            let is_sab = endpoint.starts_with("sab:");
+            let connected = Arc::new(AtomicBool::new(is_sab && sab_ring::is_sab_control_installed()));
             let deltas_received = Arc::new(AtomicU64::new(0));
             let reply_buf_pool = Arc::new(Mutex::new(Vec::new()));
 
@@ -245,19 +339,35 @@ mod wasm_impl {
             let (disconnect_tx, disconnect_rx) = unbounded::<ReceivedSample>();
             let (pending_replies_tx, pending_replies_rx) = unbounded::<PendingWsReply>();
 
-            connect_websocket(
-                resolved_ws_url.clone(),
-                connected.clone(),
-                deltas_received.clone(),
-                sensor_tx,
-                ctrl_tx,
-                delta_tx,
-                disconnect_tx,
-                pending_replies_tx,
-            );
+            ACTIVE_IS_SAB.with(|c| c.set(is_sab));
+            ACTIVE_PENDING_REPLIES_RX.with(|cell| {
+                *cell.borrow_mut() = Some(pending_replies_rx);
+            });
+            ACTIVE_PENDING_REPLIES.with(|cell| {
+                cell.borrow_mut().clear();
+            });
+
+            let resolved_url = if is_sab {
+                info!("[bevy-v2-sab] WebSocketTransport opened in SharedArrayBuffer mode ({endpoint})");
+                endpoint.to_string()
+            } else {
+                let resolved_ws_url = resolve_ws_url(endpoint);
+                connect_websocket(
+                    resolved_ws_url.clone(),
+                    connected.clone(),
+                    deltas_received.clone(),
+                    sensor_tx.clone(),
+                    ctrl_tx.clone(),
+                    delta_tx.clone(),
+                    disconnect_tx.clone(),
+                    pending_replies_tx.clone(),
+                );
+                resolved_ws_url
+            };
 
             Some(Self {
-                ws_url: resolved_ws_url,
+                ws_url: resolved_url,
+                is_sab,
                 connected,
                 deltas_received,
                 reply_buf_pool,
@@ -265,48 +375,76 @@ mod wasm_impl {
                 ctrl_rpc_rx,
                 delta_rx,
                 disconnect_rx,
-                pending_replies_rx,
-                pending_replies: Vec::new(),
+                sensor_tx,
+                ctrl_tx,
+                delta_tx,
+                disconnect_tx,
+                pending_replies_tx,
             })
         }
 
-        /// Drain any completed RPC replies and send them over the browser WebSocket.
-        pub fn flush_replies(&mut self) {
-            while let Ok(p) = self.pending_replies_rx.try_recv() {
-                self.pending_replies.push(p);
-            }
-            if self.pending_replies.is_empty() {
+        /// Poll incoming frames from `sab_control`'s `sim_to_ren` ring non-blockingly
+        /// (no-op in WebSocket mode where `onmessage` pushes directly into channels).
+        pub fn poll_incoming(&mut self) {
+            if !self.is_sab {
                 return;
             }
-            let mut still_pending = Vec::new();
-            for p in self.pending_replies.drain(..) {
-                match p.rx.try_recv() {
-                    Ok(chunks) => {
-                        ACTIVE_WS.with(|cell| {
-                            if let Some(ref ws) = *cell.borrow() {
-                                if ws.ready_state() == WebSocket::OPEN {
-                                    for chunk in chunks {
-                                        let frame = encode_ws_frame(
-                                            WS_MSG_RPC_REPLY,
-                                            p.rpc_kind,
-                                            p.req_id,
-                                            &chunk,
-                                        );
-                                        if let Err(err) = ws.send_with_u8_array(&frame) {
-                                            warn!("[bevy-v2-web] WS reply send error: {:?}", err);
-                                        }
-                                    }
-                                }
-                            }
+            let ok = sab_ring::is_sab_control_installed();
+            self.connected.store(ok, Ordering::Relaxed);
+            if !ok {
+                return;
+            }
+            let frames = sab_ring::sab_control_drain_incoming();
+            for bytes in frames {
+                let Some((msg_type, rpc_kind_u8, req_id, payload)) = parse_ws_frame(&bytes) else {
+                    continue;
+                };
+                match msg_type {
+                    WS_MSG_SCENE_DELTA => {
+                        self.deltas_received.fetch_add(1, Ordering::Relaxed);
+                        let _ = self.delta_tx.send(ReceivedSample {
+                            key: "sab/scene/delta".to_string(),
+                            data: payload.to_vec(),
                         });
                     }
-                    Err(crossbeam_channel::TryRecvError::Empty) => {
-                        still_pending.push(p);
+                    WS_MSG_CLIENT_DISCONNECT => {
+                        let _ = self.disconnect_tx.send(ReceivedSample {
+                            key: "sab/client/disconnect".to_string(),
+                            data: payload.to_vec(),
+                        });
                     }
-                    Err(crossbeam_channel::TryRecvError::Disconnected) => {}
+                    WS_MSG_RPC_REQUEST => {
+                        if let Some(kind) = rpc_kind_from_u8(rpc_kind_u8) {
+                            let (rtx, rrx) = bounded::<Vec<Vec<u8>>>(1);
+                            let rpc = PendingRpc {
+                                kind,
+                                payload: payload.to_vec(),
+                                reply_tx: rtx,
+                                rx_at: Instant::now(),
+                            };
+                            let target_tx = if kind == RpcKind::SensorBatch {
+                                &self.sensor_tx
+                            } else {
+                                &self.ctrl_tx
+                            };
+                            if target_tx.send(rpc).is_ok() {
+                                let _ = self.pending_replies_tx.send(PendingWsReply {
+                                    req_id,
+                                    rpc_kind: rpc_kind_u8,
+                                    rx: rrx,
+                                    queued_chunks: Vec::new(),
+                                });
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
-            self.pending_replies = still_pending;
+        }
+
+        /// Drain any completed RPC replies and send them over WebSocket or `sab_control`.
+        pub fn flush_replies(&mut self) {
+            flush_active_transport_replies();
         }
     }
 
@@ -396,6 +534,7 @@ mod wasm_impl {
                                 req_id,
                                 rpc_kind: rpc_kind_u8,
                                 rx: rrx,
+                                queued_chunks: Vec::new(),
                             });
                             let rpc = PendingRpc {
                                 kind,
