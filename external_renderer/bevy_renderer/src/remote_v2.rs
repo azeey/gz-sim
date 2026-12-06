@@ -3337,6 +3337,7 @@ struct ViewportState {
 pub(crate) struct ViewportFpsState {
     last_frame: Instant,
     ema_ms: f32,
+    ema_render_ms: f32,
 }
 
 impl Default for ViewportFpsState {
@@ -3344,6 +3345,7 @@ impl Default for ViewportFpsState {
         Self {
             last_frame: Instant::now(),
             ema_ms: 16.6,
+            ema_render_ms: 0.0,
         }
     }
 }
@@ -7469,6 +7471,7 @@ pub(crate) fn v2_server_update_system(
     } = queries;
     extracted.viewport_jobs.clear();
     extracted.sensor_batch = None;
+    let tick_start = Instant::now();
 
     let Some(world_root) = sync.world_root else {
         return;
@@ -8215,7 +8218,7 @@ pub(crate) fn v2_server_update_system(
                 fps_state: vp.fps_state.clone(),
                 sync_reply,
                 screenshot_out: shot,
-                started_at: now,
+                started_at: tick_start,
             });
             rendered_any_vp = true;
         }
@@ -8270,7 +8273,7 @@ struct InFlightViewportCopy {
     notify_pub: Option<Arc<ZenohPublisher>>,
     frame_id_counter: Arc<AtomicU64>,
     fps_state: Arc<Mutex<ViewportFpsState>>,
-    started_at: Instant,
+    render_ms: f32,
 }
 
 struct ViewportStagingRing {
@@ -8478,24 +8481,36 @@ fn publish_shm_frame_from_mapped(
     notify_pub: &Option<Arc<ZenohPublisher>>,
     frame_id_counter: &Arc<AtomicU64>,
     fps_state: &Arc<Mutex<ViewportFpsState>>,
-    started_at: Instant,
+    raw_render_ms: f32,
     total_viewport_frames: &Arc<AtomicU64>,
 ) -> Option<u32> {
-    let render_ms = started_at.elapsed().as_secs_f32() * 1000.0;
-    let fps = if let Ok(mut st) = fps_state.lock() {
+    let raw_ms = if raw_render_ms.is_finite() && raw_render_ms >= 0.0 {
+        raw_render_ms
+    } else {
+        0.0
+    };
+    let (render_ms, fps) = if let Ok(mut st) = fps_state.lock() {
         let now = Instant::now();
         let dt_ms = now.duration_since(st.last_frame).as_secs_f32() * 1000.0;
         st.last_frame = now;
         if dt_ms > 0.1 && dt_ms < 2000.0 {
             st.ema_ms = st.ema_ms * 0.9 + dt_ms * 0.1;
         }
-        if st.ema_ms > 0.05 {
+        if raw_ms > 0.0 && raw_ms < 2000.0 {
+            st.ema_render_ms = if st.ema_render_ms <= 0.0 {
+                raw_ms
+            } else {
+                st.ema_render_ms * 0.85 + raw_ms * 0.15
+            };
+        }
+        let fps = if st.ema_ms > 0.05 {
             1000.0 / st.ema_ms
         } else {
             60.0
-        }
+        };
+        (if st.ema_render_ms > 0.0 { st.ema_render_ms } else { raw_ms }, fps)
     } else {
-        60.0
+        (raw_ms, 60.0)
     };
 
     let fid = frame_id_counter.fetch_add(1, Ordering::AcqRel) + 1;
@@ -8628,7 +8643,7 @@ fn v2_render_finish_system(
                         &inf.notify_pub,
                         &inf.frame_id_counter,
                         &inf.fps_state,
-                        inf.started_at,
+                        inf.render_ms,
                         &ext.total_viewport_frames,
                     );
                 }
@@ -8962,6 +8977,7 @@ fn v2_render_finish_system(
                 submission_index: None,
                 timeout: Some(Duration::from_millis(2000)),
             });
+            let raw_render_ms = vp_job.started_at.elapsed().as_secs_f32() * 1000.0;
             if let Ok(mapped) = slice.get_mapped_range() {
                 let _ = publish_shm_frame_from_mapped(
                     &mapped,
@@ -8975,7 +8991,7 @@ fn v2_render_finish_system(
                     &vp_job.notify_pub,
                     &vp_job.frame_id_counter,
                     &vp_job.fps_state,
-                    vp_job.started_at,
+                    raw_render_ms,
                     &ext.total_viewport_frames,
                 );
             }
@@ -8990,6 +9006,10 @@ fn v2_render_finish_system(
                 let _ = tx.send(vec![encode_viewport_config_reply(rep)]);
             }
         } else {
+            // Capture active frame render+encode+submit duration BEFORE the next
+            // tick's inter-frame pacing sleep so SHM `render_ms` reflects real
+            // renderer frame time rather than including idle target-FPS sleep.
+            let raw_render_ms = vp_job.started_at.elapsed().as_secs_f32() * 1000.0;
             // Non-stalling async staging readback: map_async completes on GPU while Bevy renders frame N+1!
             let ready = Arc::new(AtomicBool::new(false));
             let ready_cb = ready.clone();
@@ -9014,7 +9034,7 @@ fn v2_render_finish_system(
                 notify_pub: vp_job.notify_pub.clone(),
                 frame_id_counter: vp_job.frame_id_counter.clone(),
                 fps_state: vp_job.fps_state.clone(),
-                started_at: vp_job.started_at,
+                render_ms: raw_render_ms,
             });
         }
     }
