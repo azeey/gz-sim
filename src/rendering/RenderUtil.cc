@@ -267,12 +267,27 @@ class gz::sim::RenderUtilPrivate
   /// \brief Wall clock time of the last SceneMeta sync attempt
   public: std::chrono::steady_clock::time_point lastSceneMetaSyncTime{};
 
+  /// \brief True if the last SceneMeta sync saw mirrored visuals still waiting
+  /// for valid local AABBs (e.g. async glTF loads in Bevy v2).
+  public: bool hasPendingLocalBounds{false};
+
+  /// \brief Number of throttled SceneMeta retries performed waiting for async
+  /// local AABBs since the last scene or world-epoch change.
+  public: unsigned int localBoundsSyncRetries{0};
+
   /// \brief Server-owned entities currently mirrored into SceneManager
   /// (render-thread only)
   public: std::unordered_set<Entity> mirroredEntities;
 
-  /// \brief Server-owned entities seen in ECM (protected by updateMutex)
+  /// \brief Server-owned visual entities seen in ECM (protected by updateMutex)
   public: std::unordered_set<Entity> expectedWorldEntities;
+
+  /// \brief Server-owned Model/Link/Visual local poses and normalized parent
+  /// entities (kNullEntity for world root) read from ECM in overlay_client mode
+  /// (protected by updateMutex). Applied locally to mirrored visuals with zero
+  /// world/* IPC so attached GUI overlays track moving/dragged bodies.
+  public: std::unordered_map<Entity, std::pair<math::Pose3d, Entity>>
+      mirroredEntityPoses;
 
   /// \brief Entities created locally by the GUI (e.g. via
   /// CreateVisualsForEntities / ModelEditor), protected by updateMutex
@@ -1176,6 +1191,7 @@ void RenderUtil::Update()
   auto newProjectors = std::move(this->dataPtr->newProjectors);
   auto removeEntities = std::move(this->dataPtr->removeEntities);
   auto entityPoses = std::move(this->dataPtr->entityPoses);
+  auto mirroredEntityPoses = std::move(this->dataPtr->mirroredEntityPoses);
   auto entityLights = std::move(this->dataPtr->entityLights);
   auto entityVisuals = std::move(this->dataPtr->entityVisuals);
   auto updateJointParentPoses =
@@ -1206,6 +1222,7 @@ void RenderUtil::Update()
   this->dataPtr->newProjectors.clear();
   this->dataPtr->removeEntities.clear();
   this->dataPtr->entityPoses.clear();
+  this->dataPtr->mirroredEntityPoses.clear();
   this->dataPtr->entityLights.clear();
   this->dataPtr->entityVisuals.clear();
   this->dataPtr->updateJointParentPoses.clear();
@@ -1254,7 +1271,11 @@ void RenderUtil::Update()
     for (const auto &a : newActors) recordSkipped(std::get<0>(a));
     for (const auto &l : newLinks) recordSkipped(std::get<0>(l));
     for (const auto &v : newVisuals) recordSkipped(std::get<0>(v));
-    for (const auto &lt : newLights) recordSkipped(std::get<0>(lt));
+    for (const auto &lt : newLights)
+    {
+      if (guiOwned.find(std::get<0>(lt)) == guiOwned.end())
+        sawServerEntities = true;
+    }
 
     this->dataPtr->SyncRemoteSceneMeta(sawServerEntities);
   }
@@ -1517,6 +1538,71 @@ void RenderUtil::Update()
       }
 
       node->SetLocalPose(pose.second);
+    }
+
+    if (isOverlay && !mirroredEntityPoses.empty())
+    {
+      const rendering::NodePtr rootVis =
+          this->dataPtr->scene ? this->dataPtr->scene->RootVisual() : nullptr;
+      for (const auto &entry : mirroredEntityPoses)
+      {
+        const Entity ent = entry.first;
+        if (guiOwned.find(ent) != guiOwned.end())
+          continue;
+        // Only update entities actually mirrored via RemoteScene::SyncSceneMeta
+        // (guaranteed IsMirrored() == true -> zero world/* wire deltas).
+        if (this->dataPtr->mirroredEntities.find(ent) ==
+            this->dataPtr->mirroredEntities.end())
+        {
+          continue;
+        }
+        auto node = this->dataPtr->sceneManager.NodeById(ent);
+        if (!node)
+          continue;
+
+        // Verify local mirrored hierarchy matches ECM parent before applying
+        // a parent-relative local pose (avoids clobbering world pose if a
+        // parent has not synced yet).
+        const Entity parentEnt = entry.second.second;
+        if (parentEnt == kNullEntity)
+        {
+          if (rootVis && node->Parent() != rootVis)
+            continue;
+        }
+        else
+        {
+          auto expectedParent = this->dataPtr->sceneManager.NodeById(parentEnt);
+          if (!expectedParent || node->Parent() != expectedParent)
+            continue;
+        }
+
+        auto vis = std::dynamic_pointer_cast<rendering::Visual>(node);
+        int updateNode = 0;
+        Entity entityId = kNullEntity;
+        if (vis)
+        {
+          if (std::holds_alternative<int>(vis->UserData("pause-update")))
+            updateNode = std::get<int>(vis->UserData("pause-update"));
+          if (std::holds_alternative<uint64_t>(vis->UserData("gazebo-entity")))
+            entityId = std::get<uint64_t>(vis->UserData("gazebo-entity"));
+        }
+        if ((this->dataPtr->transformActive &&
+            !this->dataPtr->selectedEntities.empty() &&
+            (ent == this->dataPtr->selectedEntities.back() ||
+            entityId == this->dataPtr->selectedEntities.back())) ||
+            updateNode)
+        {
+          continue;
+        }
+
+        const math::Pose3d &newPose = entry.second.first;
+        const math::Pose3d curPose = node->LocalPose();
+        if (!curPose.Pos().Equal(newPose.Pos(), 1e-6) ||
+            !curPose.Rot().Equal(newPose.Rot(), 1e-6))
+        {
+          node->SetLocalPose(newPose);
+        }
+      }
     }
 
     // update entities' local transformations
@@ -2543,13 +2629,58 @@ void RenderUtilPrivate::UpdateRenderingEntities(
   GZ_PROFILE("RenderUtilPrivate::UpdateRenderingEntities");
   if (this->overlayClient)
   {
-    // Server owns world/* transforms; only update poses for GUI-created
-    // entities (e.g. ModelEditor previews).
+    // Server owns world/* transforms; update poses for GUI-created entities
+    // (e.g. ModelEditor previews) in entityPoses, and record ECM local poses
+    // for server-owned Model/Link/Visual entities so local mirrored visuals
+    // track moving/dragged bodies (zero world/* IPC) and attached GUI overlays
+    // (wireboxes, collisions, COM/inertia) follow them in real time.
     for (const Entity &ent : this->guiOwnedEntities)
     {
       if (auto pose = _ecm.Component<components::Pose>(ent))
         this->entityPoses[ent] = pose->Data();
     }
+
+    auto recordMirroredPose =
+        [&](const Entity &_entity, const components::Pose *_pose)
+    {
+      if (this->guiOwnedEntities.find(_entity) != this->guiOwnedEntities.end())
+        return;
+      Entity parentEnt = _ecm.ParentEntity(_entity);
+      if (parentEnt != kNullEntity &&
+          _ecm.Component<components::World>(parentEnt) != nullptr)
+      {
+        parentEnt = kNullEntity;
+      }
+      this->mirroredEntityPoses[_entity] =
+          std::make_pair(_pose->Data(), parentEnt);
+    };
+
+    _ecm.Each<components::Model, components::Pose>(
+        [&](const Entity &_entity,
+            const components::Model *,
+            const components::Pose *_pose) -> bool
+        {
+          recordMirroredPose(_entity, _pose);
+          return true;
+        });
+
+    _ecm.Each<components::Link, components::Pose>(
+        [&](const Entity &_entity,
+            const components::Link *,
+            const components::Pose *_pose) -> bool
+        {
+          recordMirroredPose(_entity, _pose);
+          return true;
+        });
+
+    _ecm.Each<components::Visual, components::Pose>(
+        [&](const Entity &_entity,
+            const components::Visual *,
+            const components::Pose *_pose) -> bool
+        {
+          recordMirroredPose(_entity, _pose);
+          return true;
+        });
     return;
   }
 
@@ -2675,6 +2806,7 @@ void RenderUtilPrivate::RemoveRenderingEntities(
         this->modelToModelEntities.erase(_entity);
         this->matchLinksWithEntities.erase(_entity);
         this->expectedWorldEntities.erase(_entity);
+        this->mirroredEntityPoses.erase(_entity);
         this->guiOwnedEntities.erase(_entity);
         if (this->overlayClient)
           this->sceneMetaDirty = true;
@@ -2688,6 +2820,7 @@ void RenderUtilPrivate::RemoveRenderingEntities(
         this->linkToVisualEntities.erase(_entity);
         this->linkToCollisionEntities.erase(_entity);
         this->expectedWorldEntities.erase(_entity);
+        this->mirroredEntityPoses.erase(_entity);
         this->guiOwnedEntities.erase(_entity);
         if (this->overlayClient)
           this->sceneMetaDirty = true;
@@ -2722,6 +2855,7 @@ void RenderUtilPrivate::RemoveRenderingEntities(
         this->viewingWireframes.erase(_entity);
         this->viewingTransparent.erase(_entity);
         this->expectedWorldEntities.erase(_entity);
+        this->mirroredEntityPoses.erase(_entity);
         this->guiOwnedEntities.erase(_entity);
         if (this->overlayClient)
           this->sceneMetaDirty = true;
@@ -2987,10 +3121,13 @@ void RenderUtil::Destroy()
   {
     std::lock_guard<std::mutex> lock(this->dataPtr->updateMutex);
     this->dataPtr->expectedWorldEntities.clear();
+    this->dataPtr->mirroredEntityPoses.clear();
     this->dataPtr->guiOwnedEntities.clear();
     this->dataPtr->sceneMetaDirty = false;
   }
   this->dataPtr->sceneMetaSynced = false;
+  this->dataPtr->hasPendingLocalBounds = false;
+  this->dataPtr->localBoundsSyncRetries = 0;
   this->dataPtr->sceneManager.Clear();
   this->dataPtr->markerManager.Clear();
   this->dataPtr->engine->DestroyScene(this->dataPtr->scene);
@@ -3105,6 +3242,8 @@ void RenderUtilPrivate::AttachRemoteScene(const rendering::ScenePtr &_scene)
   this->remoteScene.reset();
   this->mirroredEntities.clear();
   this->sceneMetaSynced = false;
+  this->hasPendingLocalBounds = false;
+  this->localBoundsSyncRetries = 0;
   this->lastSyncedWorldEpoch = 0;
 
   if (!_scene)
@@ -3213,16 +3352,29 @@ bool RenderUtilPrivate::SyncRemoteSceneMeta(bool _force)
   }
 
   const auto now = std::chrono::steady_clock::now();
+  const uint64_t currentEpoch = this->remoteScene->RemoteWorldEpoch();
+  constexpr unsigned int kMaxLocalBoundsSyncRetries = 40;
+  if (_force || dirty || currentEpoch != this->lastSyncedWorldEpoch)
+  {
+    this->localBoundsSyncRetries = 0;
+  }
   if (!_force && this->sceneMetaSynced && !dirty)
   {
-    const uint64_t currentEpoch = this->remoteScene->RemoteWorldEpoch();
+    const bool unresolved = this->HasUnresolvedMirroredEntities(expected);
+    const bool needBoundsRetry = this->hasPendingLocalBounds &&
+        this->localBoundsSyncRetries < kMaxLocalBoundsSyncRetries;
     if (currentEpoch == this->lastSyncedWorldEpoch &&
-        !this->HasUnresolvedMirroredEntities(expected))
+        !unresolved && !needBoundsRetry)
     {
       return true;
     }
-    if (now - this->lastSceneMetaSyncTime < std::chrono::milliseconds(100))
+    const auto retryInterval = (!unresolved && needBoundsRetry)
+        ? std::chrono::milliseconds(250)
+        : std::chrono::milliseconds(100);
+    if (now - this->lastSceneMetaSyncTime < retryInterval)
       return false;
+    if (!unresolved && needBoundsRetry)
+      ++this->localBoundsSyncRetries;
   }
 
   this->lastSceneMetaSyncTime = now;
@@ -3239,6 +3391,7 @@ bool RenderUtilPrivate::SyncRemoteSceneMeta(bool _force)
 
   std::unordered_set<Entity> seenEntities;
   seenEntities.reserve(entries.size());
+  bool anyVisualMissingLocalAabb = false;
 
   // Build an entity_id -> local VisualPtr index once from scene visuals that
   // RemoteScene::SyncSceneMeta() populated with "gazebo-entity" user data.
@@ -3294,6 +3447,8 @@ bool RenderUtilPrivate::SyncRemoteSceneMeta(bool _force)
 
       if (vis)
       {
+        if (!meta.has_local_aabb)
+          anyVisualMissingLocalAabb = true;
         if (!vis->HasUserData("gazebo-entity"))
           vis->SetUserData("gazebo-entity", static_cast<uint64_t>(entityId));
         if (!vis->HasUserData("pause-update"))
@@ -3341,6 +3496,7 @@ bool RenderUtilPrivate::SyncRemoteSceneMeta(bool _force)
     }
   }
 
+  this->hasPendingLocalBounds = anyVisualMissingLocalAabb;
   return true;
 }
 
@@ -4570,7 +4726,9 @@ void RenderUtilPrivate::CreateLight(
 {
   if (this->overlayClient && !_isGuiOwned)
   {
-    this->expectedWorldEntities.insert(_entity);
+    // Lights do not carry entity_id in SceneMeta, so trigger a one-shot
+    // SceneMeta refresh without inserting into expectedWorldEntities (which
+    // would otherwise leave them permanently unresolved and poll at 10 Hz).
     this->sceneMetaDirty = true;
     return;
   }

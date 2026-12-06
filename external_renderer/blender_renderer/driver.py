@@ -33,28 +33,55 @@ def _parse_args() -> argparse.Namespace:
     # Pull --camera-pose values before argparse: ExternalRendererGui round-trips
     # orientation through a quaternion and can emit negative scientific notation
     # (e.g. -1.2e-17), which Python's argparse mistakes for a CLI flag.
+    # Also supports a single quoted string "x y z r p y" or "x,y,z,r,p,y".
     camera_pose: list[float] | None = None
     if "--camera-pose" in argv:
         idx = argv.index("--camera-pose")
-        if idx + 6 < len(argv):
-            try:
-                camera_pose = [float(x) for x in argv[idx + 1 : idx + 7]]
-                argv = argv[:idx] + argv[idx + 7 :]
-            except ValueError:
-                pass
+        if idx + 1 < len(argv):
+            nxt = argv[idx + 1]
+            if " " in nxt or "," in nxt:
+                parts = nxt.replace(",", " ").split()
+                if len(parts) >= 6:
+                    try:
+                        camera_pose = [float(x) for x in parts[:6]]
+                        argv = argv[:idx] + argv[idx + 2 :]
+                    except ValueError:
+                        pass
+            elif idx + 6 < len(argv):
+                try:
+                    camera_pose = [float(x) for x in argv[idx + 1 : idx + 7]]
+                    argv = argv[:idx] + argv[idx + 7 :]
+                except ValueError:
+                    pass
 
-    p = argparse.ArgumentParser(description="Gazebo External Renderer (Blender 5.0 Metal)")
+    p = argparse.ArgumentParser(description="Gazebo External Renderer (Blender 5.0)")
+    p.add_argument("--protocol", choices=["v1", "v2"], default="v1")
     p.add_argument("--session", default="default")
     p.add_argument("--endpoint", default="tcp/127.0.0.1:17447")
     p.add_argument("--width", type=int, default=1280)
     p.add_argument("--height", type=int, default=720)
     p.add_argument("--engine", choices=["eevee", "cycles"], default="eevee")
-    p.add_argument("--quality", choices=["balanced", "photoreal"], default="balanced")
+    p.add_argument(
+        "--quality",
+        "--quality-preset",
+        dest="quality",
+        choices=["low", "medium", "high", "ultra", "balanced", "photoreal"],
+        default=None,
+    )
     p.add_argument("--camera-pose", nargs=6, type=float, default=None)
-    p.add_argument("--camera-hfov", type=float, default=1.0472)
+    p.add_argument("--camera-hfov", "--hfov", dest="camera_hfov", type=float, default=1.0472)
+    p.add_argument("--target-fps", "--fps", dest="target_fps", type=float, default=None)
+    p.add_argument("--env-map", "--ibl-hdr", dest="env_map", default=None)
+    p.add_argument("--no-default-ibl", action="store_true")
+    p.add_argument("--ibl-intensity", type=float, default=None)
+    p.add_argument("--exposure-ev", type=float, default=None)
+    p.add_argument("--gi", choices=["on", "off"], default=None)
+    p.add_argument("--enable-default-viewport", "--default-viewport", dest="enable_default_viewport", action="store_true")
     p.add_argument("--show-blender", action="store_true")
-    p.add_argument("--screenshot-path", default=None)
+    p.add_argument("--screenshot-path", "--screenshot", dest="screenshot_path", default=None)
     p.add_argument("--screenshot-after-frames", type=int, default=1)
+    p.add_argument("--max-frames", type=int, default=0)
+    p.add_argument("--client-timeout", type=float, default=30.0)
     p.add_argument("--save-blend", default=None)
     p.add_argument("--no-viewport", "--sensors-only", dest="no_viewport", action="store_true")
     p.add_argument("--sensor-samples", type=int, default=4)
@@ -261,13 +288,55 @@ def main() -> None:
     global _ACTIVE_SESSION
     args = _parse_args()
 
-    flags = BLENDER_DEFAULT
-    if args.engine == "cycles" or args.quality == "photoreal":
-        flags |= BLENDER_CYCLES
-    if args.quality == "photoreal":
-        flags |= BLENDER_HIGH_QUALITY
-
     cam_pose = tuple(args.camera_pose) if args.camera_pose else None
+
+    if args.protocol == "v2":
+        from renderer_v2 import BlenderV2Server
+
+        server = BlenderV2Server(
+            session=args.session,
+            endpoint=args.endpoint,
+            engine=args.engine,
+            quality=args.quality,
+            width=args.width,
+            height=args.height,
+            target_fps=args.target_fps,
+            env_map=args.env_map,
+            no_default_ibl=args.no_default_ibl,
+            ibl_intensity=args.ibl_intensity,
+            exposure_ev=args.exposure_ev,
+            gi_override=args.gi,
+            camera_pose=cam_pose,
+            camera_hfov=args.camera_hfov,
+            enable_default_viewport=args.enable_default_viewport,
+            screenshot_path=args.screenshot_path,
+            screenshot_after_frames=args.screenshot_after_frames,
+            max_frames=args.max_frames,
+            client_timeout_sec=args.client_timeout,
+            sensor_samples=args.sensor_samples,
+            save_blend_path=args.save_blend,
+            verbose=args.verbose,
+        )
+
+        def _handle_sig_v2(_signum, _frame):
+            server.should_exit = True
+
+        signal.signal(signal.SIGINT, _handle_sig_v2)
+        signal.signal(signal.SIGTERM, _handle_sig_v2)
+
+        try:
+            server.run()
+        finally:
+            server.close()
+        return
+
+    # Wire Protocol v1 (legacy default — 100% backward compatible)
+    v1_quality = args.quality if args.quality in ("balanced", "photoreal") else "balanced"
+    flags = BLENDER_DEFAULT
+    if args.engine == "cycles" or v1_quality == "photoreal":
+        flags |= BLENDER_CYCLES
+    if v1_quality == "photoreal":
+        flags |= BLENDER_HIGH_QUALITY
 
     session = BlenderRendererSession(
         session=args.session,

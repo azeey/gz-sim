@@ -172,13 +172,17 @@ target_link_libraries(ExternalRendererGui PRIVATE
 if (APPLE)
   add_library(gz_blender_bridge SHARED
     blender_bridge/gz_blender_bridge.mm
+    blender_bridge/gz_blender_bridge_v2.cc
   )
   set_source_files_properties(
     blender_bridge/gz_blender_bridge.mm
     PROPERTIES
     COMPILE_FLAGS "-fobjc-arc -Wno-deprecated-declarations -Wno-nullability-completeness"
   )
-  target_include_directories(gz_blender_bridge PRIVATE "${COMMON_INCLUDE_DIR}")
+  target_include_directories(gz_blender_bridge PRIVATE
+    "${COMMON_INCLUDE_DIR}"
+    $<TARGET_PROPERTY:gz-rendering::gz-rendering,INTERFACE_INCLUDE_DIRECTORIES>
+  )
   target_link_libraries(gz_blender_bridge PRIVATE
     zenohc::lib
     "-framework Foundation"
@@ -193,14 +197,19 @@ if (APPLE)
 elseif (UNIX)
   add_library(gz_blender_bridge SHARED
     blender_bridge/gz_blender_bridge_linux.cc
+    blender_bridge/gz_blender_bridge_v2.cc
     common/linux_surface_ipc_server.c
   )
-  target_include_directories(gz_blender_bridge PRIVATE "${COMMON_INCLUDE_DIR}")
+  target_include_directories(gz_blender_bridge PRIVATE
+    "${COMMON_INCLUDE_DIR}"
+    $<TARGET_PROPERTY:gz-rendering::gz-rendering,INTERFACE_INCLUDE_DIRECTORIES>
+  )
   target_link_libraries(gz_blender_bridge PRIVATE
     zenohc::lib
     Vulkan::Vulkan
     PNG::PNG
     Threads::Threads
+    rt
   )
 endif()
 

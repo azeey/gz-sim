@@ -4,10 +4,14 @@ set -euo pipefail
 # Executable wrapper launching Blender 5.0 as an external Gazebo renderer process.
 # Invoked automatically by ExternalRendererGui or manually for debugging.
 #
-# Supports all ExternalRendererGui flags (--session, --endpoint, --width, --height,
-# --camera-pose, --camera-hfov) plus Blender-specific flags:
+# Supports both Wire Protocol v1 (default, ExternalRendererGui) and Wire
+# Protocol v2 (`--protocol v2`, gz-rendering-remote with MinimalScene +
+# RemoteRenderSettings + Tier 1 CPU SHM viewport ring):
+#   --protocol v1|v2
 #   --engine eevee|cycles
-#   --quality balanced|photoreal
+#   --quality low|medium|high|ultra|balanced|photoreal
+#   --env-map PATH|none|auto  --ibl-intensity VAL  --exposure-ev VAL
+#   --target-fps FPS  --width PX  --height PX
 #   --show-blender          # Open live Blender UI window alongside Gazebo for debugging
 #   --screenshot-path PATH
 #   --screenshot-after-frames N

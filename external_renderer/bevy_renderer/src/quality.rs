@@ -8,15 +8,24 @@ use bevy::light::{
     DirectionalLightShadowMap, EnvironmentMapLight, GeneratedEnvironmentMapLight,
     GlobalAmbientLight, PointLight, PointLightShadowMap, ShadowFilteringMethod, Skybox, SpotLight,
 };
+use bevy::pbr::generate::{
+    GeneratorBindGroups, GeneratorPipelines, IntermediateTextures, RenderEnvironmentMap,
+    extract_generated_environment_map_entities, filtering_system,
+};
 use bevy::pbr::{
     AtmosphereSettings, ScreenSpaceAmbientOcclusion, ScreenSpaceAmbientOcclusionQualityLevel,
 };
 use bevy::post_process::bloom::Bloom;
 use bevy::prelude::*;
 use bevy::render::camera::{MipBias, TemporalJitter};
+use bevy::render::render_asset::RenderAssets;
+use bevy::render::render_resource::PipelineCache;
+use bevy::render::sync_world::RenderEntity;
+use bevy::render::texture::GpuImage;
 use bevy::render::view::Msaa;
+use bevy::render::{Extract, ExtractSchedule, Render, RenderApp, RenderSystems};
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::camera_control::{MainViewportCamera, ViewportEnabled};
 use crate::env_map::{ExtractedSun, SkyEquirect, gz_to_bevy_dir};
@@ -614,4 +623,156 @@ pub fn apply_quality_settings_system(
             local_cap.to_string()
         }
     );
+}
+
+#[derive(Resource, Clone, Default)]
+struct CompletedGeneratedEnvMaps(Arc<Mutex<Vec<(Entity, AssetId<Image>)>>>);
+
+#[derive(Component, Clone, Copy)]
+struct ExtractedGeneratedEnvSource {
+    main_entity: Entity,
+    source_image: AssetId<Image>,
+}
+
+/// Retires `GeneratedEnvironmentMapLight` once Bevy 0.20 has actually GPU-filtered its
+/// cubemap into `EnvironmentMapLight`.
+///
+/// Bevy 0.20's `EnvironmentMapGenerationPlugin` leaves `GeneratedEnvironmentMapLight`
+/// attached permanently after creating `EnvironmentMapLight`, which otherwise forces
+/// intermediate cubemap allocation, uniform buffer uploads, 1×1 placeholder texture
+/// clears, and 12+ SPD/GGX/irradiance compute dispatches on EVERY frame for every
+/// camera and GI reflection probe.
+pub struct EnvMapOneShotPlugin;
+
+impl Plugin for EnvMapOneShotPlugin {
+    fn build(&self, app: &mut App) {
+        let shared = CompletedGeneratedEnvMaps::default();
+        app.insert_resource(shared.clone())
+            .add_systems(PreUpdate, retire_completed_generated_env_maps_system);
+        if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
+            render_app.insert_resource(shared);
+        }
+    }
+
+    fn finish(&self, app: &mut App) {
+        let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
+            return;
+        };
+        render_app
+            .add_systems(
+                ExtractSchedule,
+                extract_generated_env_source_system
+                    .after(extract_generated_environment_map_entities),
+            )
+            .add_systems(
+                Render,
+                (
+                    mark_generated_env_maps_complete_system
+                        .after(filtering_system)
+                        .before(RenderSystems::Render),
+                    cleanup_retired_generated_env_maps_system.in_set(RenderSystems::Cleanup),
+                ),
+            );
+    }
+}
+
+fn extract_generated_env_source_system(
+    mut commands: Commands,
+    query: Extract<Query<(RenderEntity, Entity, &GeneratedEnvironmentMapLight, &EnvironmentMapLight)>>,
+    render_images: Res<RenderAssets<GpuImage>>,
+) {
+    for (render_entity, main_entity, gen_env, env_light) in &query {
+        if render_images.get(&gen_env.environment_map).is_none()
+            || render_images.get(&env_light.diffuse_map).is_none()
+            || render_images.get(&env_light.specular_map).is_none()
+        {
+            continue;
+        }
+        if let Ok(mut ecmd) = commands.get_entity(render_entity) {
+            ecmd.insert(ExtractedGeneratedEnvSource {
+                main_entity,
+                source_image: gen_env.environment_map.id(),
+            });
+        }
+    }
+}
+
+fn mark_generated_env_maps_complete_system(
+    query: Query<(&ExtractedGeneratedEnvSource, &GeneratorBindGroups, &RenderEnvironmentMap)>,
+    pipeline_cache: Res<PipelineCache>,
+    pipelines: Option<Res<GeneratorPipelines>>,
+    completed: Res<CompletedGeneratedEnvMaps>,
+) {
+    let Some(pipelines) = pipelines else {
+        return;
+    };
+    if pipeline_cache.get_compute_pipeline(pipelines.copy).is_none()
+        || pipeline_cache
+            .get_compute_pipeline(pipelines.downsample_first)
+            .is_none()
+        || pipeline_cache
+            .get_compute_pipeline(pipelines.downsample_second)
+            .is_none()
+        || pipeline_cache
+            .get_compute_pipeline(pipelines.radiance)
+            .is_none()
+        || pipeline_cache
+            .get_compute_pipeline(pipelines.irradiance)
+            .is_none()
+    {
+        return;
+    }
+    if query.is_empty() {
+        return;
+    }
+    let mut done = completed.0.lock().unwrap();
+    for (src, _, _) in &query {
+        done.push((src.main_entity, src.source_image));
+    }
+}
+
+fn cleanup_retired_generated_env_maps_system(
+    mut commands: Commands,
+    query: Query<
+        Entity,
+        (
+            Without<RenderEnvironmentMap>,
+            Or<(
+                With<IntermediateTextures>,
+                With<GeneratorBindGroups>,
+                With<ExtractedGeneratedEnvSource>,
+            )>,
+        ),
+    >,
+) {
+    for entity in &query {
+        commands
+            .entity(entity)
+            .remove::<IntermediateTextures>()
+            .remove::<GeneratorBindGroups>()
+            .remove::<ExtractedGeneratedEnvSource>();
+    }
+}
+
+fn retire_completed_generated_env_maps_system(
+    mut commands: Commands,
+    completed: Res<CompletedGeneratedEnvMaps>,
+    query: Query<(&GeneratedEnvironmentMapLight, &EnvironmentMapLight)>,
+) {
+    let items: Vec<(Entity, AssetId<Image>)> = {
+        let mut done = completed.0.lock().unwrap();
+        if done.is_empty() {
+            return;
+        }
+        std::mem::take(&mut *done)
+    };
+    for (entity, source_image) in items {
+        if let Ok((gen_env, _)) = query.get(entity) {
+            if gen_env.environment_map.id() == source_image {
+                commands
+                    .entity(entity)
+                    .remove::<GeneratedEnvironmentMapLight>();
+            }
+        }
+    }
 }

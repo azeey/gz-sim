@@ -388,9 +388,23 @@ int main(int argc, char **argv)
     {
       foundBoxMeta = true;
       CHECK(e.aabb_max.x > e.aabb_min.x, "Box AABB should be non-degenerate");
+      CHECK(e.has_local_aabb, "Box SceneMeta should populate has_local_aabb=true");
+      CHECK(std::abs(e.local_aabb_min.x - (-0.5)) < 0.05 &&
+                std::abs(e.local_aabb_max.x - 0.5) < 0.05 &&
+                std::abs(e.local_aabb_min.z - (-0.5)) < 0.05 &&
+                std::abs(e.local_aabb_max.z - 0.5) < 0.05,
+            "Box local AABB should be centered at local origin [-0.5, 0.5]");
+      CHECK(std::abs(e.aabb_min.z - 0.0) < 0.05 &&
+                std::abs(e.aabb_max.z - 1.0) < 0.05,
+            "Box world AABB should reflect world pose pz=0.5 ([0.0, 1.0])");
     }
     if (e.entity_id == 101 && e.name == "target_sphere")
+    {
       foundSphereMeta = true;
+      CHECK(e.has_local_aabb, "Sphere SceneMeta should populate has_local_aabb=true");
+      CHECK(std::abs(e.local_aabb_max.x - e.local_aabb_min.x - 1.2) < 0.1,
+            "Sphere local AABB should reflect local_scale=1.2");
+    }
   }
   CHECK(foundBoxMeta && foundSphereMeta,
         "SceneMeta missing target_box or target_sphere");

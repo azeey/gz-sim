@@ -5,13 +5,14 @@ Usage:
   ./run_scene.py <scene> [engine] [--dry-run] [-- extra gz sim args...]
 
 Examples:
-  ./run_scene.py helmet remote-bevy   # DamagedHelmet in Bevy via gz-rendering-remote (Wire v2 + SHM)
-  ./run_scene.py splash remote-bevy   # Blender 4.1 Splash in Bevy via gz-rendering-remote (Wire v2 + SHM)
-  ./run_scene.py helmet remote-ogre2  # DamagedHelmet in Ogre2 via gz-rendering-remote (Wire v2 + SHM)
-  ./run_scene.py helmet bevy          # DamagedHelmet in Bevy (legacy Protocol v1 ExternalRendererGui)
-  ./run_scene.py chess bevy           # ABeautifulGame in Bevy
-  ./run_scene.py toy_car ogre2        # ToyCar in Ogre2
-  ./run_scene.py camera blender-gz    # AntiqueCamera in Gazebo via Blender Cycles
+  ./run_scene.py helmet remote-bevy    # DamagedHelmet in Bevy via gz-rendering-remote (Wire v2 + SHM)
+  ./run_scene.py splash remote-bevy    # Blender 4.1 Splash in Bevy via gz-rendering-remote (Wire v2 + SHM)
+  ./run_scene.py helmet remote-ogre2   # DamagedHelmet in Ogre2 via gz-rendering-remote (Wire v2 + SHM)
+  ./run_scene.py helmet remote-blender # DamagedHelmet in Blender 5.0 via gz-rendering-remote (Wire v2 + SHM)
+  ./run_scene.py helmet bevy           # DamagedHelmet in Bevy (legacy Protocol v1 ExternalRendererGui)
+  ./run_scene.py chess bevy            # ABeautifulGame in Bevy
+  ./run_scene.py toy_car ogre2         # ToyCar in Ogre2
+  ./run_scene.py camera blender-gz     # AntiqueCamera in Gazebo via Blender Cycles (legacy v1)
 """
 from __future__ import annotations
 
@@ -99,6 +100,9 @@ def normalize_engine(engine: str) -> str:
         "bevy-remote": "remote-bevy",
         "bevy-v2": "remote-bevy",
         "ogre2-remote": "remote-ogre2",
+        "ogre2-v2": "remote-ogre2",
+        "blender-remote": "remote-blender",
+        "blender-v2": "remote-blender",
     }
     return aliases.get(engine, engine)
 
@@ -261,6 +265,17 @@ def prepare_remote(
             server_cmd += ["--ibl-intensity", str(sc["bevy_env_intensity"])]
         if sc.get("bevy_tonemap_lut"):
             server_cmd += ["--tonemap-lut", str(sc["bevy_tonemap_lut"])]
+    elif backend == "blender":
+        server_cmd = [
+            str(BLENDER_EXT_BIN),
+            "--protocol", "v2",
+            "--session", session,
+            "--endpoint", endpoint,
+        ]
+        if sc.get("hdr"):
+            server_cmd += ["--env-map", str(sc["hdr"])]
+        if sc.get("blender_hdr_strength") is not None:
+            server_cmd += ["--ibl-intensity", str(sc["blender_hdr_strength"])]
     else:
         server_cmd = [
             str(REMOTE_OGRE2_BIN),
@@ -369,16 +384,17 @@ def main() -> None:
         choices=[
             "bevy",
             "remote-bevy", "bevy-remote", "bevy-v2",
-            "remote-ogre2", "ogre2-remote",
+            "remote-ogre2", "ogre2-remote", "ogre2-v2",
+            "remote-blender", "blender-remote", "blender-v2",
             "ogre2", "blender-gz",
         ],
-        help="Renderer engine (default: bevy; use remote-bevy or remote-ogre2 for gz-rendering-remote v2)",
+        help="Renderer engine (default: bevy; use remote-bevy, remote-ogre2, or remote-blender for gz-rendering-remote v2)",
     )
     ap.add_argument("--port", type=int, default=17447, help="Zenoh endpoint port (default: 17447)")
     ap.add_argument(
         "--no-settings-panel",
         action="store_true",
-        help="With remote-bevy/remote-ogre2, omit the docked RemoteRenderSettings GUI plugin",
+        help="With remote-bevy/remote-ogre2/remote-blender, omit the docked RemoteRenderSettings GUI plugin",
     )
     ap.add_argument("--dry-run", action="store_true", help="Print the shell command without running it")
     args, extra = ap.parse_known_args()
@@ -406,6 +422,10 @@ def main() -> None:
         elif engine == "remote-ogre2":
             _sdf, _gui, extra_env, gz_args, server_cmd = prepare_remote(
                 sc, "ogre2", tmp_dir, args.port, include_settings_panel=include_settings
+            )
+        elif engine == "remote-blender":
+            _sdf, _gui, extra_env, gz_args, server_cmd = prepare_remote(
+                sc, "blender", tmp_dir, args.port, include_settings_panel=include_settings
             )
         elif engine == "blender-gz":
             _sdf, _gui, extra_env, gz_args = prepare_blender_gz(sc, tmp_dir, args.port)
@@ -448,7 +468,7 @@ def main() -> None:
                 "  fi",
                 f"  {srv_str} &",
                 "  SERVER_PID=$!",
-                "  sleep 0.6",
+                f"  sleep {'1.5' if engine == 'remote-blender' else '0.6'}",
                 '  if ! kill -0 "${SERVER_PID}" 2>/dev/null; then',
                 '    echo "Error: external renderer exited unexpectedly." >&2',
                 "    exit 1",

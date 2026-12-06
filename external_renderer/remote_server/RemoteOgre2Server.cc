@@ -180,6 +180,44 @@ void SafeScenePostRender(const gz::rendering::ScenePtr &_scene)
 RemoteOgre2Server::RemoteOgre2Server(ServerOptions _opts)
     : opts_(std::move(_opts))
 {
+  if (const char *p = std::getenv("GZ_REMOTE_PROFILE");
+      p && p[0] != '\0' && std::string(p) != "0")
+  {
+    this->prof_.enabled = true;
+  }
+}
+
+void RemoteOgre2Server::SensorProfileStats::MaybeLogAndReset(bool _force)
+{
+  if (!this->enabled || this->batches == 0)
+    return;
+  if (!_force && this->batches < 120)
+    return;
+  const double nb = static_cast<double>(this->batches);
+  const double nCam = std::max(1.0, static_cast<double>(this->camCount));
+  const double nRgbd = std::max(1.0, static_cast<double>(this->rgbdCount));
+  const double nLidar = std::max(1.0, static_cast<double>(this->lidarCount));
+  std::cerr << "[REMOTE_OGRE2_PROFILE] batches=" << this->batches
+            << " avg_items=" << (static_cast<double>(this->totalItems) / nb)
+            << " avg_reply_KB=" << (static_cast<double>(this->totalReplyBytes) / nb / 1024.0)
+            << " | per-batch_us: queue=" << (this->sumQueueWaitUs / nb)
+            << " drain=" << (this->sumDrainDeltasUs / nb)
+            << " decReq=" << (this->sumDecodeReqUs / nb)
+            << " preRender=" << (this->sumPreRenderUs / nb)
+            << " postRender=" << (this->sumPostRenderUs / nb)
+            << " encode=" << (this->sumEncodeUs / nb)
+            << " handleTotal=" << (this->sumTotalHandleUs / nb)
+            << " | per-sensor_us:"
+            << " cam(" << this->camCount << ")=[ren=" << (this->sumCamRenderUs / nCam)
+            << " copy=" << (this->sumCamCopyUs / nCam) << "]"
+            << " rgbd(" << this->rgbdCount << ")=[ren=" << (this->sumRgbdRenderUs / nRgbd)
+            << " depthCb=" << (this->sumRgbdDepthCbUs / nRgbd)
+            << " rgbPcCb=" << (this->sumRgbdRgbCbUs / nRgbd)
+            << " vecCopy=" << (this->sumRgbdCopyUs / nRgbd) << "]"
+            << " lidar(" << this->lidarCount << ")=[ren=" << (this->sumLidarRenderUs / nLidar)
+            << "]" << std::endl;
+  *this = SensorProfileStats{};
+  this->enabled = true;
 }
 
 RemoteOgre2Server::~RemoteOgre2Server()
@@ -311,8 +349,12 @@ bool RemoteOgre2Server::InitTransport()
                           false);
   ok = ok && regSingleRpc(proto::topics::RayPickQuery(s), RpcKind::RayPick,
                           false);
-  ok = ok && regSingleRpc(proto::topics::SensorBatchQuery(s),
-                          RpcKind::SensorBatch, true);
+  ok = ok && this->transport_.DeclareDirectQueryable(
+      proto::topics::SensorBatchQuery(s),
+      [this](const uint8_t *_reqData, size_t _reqLen,
+             const proto::RemoteTransport::DirectReplySink &_reply) {
+        this->EnqueueSensorBatchDirectAndWait(_reqData, _reqLen, _reply);
+      });
   ok = ok && regSingleRpc(proto::topics::ViewportConfigQuery(s),
                           RpcKind::ViewportConfig, false);
   ok = ok && regSingleRpc(proto::topics::AssetBlobQuery(s), RpcKind::AssetBlob,
@@ -383,6 +425,11 @@ void RemoteOgre2Server::AbortPendingRpcs()
   }
   for (auto &req : pendingSensors)
   {
+    {
+      std::lock_guard<std::mutex> slk(req->sinkMtx);
+      req->sinkAlive = false;
+      req->directSink = nullptr;
+    }
     try
     {
       req->promise.set_value({});
@@ -405,6 +452,7 @@ void RemoteOgre2Server::AbortPendingRpcs()
 
 void RemoteOgre2Server::Shutdown()
 {
+  this->prof_.MaybeLogAndReset(true);
   this->stopping_.store(true, std::memory_order_release);
   this->wakeCv_.notify_all();
 
@@ -472,6 +520,7 @@ bool RemoteOgre2Server::EnqueueRpcAndWait(
 
   auto req = std::make_shared<PendingRpc>();
   req->kind = _kind;
+  req->enqueuedAt = Clock::now();
   if (_reqData && _reqLen > 0)
     req->reqPayload.assign(_reqData, _reqData + _reqLen);
   auto fut = req->promise.get_future();
@@ -497,6 +546,47 @@ bool RemoteOgre2Server::EnqueueRpcAndWait(
 
   _repliesOut = fut.get();
   return !_repliesOut.empty();
+}
+
+bool RemoteOgre2Server::EnqueueSensorBatchDirectAndWait(
+    const uint8_t *_reqData,
+    size_t _reqLen,
+    const proto::RemoteTransport::DirectReplySink &_sink)
+{
+  if (this->stopping_.load(std::memory_order_acquire))
+    return false;
+
+  auto req = std::make_shared<PendingRpc>();
+  req->kind = RpcKind::SensorBatch;
+  req->enqueuedAt = Clock::now();
+  req->sinkAlive = true;
+  req->directSink = &_sink;
+  if (_reqData && _reqLen > 0)
+    req->reqPayload.assign(_reqData, _reqData + _reqLen);
+  auto fut = req->promise.get_future();
+
+  {
+    std::lock_guard<std::mutex> lk(this->queueMtx_);
+    if (this->stopping_.load(std::memory_order_acquire))
+      return false;
+    this->sensorBatchQueue_.push_back(req);
+  }
+  this->wakeCv_.notify_one();
+
+  while (fut.wait_for(std::chrono::milliseconds(100)) !=
+         std::future_status::ready)
+  {
+    if (this->stopping_.load(std::memory_order_acquire))
+    {
+      std::lock_guard<std::mutex> slk(req->sinkMtx);
+      req->sinkAlive = false;
+      req->directSink = nullptr;
+      return false;
+    }
+  }
+
+  (void)fut.get();
+  return true;
 }
 
 // ===========================================================================
@@ -609,6 +699,7 @@ int RemoteOgre2Server::Run(std::atomic<bool> &_stopFlag)
     }
   }
 
+  this->prof_.MaybeLogAndReset(true);
   this->stopping_.store(true, std::memory_order_release);
   this->AbortPendingRpcs();
   return 0;
@@ -753,13 +844,43 @@ void RemoteOgre2Server::ProcessSensorBatches()
       req = std::move(this->sensorBatchQueue_.front());
       this->sensorBatchQueue_.pop_front();
     }
+    const auto tDeq = Clock::now();
     // Always flush any just-arrived world transforms before rendering sensors!
     this->DrainDeltas();
-    auto rep = this->HandleSensorBatch(req->reqPayload.data(),
-                                       req->reqPayload.size());
+    const auto tAfterDrain = Clock::now();
+    size_t replyBytes = 0;
     std::vector<std::vector<uint8_t>> replies;
-    if (!rep.empty())
-      replies.push_back(std::move(rep));
+    {
+      std::lock_guard<std::mutex> slk(req->sinkMtx);
+      if (req->sinkAlive && req->directSink)
+      {
+        replyBytes = this->HandleSensorBatchDirect(
+            req->reqPayload.data(), req->reqPayload.size(),
+            req->directSink, nullptr);
+      }
+      else if (!req->directSink && !this->stopping_.load(std::memory_order_acquire))
+      {
+        std::vector<uint8_t> fallback;
+        replyBytes = this->HandleSensorBatchDirect(
+            req->reqPayload.data(), req->reqPayload.size(),
+            nullptr, &fallback);
+        if (!fallback.empty())
+          replies.push_back(std::move(fallback));
+      }
+    }
+    const auto tAfterHandle = Clock::now();
+    if (this->prof_.enabled)
+    {
+      this->prof_.sumQueueWaitUs +=
+          std::chrono::duration<double, std::micro>(tDeq - req->enqueuedAt).count();
+      this->prof_.sumDrainDeltasUs +=
+          std::chrono::duration<double, std::micro>(tAfterDrain - tDeq).count();
+      this->prof_.sumTotalHandleUs +=
+          std::chrono::duration<double, std::micro>(tAfterHandle - tAfterDrain).count();
+      this->prof_.totalReplyBytes += replyBytes;
+      this->prof_.batches += 1;
+      this->prof_.MaybeLogAndReset(false);
+    }
     try
     {
       req->promise.set_value(std::move(replies));
@@ -1038,10 +1159,24 @@ std::vector<uint8_t> RemoteOgre2Server::HandleSceneMeta(
         entry.world_pose = ToWirePose(rec.visual->WorldPose());
         const auto aabb = rec.visual->BoundingBox();
         if (aabb.Min().IsFinite() && aabb.Max().IsFinite() &&
-            aabb.Min().X() <= aabb.Max().X())
+            aabb.Min().X() <= aabb.Max().X() &&
+            aabb.Min().Y() <= aabb.Max().Y() &&
+            aabb.Min().Z() <= aabb.Max().Z())
         {
           entry.aabb_min = {aabb.Min().X(), aabb.Min().Y(), aabb.Min().Z()};
           entry.aabb_max = {aabb.Max().X(), aabb.Max().Y(), aabb.Max().Z()};
+        }
+        const auto localAabb = rec.visual->LocalBoundingBox();
+        if (localAabb.Min().IsFinite() && localAabb.Max().IsFinite() &&
+            localAabb.Min().X() <= localAabb.Max().X() &&
+            localAabb.Min().Y() <= localAabb.Max().Y() &&
+            localAabb.Min().Z() <= localAabb.Max().Z())
+        {
+          entry.has_local_aabb = true;
+          entry.local_aabb_min = {
+              localAabb.Min().X(), localAabb.Min().Y(), localAabb.Min().Z()};
+          entry.local_aabb_max = {
+              localAabb.Max().X(), localAabb.Max().Y(), localAabb.Max().Z()};
         }
       }
       else
@@ -1254,16 +1389,39 @@ std::vector<uint8_t> RemoteOgre2Server::HandleRayPick(
 std::vector<uint8_t> RemoteOgre2Server::HandleSensorBatch(
     const uint8_t *_data, size_t _len)
 {
+  std::vector<uint8_t> out;
+  this->HandleSensorBatchDirect(_data, _len, nullptr, &out);
+  return out;
+}
+
+size_t RemoteOgre2Server::HandleSensorBatchDirect(
+    const uint8_t *_data,
+    size_t _len,
+    const proto::RemoteTransport::DirectReplySink *_sink,
+    std::vector<uint8_t> *_fallbackOut)
+{
+  if (_fallbackOut)
+    _fallbackOut->clear();
   proto::SensorBatchTrigger trig;
-  proto::SensorBatchResult batchRes;
-  batchRes.world_epoch = this->worldEpoch_;
+  proto::SensorBatchResult emptyRes;
+  emptyRes.world_epoch = this->worldEpoch_;
 
   if (!proto::Decode(_data, _len, trig) || !this->scene_)
-    return proto::Encode(batchRes);
+  {
+    if (_sink)
+    {
+      _sink->SendSensorBatchResult(emptyRes);
+      return proto::EncodedSize(emptyRes);
+    }
+    if (_fallbackOut)
+    {
+      *_fallbackOut = proto::Encode(emptyRes);
+      return _fallbackOut->size();
+    }
+    return 0;
+  }
 
   this->TouchClient(trig.client_id);
-  batchRes.batch_seq = trig.batch_seq;
-  batchRes.sim_time = trig.sim_time;
 
   if (trig.sim_time >= 0.0)
   {
@@ -1322,21 +1480,39 @@ std::vector<uint8_t> RemoteOgre2Server::HandleSensorBatch(
       {
         SensorRecord *raw = rec;
         rec->rgbPcConn = rec->depthCam->ConnectNewRgbPointCloud(
-            [raw](const float *_scan, unsigned int _w, unsigned int _h,
-                  unsigned int _ch, const std::string & /*_fmt*/) {
+            [this, raw](const float *_scan, unsigned int _w, unsigned int _h,
+                        unsigned int _ch, const std::string & /*_fmt*/) {
               if (_ch < 4)
                 return;
+              const auto t0 = this->prof_.enabled ? Clock::now() : Clock::time_point{};
               const size_t n = static_cast<size_t>(_w) * _h;
               raw->rgbBuf.resize(n * 3u);
-              for (size_t i = 0; i < n; ++i)
+              uint8_t *dst = raw->rgbBuf.data();
+              const uint32_t *u32 = reinterpret_cast<const uint32_t *>(_scan);
+              if (_ch == 4u)
               {
-                uint8_t r = 0, g = 0, b = 0, a = 255;
-                DecodeRGBAFromFloat(_scan[i * _ch + 3], r, g, b, a);
-                raw->rgbBuf[i * 3u + 0] = r;
-                raw->rgbBuf[i * 3u + 1] = g;
-                raw->rgbBuf[i * 3u + 2] = b;
+                for (size_t i = 0; i < n; ++i)
+                {
+                  const uint32_t bits = u32[i * 4u + 3u];
+                  dst[i * 3u + 0u] = static_cast<uint8_t>((bits >> 24) & 0xFFu);
+                  dst[i * 3u + 1u] = static_cast<uint8_t>((bits >> 16) & 0xFFu);
+                  dst[i * 3u + 2u] = static_cast<uint8_t>((bits >> 8) & 0xFFu);
+                }
+              }
+              else
+              {
+                for (size_t i = 0; i < n; ++i)
+                {
+                  const uint32_t bits = u32[i * _ch + 3u];
+                  dst[i * 3u + 0u] = static_cast<uint8_t>((bits >> 24) & 0xFFu);
+                  dst[i * 3u + 1u] = static_cast<uint8_t>((bits >> 16) & 0xFFu);
+                  dst[i * 3u + 2u] = static_cast<uint8_t>((bits >> 8) & 0xFFu);
+                }
               }
               raw->gotRgb = true;
+              if (this->prof_.enabled)
+                this->prof_.sumRgbdRgbCbUs +=
+                    std::chrono::duration<double, std::micro>(Clock::now() - t0).count();
             });
       }
     }
@@ -1356,25 +1532,141 @@ std::vector<uint8_t> RemoteOgre2Server::HandleSensorBatch(
     due.push_back({rec, &item});
   }
 
+  std::vector<RenderedSensorView> views;
   if (!due.empty())
   {
+    const auto tPre0 = Clock::now();
     this->scene_->PreRender();
     this->sceneDirty_ = false;
+    const auto tPre1 = Clock::now();
 
-    batchRes.results.reserve(due.size());
+    views.reserve(due.size());
     for (auto &q : due)
     {
-      batchRes.results.push_back(
-          this->ExecuteSensorRender(*q.rec, *q.trigItem));
+      views.push_back(this->ExecuteSensorRenderZeroCopy(*q.rec, *q.trigItem));
     }
 
+    const auto tPost0 = Clock::now();
     SafeScenePostRender(this->scene_);
+    const auto tPost1 = Clock::now();
+    if (this->prof_.enabled)
+    {
+      this->prof_.totalItems += due.size();
+      this->prof_.sumPreRenderUs +=
+          std::chrono::duration<double, std::micro>(tPre1 - tPre0).count();
+      this->prof_.sumPostRenderUs +=
+          std::chrono::duration<double, std::micro>(tPost1 - tPost0).count();
+    }
   }
 
-  return proto::Encode(batchRes);
+  // Direct zero-copy binary serialization straight from persistent SensorRecord
+  // buffers directly into Zenoh SHM via DirectReplySink::SendDirect (matching
+  // RemoteProtocol.hh bit-for-bit, zero intermediate 3 MB heap alloc/copy!).
+  const auto tEnc0 = this->prof_.enabled ? Clock::now() : Clock::time_point{};
+  size_t totalBytes = proto::kMsgHeaderBytes + 8u + 8u + 8u + 4u;
+  for (const auto &v : views)
+  {
+    // u64 + u8 + 4*u32 + f32 = 29 bytes + 6 * u32 lengths (24 bytes) = 53 bytes
+    totalBytes += 53u + v.rgbBytes + v.depthCount * sizeof(float) +
+                  v.intensityCount * sizeof(float) +
+                  v.semanticCount * sizeof(uint32_t) +
+                  v.thermalCount * sizeof(uint16_t);
+  }
+
+  auto serializeInto = [&](uint8_t *_dst, size_t _cap) -> bool {
+    if (_cap < totalBytes)
+      return false;
+    uint8_t *p = _dst;
+    auto putPod = [&p](const auto &_val) {
+      std::memcpy(p, &_val, sizeof(_val));
+      p += sizeof(_val);
+    };
+    auto putRaw = [&p](const void *_src, size_t _bytes) {
+      if (_bytes > 0)
+      {
+        std::memcpy(p, _src, _bytes);
+        p += _bytes;
+      }
+    };
+
+    const uint32_t magic = proto::kProtocolMagic;
+    const uint16_t ver = proto::kProtocolVersion;
+    const uint16_t msgType =
+        static_cast<uint16_t>(proto::MsgType::SensorBatchResult);
+    const uint32_t flags = 0u;
+    const uint32_t payloadBytes =
+        static_cast<uint32_t>(totalBytes - proto::kMsgHeaderBytes);
+    putPod(magic);
+    putPod(ver);
+    putPod(msgType);
+    putPod(flags);
+    putPod(payloadBytes);
+
+    const uint64_t worldEpoch = this->worldEpoch_;
+    const uint64_t batchSeq = trig.batch_seq;
+    const double simTime = trig.sim_time;
+    const uint32_t count = static_cast<uint32_t>(views.size());
+    putPod(worldEpoch);
+    putPod(batchSeq);
+    putPod(simTime);
+    putPod(count);
+
+    const uint32_t zeroLen = 0u;
+    for (const auto &v : views)
+    {
+      const uint8_t kindU8 = static_cast<uint8_t>(v.kind);
+      putPod(v.sensorId);
+      putPod(kindU8);
+      putPod(v.width);
+      putPod(v.height);
+      putPod(v.outputMask);
+      putPod(v.pixelFormat);
+      putPod(v.renderMs);
+
+      const uint32_t rgbLen = static_cast<uint32_t>(v.rgbBytes);
+      putPod(rgbLen);
+      putRaw(v.rgbPtr, v.rgbBytes);
+
+      const uint32_t depthLen = static_cast<uint32_t>(v.depthCount);
+      putPod(depthLen);
+      putRaw(v.depthPtr, v.depthCount * sizeof(float));
+
+      const uint32_t intenLen = static_cast<uint32_t>(v.intensityCount);
+      putPod(intenLen);
+      putRaw(v.intensityPtr, v.intensityCount * sizeof(float));
+
+      putPod(zeroLen);  // return_index_data
+
+      const uint32_t semLen = static_cast<uint32_t>(v.semanticCount);
+      putPod(semLen);
+      putRaw(v.semanticPtr, v.semanticCount * sizeof(uint32_t));
+
+      const uint32_t thermLen = static_cast<uint32_t>(v.thermalCount);
+      putPod(thermLen);
+      putRaw(v.thermalPtr, v.thermalCount * sizeof(uint16_t));
+    }
+    return true;
+  };
+
+  if (_sink)
+  {
+    _sink->SendDirect(totalBytes, serializeInto);
+  }
+  else if (_fallbackOut)
+  {
+    _fallbackOut->resize(totalBytes);
+    serializeInto(_fallbackOut->data(), _fallbackOut->size());
+  }
+
+  if (this->prof_.enabled)
+  {
+    this->prof_.sumEncodeUs +=
+        std::chrono::duration<double, std::micro>(Clock::now() - tEnc0).count();
+  }
+  return totalBytes;
 }
 
-proto::SensorResultItem RemoteOgre2Server::ExecuteSensorRender(
+RemoteOgre2Server::RenderedSensorView RemoteOgre2Server::ExecuteSensorRenderZeroCopy(
     SensorRecord &_rec,
     const proto::SensorTriggerItem &_trig)
 {
@@ -1382,17 +1674,16 @@ proto::SensorResultItem RemoteOgre2Server::ExecuteSensorRender(
   const uint32_t outMask =
       (_trig.output_mask != 0) ? _trig.output_mask : _rec.spec.output_mask;
 
-  proto::SensorResultItem res;
-  res.sensor_id = _rec.spec.sensor_id;
-  res.kind = _rec.spec.kind;
-  res.output_mask = 0;
+  RenderedSensorView v;
+  v.sensorId = _rec.spec.sensor_id;
+  v.kind = _rec.spec.kind;
 
   if (_rec.spec.kind == proto::SensorKind::Camera && _rec.cam)
   {
     const uint32_t w = _rec.cam->ImageWidth();
     const uint32_t h = _rec.cam->ImageHeight();
-    res.width = w;
-    res.height = h;
+    v.width = w;
+    v.height = h;
 
     gz::rendering::PixelFormat dstFmt = gz::rendering::PF_UNKNOWN;
     if (_rec.spec.pixel_format > 0 &&
@@ -1407,22 +1698,30 @@ proto::SensorResultItem RemoteOgre2Server::ExecuteSensorRender(
                                                  : gz::rendering::PF_R8G8B8;
     }
 
+    const auto tc0 = this->prof_.enabled ? Clock::now() : Clock::time_point{};
     _rec.cam->Render();
     _rec.cam->PostRender();
+    const auto tc1 = this->prof_.enabled ? Clock::now() : Clock::time_point{};
 
     const size_t bytes = gz::rendering::PixelUtil::MemorySize(dstFmt, w, h);
-    res.rgb_data.resize(bytes);
-    gz::rendering::PixelBuffer pbuf(w, h, dstFmt, res.rgb_data.data(), bytes);
+    _rec.rgbBuf.resize(bytes);
+    gz::rendering::PixelBuffer pbuf(w, h, dstFmt, _rec.rgbBuf.data(), bytes);
     if (_rec.cam->CopyTo(pbuf))
     {
-      res.pixel_format = static_cast<uint32_t>(dstFmt);
-      res.output_mask = (dstFmt == gz::rendering::PF_R8G8B8A8)
-                            ? proto::kSensorOutRgba
-                            : proto::kSensorOutRgb;
+      v.pixelFormat = static_cast<uint32_t>(dstFmt);
+      v.outputMask = (dstFmt == gz::rendering::PF_R8G8B8A8)
+                         ? proto::kSensorOutRgba
+                         : proto::kSensorOutRgb;
+      v.rgbPtr = _rec.rgbBuf.data();
+      v.rgbBytes = bytes;
     }
-    else
+    if (this->prof_.enabled)
     {
-      res.rgb_data.clear();
+      this->prof_.camCount += 1;
+      this->prof_.sumCamRenderUs +=
+          std::chrono::duration<double, std::micro>(tc1 - tc0).count();
+      this->prof_.sumCamCopyUs +=
+          std::chrono::duration<double, std::micro>(Clock::now() - tc1).count();
     }
   }
   else if ((_rec.spec.kind == proto::SensorKind::DepthCamera ||
@@ -1431,11 +1730,13 @@ proto::SensorResultItem RemoteOgre2Server::ExecuteSensorRender(
   {
     _rec.gotDepth = false;
     _rec.gotRgb = false;
+    const auto td0 = this->prof_.enabled ? Clock::now() : Clock::time_point{};
     _rec.depthCam->Render();
     _rec.depthCam->PostRender();
+    const auto td1 = this->prof_.enabled ? Clock::now() : Clock::time_point{};
 
-    res.width = _rec.depthCam->ImageWidth();
-    res.height = _rec.depthCam->ImageHeight();
+    v.width = _rec.depthCam->ImageWidth();
+    v.height = _rec.depthCam->ImageHeight();
 
     const bool wantDepth =
         (outMask == 0) || ((outMask & proto::kSensorOutDepth) != 0);
@@ -1446,50 +1747,71 @@ proto::SensorResultItem RemoteOgre2Server::ExecuteSensorRender(
 
     if (wantDepth && _rec.gotDepth && !_rec.depthBuf.empty())
     {
-      res.depth_data = _rec.depthBuf;
-      res.output_mask |= proto::kSensorOutDepth;
+      v.depthPtr = _rec.depthBuf.data();
+      v.depthCount = _rec.depthBuf.size();
+      v.outputMask |= proto::kSensorOutDepth;
     }
     if ((wantRgb || wantRgba) && _rec.gotRgb && !_rec.rgbBuf.empty())
     {
       if (wantRgba)
       {
-        const size_t n = static_cast<size_t>(res.width) * res.height;
-        res.rgb_data.resize(n * 4u);
+        const size_t n = static_cast<size_t>(v.width) * v.height;
+        _rec.rgbaTmpBuf.resize(n * 4u);
         for (size_t i = 0; i < n && (i * 3u + 2u) < _rec.rgbBuf.size(); ++i)
         {
-          res.rgb_data[i * 4u + 0] = _rec.rgbBuf[i * 3u + 0];
-          res.rgb_data[i * 4u + 1] = _rec.rgbBuf[i * 3u + 1];
-          res.rgb_data[i * 4u + 2] = _rec.rgbBuf[i * 3u + 2];
-          res.rgb_data[i * 4u + 3] = 255u;
+          _rec.rgbaTmpBuf[i * 4u + 0] = _rec.rgbBuf[i * 3u + 0];
+          _rec.rgbaTmpBuf[i * 4u + 1] = _rec.rgbBuf[i * 3u + 1];
+          _rec.rgbaTmpBuf[i * 4u + 2] = _rec.rgbBuf[i * 3u + 2];
+          _rec.rgbaTmpBuf[i * 4u + 3] = 255u;
         }
-        res.pixel_format = static_cast<uint32_t>(gz::rendering::PF_R8G8B8A8);
-        res.output_mask |= proto::kSensorOutRgba;
+        v.rgbPtr = _rec.rgbaTmpBuf.data();
+        v.rgbBytes = _rec.rgbaTmpBuf.size();
+        v.pixelFormat = static_cast<uint32_t>(gz::rendering::PF_R8G8B8A8);
+        v.outputMask |= proto::kSensorOutRgba;
       }
       else
       {
-        res.rgb_data = _rec.rgbBuf;
-        res.pixel_format = static_cast<uint32_t>(gz::rendering::PF_R8G8B8);
-        res.output_mask |= proto::kSensorOutRgb;
+        v.rgbPtr = _rec.rgbBuf.data();
+        v.rgbBytes = _rec.rgbBuf.size();
+        v.pixelFormat = static_cast<uint32_t>(gz::rendering::PF_R8G8B8);
+        v.outputMask |= proto::kSensorOutRgb;
       }
+    }
+    if (this->prof_.enabled)
+    {
+      this->prof_.rgbdCount += 1;
+      this->prof_.sumRgbdRenderUs +=
+          std::chrono::duration<double, std::micro>(td1 - td0).count();
+      this->prof_.sumRgbdCopyUs +=
+          std::chrono::duration<double, std::micro>(Clock::now() - td1).count();
     }
   }
   else if (_rec.spec.kind == proto::SensorKind::GpuRays && _rec.gpuRays)
   {
     _rec.gotRays = false;
+    const auto tl0 = this->prof_.enabled ? Clock::now() : Clock::time_point{};
     _rec.gpuRays->Render();
     _rec.gpuRays->PostRender();
+    if (this->prof_.enabled)
+    {
+      this->prof_.lidarCount += 1;
+      this->prof_.sumLidarRenderUs +=
+          std::chrono::duration<double, std::micro>(Clock::now() - tl0).count();
+    }
 
-    res.width = static_cast<uint32_t>(_rec.gpuRays->RayCount());
-    res.height = static_cast<uint32_t>(_rec.gpuRays->VerticalRayCount());
+    v.width = static_cast<uint32_t>(_rec.gpuRays->RayCount());
+    v.height = static_cast<uint32_t>(_rec.gpuRays->VerticalRayCount());
 
     if (_rec.gotRays && !_rec.depthBuf.empty())
     {
-      res.depth_data = _rec.depthBuf;
-      res.output_mask |= proto::kSensorOutDepth;
+      v.depthPtr = _rec.depthBuf.data();
+      v.depthCount = _rec.depthBuf.size();
+      v.outputMask |= proto::kSensorOutDepth;
       if (!_rec.intensityBuf.empty())
       {
-        res.intensity_data = _rec.intensityBuf;
-        res.output_mask |= proto::kSensorOutIntensity;
+        v.intensityPtr = _rec.intensityBuf.data();
+        v.intensityCount = _rec.intensityBuf.size();
+        v.outputMask |= proto::kSensorOutIntensity;
       }
     }
   }
@@ -1500,13 +1822,14 @@ proto::SensorResultItem RemoteOgre2Server::ExecuteSensorRender(
     _rec.thermalCam->Render();
     _rec.thermalCam->PostRender();
 
-    res.width = _rec.thermalCam->ImageWidth();
-    res.height = _rec.thermalCam->ImageHeight();
-    res.pixel_format = static_cast<uint32_t>(gz::rendering::PF_L16);
+    v.width = _rec.thermalCam->ImageWidth();
+    v.height = _rec.thermalCam->ImageHeight();
+    v.pixelFormat = static_cast<uint32_t>(gz::rendering::PF_L16);
     if (_rec.gotThermal && !_rec.thermalBuf.empty())
     {
-      res.thermal_data = _rec.thermalBuf;
-      res.output_mask |= proto::kSensorOutThermal;
+      v.thermalPtr = _rec.thermalBuf.data();
+      v.thermalCount = _rec.thermalBuf.size();
+      v.outputMask |= proto::kSensorOutThermal;
     }
   }
   else if (_rec.spec.kind == proto::SensorKind::SegmentationCamera &&
@@ -1516,27 +1839,54 @@ proto::SensorResultItem RemoteOgre2Server::ExecuteSensorRender(
     _rec.segCam->Render();
     _rec.segCam->PostRender();
 
-    res.width = _rec.segCam->ImageWidth();
-    res.height = _rec.segCam->ImageHeight();
-    res.pixel_format = static_cast<uint32_t>(gz::rendering::PF_R8G8B8);
+    v.width = _rec.segCam->ImageWidth();
+    v.height = _rec.segCam->ImageHeight();
+    v.pixelFormat = static_cast<uint32_t>(gz::rendering::PF_R8G8B8);
     if (_rec.gotSeg)
     {
       if (!_rec.semanticBuf.empty())
       {
-        res.semantic_id_data = _rec.semanticBuf;
-        res.output_mask |= proto::kSensorOutSemanticId;
+        v.semanticPtr = _rec.semanticBuf.data();
+        v.semanticCount = _rec.semanticBuf.size();
+        v.outputMask |= proto::kSensorOutSemanticId;
       }
       if (!_rec.segRgbBuf.empty())
       {
-        res.rgb_data = _rec.segRgbBuf;
-        res.output_mask |= proto::kSensorOutRgb;
+        v.rgbPtr = _rec.segRgbBuf.data();
+        v.rgbBytes = _rec.segRgbBuf.size();
+        v.outputMask |= proto::kSensorOutRgb;
       }
     }
   }
 
   const auto t1 = Clock::now();
-  res.render_ms =
-      std::chrono::duration<float, std::milli>(t1 - t0).count();
+  v.renderMs = std::chrono::duration<float, std::milli>(t1 - t0).count();
+  return v;
+}
+
+proto::SensorResultItem RemoteOgre2Server::ExecuteSensorRender(
+    SensorRecord &_rec,
+    const proto::SensorTriggerItem &_trig)
+{
+  auto v = this->ExecuteSensorRenderZeroCopy(_rec, _trig);
+  proto::SensorResultItem res;
+  res.sensor_id = v.sensorId;
+  res.kind = v.kind;
+  res.width = v.width;
+  res.height = v.height;
+  res.output_mask = v.outputMask;
+  res.pixel_format = v.pixelFormat;
+  res.render_ms = v.renderMs;
+  if (v.rgbPtr && v.rgbBytes > 0)
+    res.rgb_data.assign(v.rgbPtr, v.rgbPtr + v.rgbBytes);
+  if (v.depthPtr && v.depthCount > 0)
+    res.depth_data.assign(v.depthPtr, v.depthPtr + v.depthCount);
+  if (v.intensityPtr && v.intensityCount > 0)
+    res.intensity_data.assign(v.intensityPtr, v.intensityPtr + v.intensityCount);
+  if (v.semanticPtr && v.semanticCount > 0)
+    res.semantic_id_data.assign(v.semanticPtr, v.semanticPtr + v.semanticCount);
+  if (v.thermalPtr && v.thermalCount > 0)
+    res.thermal_data.assign(v.thermalPtr, v.thermalPtr + v.thermalCount);
   return res;
 }
 
@@ -2624,7 +2974,6 @@ void RemoteOgre2Server::UpsertSensor(
     cam->SetNearClipPlane(dNear);
     cam->SetFarClipPlane(dFar);
     cam->SetVisibilityMask(_s.visibility_mask);
-    cam->SetAntiAliasing(2);
     cam->CreateDepthTexture();
     cam->SetLocalPose(pose);
     if (parent)
@@ -2632,12 +2981,16 @@ void RemoteOgre2Server::UpsertSensor(
 
     SensorRecord *raw = rec.get();
     rec->depthConn = cam->ConnectNewDepthFrame(
-        [raw](const float *_scan, unsigned int _w, unsigned int _h,
-              unsigned int /*_ch*/, const std::string & /*_fmt*/) {
+        [this, raw](const float *_scan, unsigned int _w, unsigned int _h,
+                    unsigned int /*_ch*/, const std::string & /*_fmt*/) {
+          const auto t0 = this->prof_.enabled ? Clock::now() : Clock::time_point{};
           const size_t n = static_cast<size_t>(_w) * _h;
           raw->depthBuf.resize(n);
           std::memcpy(raw->depthBuf.data(), _scan, n * sizeof(float));
           raw->gotDepth = true;
+          if (this->prof_.enabled)
+            this->prof_.sumRgbdDepthCbUs +=
+                std::chrono::duration<double, std::micro>(Clock::now() - t0).count();
         });
 
     const bool wantRgb =
@@ -2646,21 +2999,39 @@ void RemoteOgre2Server::UpsertSensor(
     if (wantRgb)
     {
       rec->rgbPcConn = cam->ConnectNewRgbPointCloud(
-          [raw](const float *_scan, unsigned int _w, unsigned int _h,
-                unsigned int _ch, const std::string & /*_fmt*/) {
+          [this, raw](const float *_scan, unsigned int _w, unsigned int _h,
+                      unsigned int _ch, const std::string & /*_fmt*/) {
             if (_ch < 4)
               return;
+            const auto t0 = this->prof_.enabled ? Clock::now() : Clock::time_point{};
             const size_t n = static_cast<size_t>(_w) * _h;
             raw->rgbBuf.resize(n * 3u);
-            for (size_t i = 0; i < n; ++i)
+            uint8_t *dst = raw->rgbBuf.data();
+            const uint32_t *u32 = reinterpret_cast<const uint32_t *>(_scan);
+            if (_ch == 4u)
             {
-              uint8_t r = 0, g = 0, b = 0, a = 255;
-              DecodeRGBAFromFloat(_scan[i * _ch + 3], r, g, b, a);
-              raw->rgbBuf[i * 3u + 0] = r;
-              raw->rgbBuf[i * 3u + 1] = g;
-              raw->rgbBuf[i * 3u + 2] = b;
+              for (size_t i = 0; i < n; ++i)
+              {
+                const uint32_t bits = u32[i * 4u + 3u];
+                dst[i * 3u + 0u] = static_cast<uint8_t>((bits >> 24) & 0xFFu);
+                dst[i * 3u + 1u] = static_cast<uint8_t>((bits >> 16) & 0xFFu);
+                dst[i * 3u + 2u] = static_cast<uint8_t>((bits >> 8) & 0xFFu);
+              }
+            }
+            else
+            {
+              for (size_t i = 0; i < n; ++i)
+              {
+                const uint32_t bits = u32[i * _ch + 3u];
+                dst[i * 3u + 0u] = static_cast<uint8_t>((bits >> 24) & 0xFFu);
+                dst[i * 3u + 1u] = static_cast<uint8_t>((bits >> 16) & 0xFFu);
+                dst[i * 3u + 2u] = static_cast<uint8_t>((bits >> 8) & 0xFFu);
+              }
             }
             raw->gotRgb = true;
+            if (this->prof_.enabled)
+              this->prof_.sumRgbdRgbCbUs +=
+                  std::chrono::duration<double, std::micro>(Clock::now() - t0).count();
           });
     }
     rec->depthCam = cam;
@@ -2818,7 +3189,14 @@ void RemoteOgre2Server::UpsertDynamicGeom(
     {
       parent->AddChild(holder);
       if (_g.parent_visual_id != 0)
+      {
         holder->SetVisibilityFlags(parent->VisibilityFlags());
+        if (auto pit = _ns.nodes.find(_g.parent_visual_id);
+            pit != _ns.nodes.end() && !pit->second.spec.visible)
+        {
+          holder->SetVisible(false);
+        }
+      }
     }
 
     DynamicGeomRecord rec;

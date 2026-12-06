@@ -619,6 +619,7 @@ fn run_protocol_v2(args: CliArgs) {
     let mut app = App::new();
     app.add_plugins(default_plugins)
         .add_plugins(ScheduleRunnerPlugin::run_loop(Duration::ZERO))
+        .add_plugins(quality::EnvMapOneShotPlugin)
         .add_plugins(bevy::pbr::wireframe::WireframePlugin::default())
         .add_plugins(remote_v2::RemoteV2Plugin { config: v2_cfg })
         .insert_resource(DirectionalLightShadowMap {
@@ -789,6 +790,7 @@ fn main() {
     let mut app = App::new();
     app.add_plugins(default_plugins)
     .add_plugins(ScheduleRunnerPlugin::run_loop(frame_dt))
+    .add_plugins(quality::EnvMapOneShotPlugin)
     .add_plugins(ExternalSwapchainPlugin {
         shared: shared.clone(),
         initial_width: args.width,

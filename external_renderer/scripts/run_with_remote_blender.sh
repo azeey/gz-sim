@@ -1,0 +1,483 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Launch any Gazebo SDF world using the Wire Protocol v2 gz-rendering-remote
+# proxy engine (<render_engine>remote</render_engine> on server sensors +
+# <engine>remote</engine> in MinimalScene/GzSceneManager GUI) backed by a
+# single shared Blender 5.0 photorealistic external renderer process
+# (`gz_blender_renderer --protocol v2`, universal Tier 1 CPU SHM viewport ring —
+# works identically on macOS Metal and Linux Vulkan/CUDA/OptiX).
+#
+# Usage:
+#   ./scripts/run_with_remote_blender.sh [blender flags...] <world.sdf> [extra gz sim args...]
+#
+# Blender v2 flags (forwarded to gz_blender_renderer --protocol v2):
+#   --engine <eevee|cycles>
+#   --quality <low|medium|high|ultra>
+#   --env-map <path.hdr|path.exr|none|auto>
+#   --ibl-intensity <lux_or_multiplier>
+#   --no-default-ibl
+#   --gi <on|off>
+#   --exposure-ev <ev>
+#   --camera-pose "<x y z roll pitch yaw>"
+#   --hfov <rad_or_deg>
+#   --target-fps <fps>
+#   --width <px>  --height <px>
+#   --sensor-samples <N>
+#   --save-blend <path.blend>
+#   --session <name>  --endpoint <tcp/...>
+#   --no-settings-panel             # Do not dock the RemoteRenderSettings GUI panel
+#   --verbose
+#
+# Environment overrides:
+#   GZ_RENDERING_REMOTE_SESSION=default
+#   GZ_RENDERING_REMOTE_ENDPOINT=tcp/127.0.0.1:17447
+#   GZ_RENDERING_REMOTE_ROLE=auto
+#   GZ_RENDERING_REMOTE_TRANSPORT=shm
+#   GZ_RENDERING_REMOTE_MANUAL=1     # Do not auto-launch gz_blender_renderer
+#   GZ_RENDERING_REMOTE_ARGS="..."   # Extra CLI args for gz_blender_renderer
+#   GZ_BLENDER_BIN=/Applications/Blender.app/Contents/MacOS/Blender
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+EXT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+WS_ROOT="$(cd "${EXT_DIR}/../../.." && pwd)"
+BLENDER_BIN="${EXT_DIR}/blender_renderer/gz_blender_renderer"
+
+if [[ $# -lt 1 ]]; then
+  echo "Usage: $0 [blender flags...] <world.sdf> [gz sim args...]" >&2
+  exit 1
+fi
+
+export GZ_IP=127.0.0.1
+export GZ_RENDERING_REMOTE_SESSION="${GZ_RENDERING_REMOTE_SESSION:-default}"
+export GZ_RENDERING_REMOTE_ENDPOINT="${GZ_RENDERING_REMOTE_ENDPOINT:-tcp/127.0.0.1:17447}"
+# Do NOT export GZ_RENDERING_REMOTE_ROLE into gz sim's shared environment:
+# gz-sim-sensors-system reads GZ_RENDERING_REMOTE_ROLE before defaulting to
+# "authoritative", so exporting "auto" causes Sensors to connect as standalone
+# and breaks overlay_client deduplication. Pass it ONLY into MinimalScene XML!
+REMOTE_GUI_ROLE="${GZ_RENDERING_REMOTE_ROLE:-auto}"
+export GZ_RENDERING_REMOTE_TRANSPORT="${GZ_RENDERING_REMOTE_TRANSPORT:-shm}"
+
+BLENDER_EXTRA_ARGS=()
+GZ_SIM_ARGS=()
+WORLD_IN=""
+HAS_CLI_ENV_MAP=0
+HAS_CLI_IBL_INTENSITY=0
+CLI_CAM_POSE=""
+CLI_HFOV=""
+INCLUDE_SETTINGS_PANEL=1
+if [[ "${GZ_RENDERING_REMOTE_NO_SETTINGS_PANEL:-0}" == "1" ]]; then
+  INCLUDE_SETTINGS_PANEL=0
+fi
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --env-map|--ibl-hdr)
+      if [[ $# -lt 2 ]]; then
+        echo "Error: $1 requires an argument" >&2
+        exit 1
+      fi
+      HAS_CLI_ENV_MAP=1
+      BLENDER_EXTRA_ARGS+=("--env-map" "$2")
+      shift 2
+      ;;
+    --ibl-intensity)
+      if [[ $# -lt 2 ]]; then
+        echo "Error: $1 requires an argument" >&2
+        exit 1
+      fi
+      HAS_CLI_IBL_INTENSITY=1
+      BLENDER_EXTRA_ARGS+=("--ibl-intensity" "$2")
+      shift 2
+      ;;
+    --camera-pose)
+      if [[ $# -lt 2 ]]; then
+        echo "Error: --camera-pose requires an argument" >&2
+        exit 1
+      fi
+      if [[ "$2" == *" "* || "$2" == *","* ]]; then
+        CLI_CAM_POSE="$2"
+        BLENDER_EXTRA_ARGS+=("--camera-pose" "$2")
+        shift 2
+      elif [[ $# -ge 7 ]]; then
+        CLI_CAM_POSE="$2 $3 $4 $5 $6 $7"
+        BLENDER_EXTRA_ARGS+=("--camera-pose" "$2" "$3" "$4" "$5" "$6" "$7")
+        shift 7
+      else
+        echo "Error: --camera-pose expects \"x y z r p y\" or 6 floats" >&2
+        exit 1
+      fi
+      ;;
+    --hfov|--camera-hfov)
+      if [[ $# -lt 2 ]]; then
+        echo "Error: $1 requires an argument" >&2
+        exit 1
+      fi
+      CLI_HFOV="$2"
+      BLENDER_EXTRA_ARGS+=("--camera-hfov" "$2")
+      shift 2
+      ;;
+    --engine|--quality|--quality-preset|--gi|--exposure-ev|--target-fps|--fps|--width|--height|--client-timeout|--screenshot|--screenshot-path|--screenshot-after-frames|--max-frames|--sensor-samples|--save-blend)
+      if [[ $# -lt 2 ]]; then
+        echo "Error: $1 requires an argument" >&2
+        exit 1
+      fi
+      BLENDER_EXTRA_ARGS+=("$1" "$2")
+      shift 2
+      ;;
+    --session)
+      if [[ $# -lt 2 ]]; then
+        echo "Error: --session requires an argument" >&2
+        exit 1
+      fi
+      export GZ_RENDERING_REMOTE_SESSION="$2"
+      shift 2
+      ;;
+    --endpoint)
+      if [[ $# -lt 2 ]]; then
+        echo "Error: --endpoint requires an argument" >&2
+        exit 1
+      fi
+      export GZ_RENDERING_REMOTE_ENDPOINT="$2"
+      shift 2
+      ;;
+    --no-default-ibl)
+      HAS_CLI_ENV_MAP=1
+      BLENDER_EXTRA_ARGS+=("$1")
+      shift
+      ;;
+    --no-settings-panel)
+      INCLUDE_SETTINGS_PANEL=0
+      shift
+      ;;
+    --enable-default-viewport|--default-viewport|--verbose)
+      BLENDER_EXTRA_ARGS+=("$1")
+      shift
+      ;;
+    --)
+      shift
+      while [[ $# -gt 0 ]]; do
+        GZ_SIM_ARGS+=("$1")
+        shift
+      done
+      ;;
+    -*)
+      GZ_SIM_ARGS+=("$1")
+      shift
+      ;;
+    *)
+      if [[ -z "${WORLD_IN}" ]]; then
+        WORLD_IN="$1"
+      else
+        GZ_SIM_ARGS+=("$1")
+      fi
+      shift
+      ;;
+  esac
+done
+
+if [[ -z "${WORLD_IN}" ]]; then
+  echo "Usage: $0 [blender flags...] <world.sdf> [gz sim args...]" >&2
+  exit 1
+fi
+
+if [[ -f "${WS_ROOT}/install/setup.sh" ]]; then
+  set +u
+  # shellcheck disable=SC1091
+  source "${WS_ROOT}/install/setup.sh"
+  set -u
+fi
+export PATH="${WS_ROOT}/.pixi/envs/default/bin:${WS_ROOT}/install/bin:/opt/homebrew/bin:${HOME}/.local/bin:${PATH}"
+
+WORLD_PATH="${WORLD_IN}"
+if [[ ! -f "${WORLD_PATH}" && -f "${WS_ROOT}/src/gz-sim/examples/worlds/${WORLD_IN}" ]]; then
+  WORLD_PATH="${WS_ROOT}/src/gz-sim/examples/worlds/${WORLD_IN}"
+fi
+
+# Populate GZ_SIM_RESOURCE_PATH BEFORE starting gz_blender_renderer so both
+# gz sim and Blender's URI-first asset loader resolve world-relative & model:// assets.
+WORLD_ABS=""
+EXTRA_RES=""
+if [[ -f "${WORLD_PATH}" ]]; then
+  WORLD_ABS="$(python3 -c 'import os,sys; print(os.path.abspath(sys.argv[1]))' "${WORLD_PATH}")"
+  WORLD_DIR="$(dirname "${WORLD_ABS}")"
+  EXTRA_RES="${WORLD_DIR}:${WORLD_DIR}/models"
+  [[ -d "${WORLD_DIR}/assets" ]] && EXTRA_RES="${WORLD_DIR}/assets:${EXTRA_RES}"
+  [[ -d "${WORLD_DIR}/.." ]] && EXTRA_RES="${EXTRA_RES}:$(cd "${WORLD_DIR}/.." && pwd)"
+  [[ -d "${WORLD_DIR}/upgraded_models" ]] && EXTRA_RES="${WORLD_DIR}/upgraded_models:${EXTRA_RES}"
+fi
+for d in \
+  "${EXT_DIR}/warehouse_case_study/study/upgraded_models" \
+  "${EXT_DIR}/examples/robotics_render_comparison" \
+  "${EXT_DIR}/examples/gltf_showcase"; do
+  if [[ -d "${d}" ]]; then
+    EXTRA_RES="${EXTRA_RES:+${EXTRA_RES}:}${d}"
+  fi
+done
+if [[ -n "${EXTRA_RES}" ]]; then
+  export GZ_SIM_RESOURCE_PATH="${EXTRA_RES}:${GZ_SIM_RESOURCE_PATH:-}"
+fi
+
+BASE_GUI_CFG="${WS_ROOT}/src/gz-sim/src/gui/gui.config"
+if [[ ! -f "${BASE_GUI_CFG}" ]]; then
+  BASE_GUI_CFG="${WS_ROOT}/install/share/gz/gz-sim11/gui/gui.config"
+fi
+if [[ ! -f "${BASE_GUI_CFG}" ]]; then
+  BASE_GUI_CFG="${WS_ROOT}/install/share/gz/gz-sim/gui/gui.config"
+fi
+
+TMP_WORLD=""
+TMP_GUI=""
+TMP_EXTRACTED=""
+SERVER_PID=""
+GZ_PID=""
+
+cleanup() {
+  trap - EXIT INT TERM
+  if [[ -n "${GZ_PID}" ]] && kill -0 "${GZ_PID}" 2>/dev/null; then
+    pkill -TERM -P "${GZ_PID}" 2>/dev/null || true
+    kill -TERM "${GZ_PID}" 2>/dev/null || true
+  fi
+  if [[ -n "${SERVER_PID}" ]] && kill -0 "${SERVER_PID}" 2>/dev/null; then
+    kill -TERM "${SERVER_PID}" 2>/dev/null || true
+  fi
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    local alive=0
+    if [[ -n "${GZ_PID}" ]] && kill -0 "${GZ_PID}" 2>/dev/null; then alive=1; fi
+    if [[ -n "${SERVER_PID}" ]] && kill -0 "${SERVER_PID}" 2>/dev/null; then alive=1; fi
+    [[ "${alive}" -eq 0 ]] && break
+    sleep 0.2
+  done
+  if [[ -n "${GZ_PID}" ]] && kill -0 "${GZ_PID}" 2>/dev/null; then
+    pkill -KILL -P "${GZ_PID}" 2>/dev/null || true
+    kill -KILL "${GZ_PID}" 2>/dev/null || true
+  fi
+  if [[ -n "${SERVER_PID}" ]] && kill -0 "${SERVER_PID}" 2>/dev/null; then
+    kill -KILL "${SERVER_PID}" 2>/dev/null || true
+  fi
+  wait "${GZ_PID}" 2>/dev/null || true
+  wait "${SERVER_PID}" 2>/dev/null || true
+  [[ -n "${TMP_WORLD}" && -f "${TMP_WORLD}" ]] && rm -f "${TMP_WORLD}"
+  [[ -n "${TMP_GUI}" && -f "${TMP_GUI}" ]] && rm -f "${TMP_GUI}"
+  [[ -n "${TMP_EXTRACTED}" && -f "${TMP_EXTRACTED}" ]] && rm -f "${TMP_EXTRACTED}"
+}
+trap cleanup EXIT INT TERM
+
+GUI_ARGS=()
+WORLD_TO_RUN="${WORLD_PATH}"
+SDF_EXTRACTED_ARGS=()
+
+# Patch SDF & GUI config BEFORE starting gz_blender_renderer so any legacy
+# ExternalRendererSystem metadata (<environment_map>, <environment_intensity>,
+# <camera_pose>, <camera_hfov>) is extracted as defaults and stripped cleanly.
+if [[ -n "${WORLD_ABS}" ]]; then
+  TMP_WORLD="/tmp/gz_remote_blender_world_$$.sdf"
+  TMP_GUI="/tmp/gz_remote_blender_gui_$$.config"
+  TMP_EXTRACTED="/tmp/gz_remote_blender_args_$$.txt"
+
+  python3 - "${WORLD_ABS}" "${TMP_WORLD}" "${BASE_GUI_CFG}" "${TMP_GUI}" \
+    "${TMP_EXTRACTED}" \
+    "${GZ_RENDERING_REMOTE_ENDPOINT}" "${GZ_RENDERING_REMOTE_SESSION}" \
+    "${GZ_RENDERING_REMOTE_TRANSPORT}" "${REMOTE_GUI_ROLE}" \
+    "${HAS_CLI_ENV_MAP}" "${HAS_CLI_IBL_INTENSITY}" \
+    "${CLI_CAM_POSE}" "${CLI_HFOV}" "${INCLUDE_SETTINGS_PANEL}" <<'PY'
+import math, os, re, sys
+
+(
+    src_sdf, dst_sdf, src_gui, dst_gui, dst_args,
+    endpoint, session, transport, role,
+    has_cli_env_map, has_cli_ibl_intensity,
+    cli_cam_pose, cli_hfov, include_settings_panel,
+) = sys.argv[1:15]
+
+world_dir = os.path.dirname(os.path.abspath(src_sdf))
+text = open(src_sdf, "r", encoding="utf-8").read()
+
+# 1. Extract metadata from legacy ExternalRendererSystem plugin if present, then strip it
+ext_env_map = None
+ext_env_intensity = None
+ext_cam_pose = None
+ext_cam_hfov = None
+
+ext_re = re.compile(
+    r"<plugin\b[^>]*gz-sim-external-renderer-system[^>]*>(.*?)</plugin>",
+    flags=re.DOTALL,
+)
+for m in ext_re.finditer(text):
+    blk = m.group(1)
+    m_env = re.search(r"<environment_map>\s*([^<]+?)\s*</environment_map>", blk)
+    if m_env and not ext_env_map:
+        raw_env = m_env.group(1).strip()
+        cand = raw_env if os.path.isabs(raw_env) else os.path.join(world_dir, raw_env)
+        ext_env_map = cand if os.path.isfile(cand) else raw_env
+    m_int = re.search(r"<environment_intensity>\s*([^<]+?)\s*</environment_intensity>", blk)
+    if m_int and not ext_env_intensity:
+        ext_env_intensity = m_int.group(1).strip()
+    m_cp = re.search(r"<camera_pose>\s*([^<]+?)\s*</camera_pose>", blk)
+    if m_cp and not ext_cam_pose:
+        ext_cam_pose = m_cp.group(1).strip()
+    m_hf = re.search(r"<camera_hfov>\s*([^<]+?)\s*</camera_hfov>", blk)
+    if m_hf and not ext_cam_hfov:
+        ext_cam_hfov = m_hf.group(1).strip()
+
+text = ext_re.sub("", text)
+
+# 2. Extract camera_pose / horizontal_fov from <gui><plugin filename="MinimalScene"> if present
+scene_m = re.search(r"<scene\b[^>]*>(.*?)</scene>", text, flags=re.DOTALL)
+sdf_has_sky = bool(scene_m and re.search(r"<sky\b", scene_m.group(1)))
+gui_cam_pose = None
+gui_hfov = None
+m_gui_cp = re.search(r"<camera_pose>\s*([^<]+?)\s*</camera_pose>", text)
+if m_gui_cp:
+    gui_cam_pose = m_gui_cp.group(1).strip()
+m_gui_hf = re.search(r"<horizontal_fov>\s*([^<]+?)\s*</horizontal_fov>", text)
+if m_gui_hf:
+    gui_hfov = m_gui_hf.group(1).strip()
+
+# Switch any Sensors system render_engine to remote
+def patch_sensors_plugin(match):
+    blk = match.group(0)
+    if "<render_engine>" in blk:
+        blk = re.sub(
+            r"<render_engine>[^<]*</render_engine>",
+            "<render_engine>remote</render_engine>",
+            blk,
+        )
+    else:
+        blk = blk.replace(
+            "</plugin>",
+            "  <render_engine>remote</render_engine>\n    </plugin>",
+            1,
+        )
+    return blk
+
+text = re.sub(
+    r"<plugin\b[^>]*gz-sim-sensors-system[^>]*>.*?</plugin>",
+    patch_sensors_plugin,
+    text,
+    flags=re.DOTALL,
+)
+
+# Remove embedded <gui>...</gui> so --gui-config supplies MinimalScene(remote)
+text = re.sub(r"<gui\b[^>]*>.*?</gui>", "", text, flags=re.DOTALL)
+open(dst_sdf, "w", encoding="utf-8").write(text)
+
+eff_cam_pose = cli_cam_pose.strip() or gui_cam_pose or ext_cam_pose
+eff_hfov_raw = cli_hfov.strip() or gui_hfov or ext_cam_hfov
+eff_hfov_deg = None
+if eff_hfov_raw:
+    try:
+        v = float(eff_hfov_raw)
+        eff_hfov_deg = math.degrees(v) if v <= 3.15 else v
+    except ValueError:
+        eff_hfov_deg = None
+
+gui_text = open(src_gui, "r", encoding="utf-8").read()
+remote_tags = (
+    "<engine>remote</engine>\n"
+    f"  <remote_endpoint>{endpoint}</remote_endpoint>\n"
+    f"  <remote_session>{session}</remote_session>\n"
+    f"  <remote_role>{role}</remote_role>\n"
+    f"  <frame_transport>{transport}</frame_transport>"
+)
+if sdf_has_sky and "<sky>" not in gui_text:
+    remote_tags += "\n  <sky>true</sky>"
+gui_text = re.sub(r"<engine>[^<]*</engine>", remote_tags, gui_text, count=1)
+if eff_cam_pose:
+    if "<camera_pose>" in gui_text:
+        gui_text = re.sub(
+            r"<camera_pose>[^<]*</camera_pose>",
+            f"<camera_pose>{eff_cam_pose}</camera_pose>",
+            gui_text,
+            count=1,
+        )
+    else:
+        gui_text = gui_text.replace(
+            "</plugin>",
+            f"  <camera_pose>{eff_cam_pose}</camera_pose>\n</plugin>",
+            1,
+        )
+if eff_hfov_deg is not None:
+    if "<horizontal_fov>" in gui_text:
+        gui_text = re.sub(
+            r"<horizontal_fov>[^<]*</horizontal_fov>",
+            f"<horizontal_fov>{eff_hfov_deg:.2f}</horizontal_fov>",
+            gui_text,
+            count=1,
+        )
+    elif "<camera_pose>" in gui_text:
+        gui_text = re.sub(
+            r"(<camera_pose>[^<]*</camera_pose>)",
+            rf"\1\n  <horizontal_fov>{eff_hfov_deg:.2f}</horizontal_fov>",
+            gui_text,
+            count=1,
+        )
+if include_settings_panel == "1" and 'filename="RemoteRenderSettings"' not in gui_text:
+    settings_plugin = (
+        '\n<!-- Remote renderer quality & feature settings -->\n'
+        '<plugin filename="RemoteRenderSettings" name="Remote Render Settings">\n'
+        '  <gz-gui>\n'
+        '    <title>Remote Render Settings</title>\n'
+        '    <property type="bool" key="showTitleBar">true</property>\n'
+        '    <property type="string" key="state">docked</property>\n'
+        '  </gz-gui>\n'
+        '</plugin>\n\n'
+    )
+    if 'filename="ComponentInspector"' in gui_text:
+        gui_text = re.sub(
+            r'(<plugin\b[^>]*filename="ComponentInspector")',
+            settings_plugin + r"\1",
+            gui_text,
+            count=1,
+        )
+    else:
+        gui_text += settings_plugin
+open(dst_gui, "w", encoding="utf-8").write(gui_text)
+
+# Write extracted Blender CLI defaults (one token per line for Bash 3.2 safety)
+extracted_tokens = []
+if ext_env_map and has_cli_env_map != "1":
+    extracted_tokens += ["--env-map", ext_env_map]
+if ext_env_intensity and has_cli_ibl_intensity != "1":
+    extracted_tokens += ["--ibl-intensity", ext_env_intensity]
+if eff_cam_pose and not cli_cam_pose.strip():
+    extracted_tokens += ["--camera-pose", eff_cam_pose]
+if eff_hfov_deg is not None and not cli_hfov.strip():
+    extracted_tokens += ["--camera-hfov", f"{math.radians(eff_hfov_deg):.5f}"]
+open(dst_args, "w", encoding="utf-8").write("\n".join(extracted_tokens) + ("\n" if extracted_tokens else ""))
+PY
+
+  if [[ -f "${TMP_EXTRACTED}" ]]; then
+    while IFS= read -r tok; do
+      [[ -n "${tok}" ]] && SDF_EXTRACTED_ARGS+=("${tok}")
+    done < "${TMP_EXTRACTED}"
+  fi
+
+  WORLD_TO_RUN="${TMP_WORLD}"
+  GUI_ARGS=(--gui-config "${TMP_GUI}")
+fi
+
+if [[ "${GZ_RENDERING_REMOTE_MANUAL:-0}" != "1" ]]; then
+  if [[ ! -x "${BLENDER_BIN}" ]]; then
+    echo "Error: ${BLENDER_BIN} not found or not executable." >&2
+    exit 1
+  fi
+  # shellcheck disable=SC2086
+  "${BLENDER_BIN}" \
+    --protocol v2 \
+    --session "${GZ_RENDERING_REMOTE_SESSION}" \
+    --endpoint "${GZ_RENDERING_REMOTE_ENDPOINT}" \
+    ${SDF_EXTRACTED_ARGS[@]+"${SDF_EXTRACTED_ARGS[@]}"} \
+    ${BLENDER_EXTRA_ARGS[@]+"${BLENDER_EXTRA_ARGS[@]}"} \
+    ${GZ_RENDERING_REMOTE_ARGS:-} &
+  SERVER_PID=$!
+  sleep 1.5
+  if ! kill -0 "${SERVER_PID}" 2>/dev/null; then
+    echo "Error: gz_blender_renderer --protocol v2 exited unexpectedly." >&2
+    exit 1
+  fi
+fi
+
+gz sim --render-engine remote ${GUI_ARGS[@]+"${GUI_ARGS[@]}"} "${WORLD_TO_RUN}" ${GZ_SIM_ARGS[@]+"${GZ_SIM_ARGS[@]}"} &
+GZ_PID=$!
+wait "${GZ_PID}"

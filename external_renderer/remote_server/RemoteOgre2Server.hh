@@ -158,6 +158,7 @@ class RemoteOgre2Server
     gz::common::ConnectionPtr segConn;
 
     std::vector<uint8_t> rgbBuf;
+    std::vector<uint8_t> rgbaTmpBuf;
     std::vector<float> depthBuf;
     std::vector<float> intensityBuf;
     std::vector<uint16_t> thermalBuf;
@@ -246,7 +247,41 @@ class RemoteOgre2Server
   {
     RpcKind kind = RpcKind::Handshake;
     std::vector<uint8_t> reqPayload;
+    // Optional direct-to-SHM reply sink (guarded by sinkMtx/sinkAlive for
+    // safe early exit on Shutdown()).
+    std::mutex sinkMtx;
+    bool sinkAlive = false;
+    const gz::rendering::remote::RemoteTransport::DirectReplySink *directSink =
+        nullptr;
     std::promise<std::vector<std::vector<uint8_t>>> promise;
+    Clock::time_point enqueuedAt{};
+  };
+
+  struct SensorProfileStats
+  {
+    bool enabled = false;
+    uint64_t batches = 0;
+    uint64_t totalItems = 0;
+    uint64_t camCount = 0;
+    uint64_t rgbdCount = 0;
+    uint64_t lidarCount = 0;
+    uint64_t totalReplyBytes = 0;
+    double sumQueueWaitUs = 0.0;
+    double sumDrainDeltasUs = 0.0;
+    double sumDecodeReqUs = 0.0;
+    double sumPreRenderUs = 0.0;
+    double sumCamRenderUs = 0.0;
+    double sumCamCopyUs = 0.0;
+    double sumRgbdRenderUs = 0.0;
+    double sumRgbdDepthCbUs = 0.0;
+    double sumRgbdRgbCbUs = 0.0;
+    double sumRgbdCopyUs = 0.0;
+    double sumLidarRenderUs = 0.0;
+    double sumPostRenderUs = 0.0;
+    double sumEncodeUs = 0.0;
+    double sumTotalHandleUs = 0.0;
+    double sumZenohReplyUs = 0.0;
+    void MaybeLogAndReset(bool _force = false);
   };
 
   // Initialization & teardown
@@ -261,6 +296,10 @@ class RemoteOgre2Server
       size_t _reqLen,
       std::vector<std::vector<uint8_t>> &_repliesOut,
       bool _highPriority = false);
+  bool EnqueueSensorBatchDirectAndWait(
+      const uint8_t *_reqData,
+      size_t _reqLen,
+      const gz::rendering::remote::RemoteTransport::DirectReplySink &_sink);
 
   void DrainDisconnects();
   void GarbageCollectTimedOutClients();
@@ -276,6 +315,11 @@ class RemoteOgre2Server
   std::vector<uint8_t> HandleSceneMeta(const uint8_t *_data, size_t _len);
   std::vector<uint8_t> HandleRayPick(const uint8_t *_data, size_t _len);
   std::vector<uint8_t> HandleSensorBatch(const uint8_t *_data, size_t _len);
+  size_t HandleSensorBatchDirect(
+      const uint8_t *_data,
+      size_t _len,
+      const gz::rendering::remote::RemoteTransport::DirectReplySink *_sink,
+      std::vector<uint8_t> *_fallbackOut);
   std::vector<uint8_t> HandleViewportConfig(const uint8_t *_data, size_t _len);
   std::vector<uint8_t> HandleAssetBlob(const uint8_t *_data, size_t _len);
   std::vector<uint8_t> HandleRendererSettings(
@@ -352,6 +396,31 @@ class RemoteOgre2Server
   bool SaveViewportPng(const ViewportState &_vp, const std::string &_path);
   bool EnsureDefaultViewport();
 
+  struct RenderedSensorView
+  {
+    uint64_t sensorId = 0;
+    gz::rendering::remote::SensorKind kind =
+        gz::rendering::remote::SensorKind::Camera;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t outputMask = 0;
+    uint32_t pixelFormat = 0;
+    float renderMs = 0.0f;
+    const uint8_t *rgbPtr = nullptr;
+    size_t rgbBytes = 0;
+    const float *depthPtr = nullptr;
+    size_t depthCount = 0;
+    const float *intensityPtr = nullptr;
+    size_t intensityCount = 0;
+    const uint32_t *semanticPtr = nullptr;
+    size_t semanticCount = 0;
+    const uint16_t *thermalPtr = nullptr;
+    size_t thermalCount = 0;
+  };
+
+  RenderedSensorView ExecuteSensorRenderZeroCopy(
+      SensorRecord &_rec,
+      const gz::rendering::remote::SensorTriggerItem &_trig);
   gz::rendering::remote::SensorResultItem ExecuteSensorRender(
       SensorRecord &_rec,
       const gz::rendering::remote::SensorTriggerItem &_trig);
@@ -400,6 +469,7 @@ class RemoteOgre2Server
   bool screenshotSaved_ = false;
   uint64_t totalViewportFrames_ = 0;
   bool shadowsEnabled_ = true;
+  SensorProfileStats prof_;
 };
 
 }  // namespace gz::ext_render::remote_server

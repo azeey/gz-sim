@@ -1020,6 +1020,9 @@ pub struct SceneMetaEntry {
     pub aabb_max: Vec3d,
     pub is_visual: bool,
     pub is_light: bool,
+    pub has_local_aabb: bool,
+    pub local_aabb_min: Vec3d,
+    pub local_aabb_max: Vec3d,
 }
 
 impl Default for SceneMetaEntry {
@@ -1034,6 +1037,9 @@ impl Default for SceneMetaEntry {
             aabb_max: Vec3d::default(),
             is_visual: true,
             is_light: false,
+            has_local_aabb: false,
+            local_aabb_min: Vec3d::default(),
+            local_aabb_max: Vec3d::default(),
         }
     }
 }
@@ -1294,6 +1300,32 @@ impl ByteWriter {
         }
     }
 
+    pub fn from_reusable_vec(mut buf: Vec<u8>, min_cap: usize) -> Self {
+        buf.clear();
+        if buf.capacity() < min_cap {
+            buf.reserve(min_cap - buf.capacity());
+        }
+        Self { buf }
+    }
+
+    /// Write a u32 length prefix followed by `len` bytes initialized in-place by `f`,
+    /// avoiding any intermediate `Vec` allocation or dead zero-fill.
+    #[inline]
+    pub fn write_bytes_with<F: FnOnce(&mut [u8])>(&mut self, len: usize, f: F) {
+        self.write_u32(len as u32);
+        if len == 0 {
+            return;
+        }
+        self.buf.reserve(len);
+        let start = self.buf.len();
+        // Safety: we only expose the slice as `&mut [u8]` AFTER reserving and setting length,
+        // and the caller writes every byte in `0..len` (all bit patterns are valid for `u8`).
+        unsafe {
+            self.buf.set_len(start + len);
+        }
+        f(&mut self.buf[start..start + len]);
+    }
+
     pub fn begin_msg(&mut self, msg_type: MsgType, flags: u32) {
         self.buf.clear();
         self.write_u32(PROTOCOL_MAGIC_V2);
@@ -1358,6 +1390,12 @@ impl ByteWriter {
     pub fn write_f32_vec(&mut self, v: &[f32]) {
         self.write_u32(v.len() as u32);
         self.write_raw(bytemuck::cast_slice(v));
+    }
+    #[inline]
+    pub fn write_f32_raw_bytes(&mut self, count: u32, raw_le_bytes: &[u8]) {
+        debug_assert_eq!(raw_le_bytes.len(), (count as usize) * 4);
+        self.write_u32(count);
+        self.write_raw(raw_le_bytes);
     }
     pub fn write_u16_vec(&mut self, v: &[u16]) {
         self.write_u32(v.len() as u32);
@@ -2553,7 +2591,7 @@ pub fn decode_scene_meta_request(data: &[u8]) -> Option<SceneMetaRequest> {
 }
 
 pub fn encode_scene_meta_reply(m: &SceneMetaReply) -> Vec<u8> {
-    let mut w = ByteWriter::with_capacity(256 + m.entries.len() * 128);
+    let mut w = ByteWriter::with_capacity(256 + m.entries.len() * 176);
     w.begin_msg(MsgType::SceneMetaReply, 0);
     w.write_u64(m.world_epoch);
     w.write_u64(m.latest_seq);
@@ -2569,6 +2607,9 @@ pub fn encode_scene_meta_reply(m: &SceneMetaReply) -> Vec<u8> {
         w.write_vec3d(e.aabb_max);
         w.write_bool(e.is_visual);
         w.write_bool(e.is_light);
+        w.write_bool(e.has_local_aabb);
+        w.write_vec3d(e.local_aabb_min);
+        w.write_vec3d(e.local_aabb_max);
     }
     w.finish_msg()
 }
@@ -2598,6 +2639,9 @@ pub fn decode_scene_meta_reply(data: &[u8]) -> Option<SceneMetaReply> {
             aabb_max: r.read_vec3d()?,
             is_visual: r.read_bool()?,
             is_light: r.read_bool()?,
+            has_local_aabb: r.read_bool()?,
+            local_aabb_min: r.read_vec3d()?,
+            local_aabb_max: r.read_vec3d()?,
         });
     }
     Some(SceneMetaReply {
@@ -3303,6 +3347,9 @@ mod tests {
                 aabb_max: Vec3d { x: 1.5, y: 2.5, z: 1.0 },
                 is_visual: true,
                 is_light: false,
+                has_local_aabb: true,
+                local_aabb_min: Vec3d { x: -0.5, y: -0.5, z: -0.5 },
+                local_aabb_max: Vec3d { x: 0.5, y: 0.5, z: 0.5 },
             }],
         };
         assert_eq!(

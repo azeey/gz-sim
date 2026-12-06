@@ -1,6 +1,6 @@
 # Robotics Render Comparison Examples
 
-Four self-contained Gazebo SDF 1.9 + glTF 2.0 scenes with matching HDRIs and camera viewpoints for interactive viewing and multi-engine benchmarking across **`remote-bevy`** / **`remote-ogre2`** (`gz-rendering-remote` Wire Protocol v2), **Bevy 0.20** (legacy v1), **Blender 5.0**, **Ogre2**, and **Filament**.
+Four self-contained Gazebo SDF 1.9 + glTF 2.0 scenes with matching HDRIs and camera viewpoints for interactive viewing and multi-engine benchmarking across **`remote-bevy`** / **`remote-blender`** / **`remote-ogre2`** (`gz-rendering-remote` Wire Protocol v2), **Bevy 0.20** (legacy v1), **Blender 5.0**, **Ogre2**, and **Filament**.
 
 ## Scenes
 
@@ -15,11 +15,15 @@ Four self-contained Gazebo SDF 1.9 + glTF 2.0 scenes with matching HDRIs and cam
 
 ```bash
 # Wire Protocol v2 via gz-rendering-remote (stock Gazebo MinimalScene + Tier 1 SHM)
-# Aliases: bevy-remote, bevy-v2 -> remote-bevy; ogre2-remote -> remote-ogre2
+# Aliases: bevy-remote, bevy-v2 -> remote-bevy; ogre2-remote, ogre2-v2 -> remote-ogre2;
+#          blender-remote, blender-v2 -> remote-blender
 ./run_scene.py 01 remote-bevy
 ./run_scene.py 02 remote-bevy
 ./run_scene.py 03 remote-bevy
 ./run_scene.py 04 remote-bevy
+
+# Blender 5.0 via gz-rendering-remote (Wire Protocol v2 + SHM; EEVEE default, or pass GZ_RENDERING_REMOTE_ARGS="--engine cycles")
+./run_scene.py 03 remote-blender
 
 # Reference Ogre2 external server via gz-rendering-remote (Wire Protocol v2 + SHM)
 ./run_scene.py 01 remote-ogre2
@@ -46,7 +50,7 @@ Useful options and environment variables:
 * `--dry-run`: Print the exact environment and launch command without executing.
 * `--port <N>`: Override the Zenoh TCP endpoint port (default: `17447`).
 * `-- <extra gz sim args>`: Forward additional arguments to `gz sim`.
-* `GZ_RENDERING_REMOTE_ARGS="..."`: Pass extra flags to `gz_bevy_renderer --protocol v2` or `gz_remote_ogre2_server` (e.g. `GZ_RENDERING_REMOTE_ARGS="--quality medium --verbose"`).
+* `GZ_RENDERING_REMOTE_ARGS="..."`: Pass extra flags to `gz_bevy_renderer --protocol v2`, `gz_blender_renderer --protocol v2`, or `gz_remote_ogre2_server` (e.g. `GZ_RENDERING_REMOTE_ARGS="--quality medium --verbose"` or `GZ_RENDERING_REMOTE_ARGS="--engine cycles"`).
 * `GZ_RENDERING_REMOTE_MANUAL=1`: Skip auto-spawning the external renderer server so you can run it in a separate terminal.
 
 ## Headless Batch Rendering & Benchmarks

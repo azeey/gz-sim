@@ -67,12 +67,12 @@ use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat, T
 use bevy::render::renderer::{RenderDevice, RenderGraph, RenderGraphSystems, RenderQueue};
 use bevy::render::sync_world::MainEntity;
 use bevy::render::texture::GpuImage;
-use bevy::render::view::{Msaa, ViewDepthStencilTexture};
-use bevy::render::{Render, RenderApp};
+use bevy::render::view::{ExtractedView, Msaa, ViewDepthStencilTexture};
+use bevy::render::{Render, RenderApp, RenderSystems};
 use bytemuck::{Pod, Zeroable};
 use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 
-use crate::camera_control::MainViewportCamera;
+use crate::camera_control::{MainViewportCamera, ViewportEnabled};
 use crate::env_map::{bevy_to_gz_dir, gz_to_bevy_dir};
 use crate::gi_bake::GiBakeState;
 use crate::protocol::{QUALITY_AGX, QUALITY_BLOOM, QUALITY_IBL, QUALITY_MSAA, QUALITY_SHADOWS, QUALITY_SSAO};
@@ -508,7 +508,7 @@ pub struct V2GpuInstance {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
-struct V2RayTableEntry {
+pub struct V2RayTableEntry {
     origin_local: [f32; 3],
     time_offset_s: f32,
     dir_local: [f32; 3],
@@ -517,7 +517,7 @@ struct V2RayTableEntry {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
-struct V2TraceParams {
+pub struct V2TraceParams {
     origin: [f32; 3],
     range_min: f32,
     basis_x: [f32; 3],
@@ -600,6 +600,204 @@ struct PendingRpc {
     kind: RpcKind,
     payload: Vec<u8>,
     reply_tx: Sender<Vec<Vec<u8>>>,
+    rx_at: Instant,
+}
+
+static SENSOR_PROF_ENABLED: OnceLock<bool> = OnceLock::new();
+fn sensor_prof_enabled() -> bool {
+    *SENSOR_PROF_ENABLED.get_or_init(|| {
+        std::env::var("GZ_BEVY_PROFILE_SENSORS")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    })
+}
+
+static LAST_SYNC_OVERRIDES_US: AtomicU64 = AtomicU64::new(0);
+static VISUAL_FLAGS_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+// Fine-grained Bevy stage timestamps (nanoseconds since PROF_EPOCH, active only when GZ_BEVY_PROFILE_SENSORS=1)
+static PROF_EPOCH: OnceLock<Instant> = OnceLock::new();
+static PROF_T_UPDATE_END: AtomicU64 = AtomicU64::new(0);
+static PROF_T_MAIN_LAST: AtomicU64 = AtomicU64::new(0);
+static PROF_T_PREPARE_START: AtomicU64 = AtomicU64::new(0);
+static PROF_T_QUEUE_START: AtomicU64 = AtomicU64::new(0);
+static PROF_T_GRAPH_BEGIN: AtomicU64 = AtomicU64::new(0);
+static PROF_T_GRAPH_SUBMIT: AtomicU64 = AtomicU64::new(0);
+static PROF_STAGE_PRINTED: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+fn prof_now_ns() -> u64 {
+    PROF_EPOCH.get_or_init(Instant::now).elapsed().as_nanos() as u64
+}
+
+fn prof_mark_main_last_system() {
+    if sensor_prof_enabled() {
+        PROF_T_MAIN_LAST.store(prof_now_ns(), Ordering::Relaxed);
+    }
+}
+fn prof_mark_prepare_start_system() {
+    if sensor_prof_enabled() {
+        PROF_T_PREPARE_START.store(prof_now_ns(), Ordering::Relaxed);
+    }
+}
+fn prof_mark_queue_start_system() {
+    if sensor_prof_enabled() {
+        PROF_T_QUEUE_START.store(prof_now_ns(), Ordering::Relaxed);
+    }
+}
+fn prof_mark_graph_begin_system() {
+    if sensor_prof_enabled() {
+        PROF_T_GRAPH_BEGIN.store(prof_now_ns(), Ordering::Relaxed);
+    }
+}
+fn prof_mark_graph_submit_system() {
+    if sensor_prof_enabled() {
+        PROF_T_GRAPH_SUBMIT.store(prof_now_ns(), Ordering::Relaxed);
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct SensorBatchProfSample {
+    pub update_done_at: Option<Instant>,
+    pub wake_us: u64,
+    pub deltas_us: u64,
+    pub bvh_us: u64,
+    pub compute_us: u64,
+    pub raster_setup_us: u64,
+    pub sync_overrides_us: u64,
+    pub render_graph_us: u64,
+    pub gpu_submit_us: u64,
+    pub gpu_wait_us: u64,
+    pub cpu_unpack_us: u64,
+    pub proto_encode_us: u64,
+    pub payload_bytes: usize,
+    pub n_raster: usize,
+    pub n_compute: usize,
+    pub vp_active: usize,
+    pub flush_waited: bool,
+    pub tlas_rebuilt: bool,
+}
+
+#[derive(Default)]
+struct SensorProfAgg {
+    count: u64,
+    last_reply_done: Option<Instant>,
+    inter_batch_us: u64,
+    wake_us: u64,
+    deltas_us: u64,
+    bvh_us: u64,
+    compute_us: u64,
+    raster_setup_us: u64,
+    sync_overrides_us: u64,
+    render_graph_us: u64,
+    gpu_submit_us: u64,
+    gpu_wait_us: u64,
+    cpu_unpack_us: u64,
+    proto_encode_us: u64,
+    zshim_reply_us: u64,
+    server_e2e_us: u64,
+    payload_bytes: u64,
+    n_raster: u64,
+    n_compute: u64,
+    vp_active_batches: u64,
+    flush_batches: u64,
+    tlas_rebuilds: u64,
+}
+
+static SENSOR_PROF_STATE: OnceLock<Mutex<(Option<SensorBatchProfSample>, SensorProfAgg)>> =
+    OnceLock::new();
+
+fn sensor_prof_record_stage(sample: SensorBatchProfSample) {
+    if !sensor_prof_enabled() {
+        return;
+    }
+    let m = SENSOR_PROF_STATE.get_or_init(|| Mutex::new((None, SensorProfAgg::default())));
+    if let Ok(mut g) = m.lock() {
+        g.0 = Some(sample);
+    }
+}
+
+fn sensor_prof_finish_reply(rx_at: Instant, zshim_reply_us: u64) {
+    if !sensor_prof_enabled() {
+        return;
+    }
+    let now = Instant::now();
+    let e2e_us = rx_at.elapsed().as_micros() as u64;
+    let m = SENSOR_PROF_STATE.get_or_init(|| Mutex::new((None, SensorProfAgg::default())));
+    if let Ok(mut g) = m.lock() {
+        let sample = g.0.take().unwrap_or_default();
+        let agg = &mut g.1;
+        if let Some(prev) = agg.last_reply_done {
+            agg.inter_batch_us += rx_at.saturating_duration_since(prev).as_micros() as u64;
+        }
+        agg.last_reply_done = Some(now);
+        agg.count += 1;
+        agg.wake_us += sample.wake_us;
+        agg.deltas_us += sample.deltas_us;
+        agg.bvh_us += sample.bvh_us;
+        agg.compute_us += sample.compute_us;
+        agg.raster_setup_us += sample.raster_setup_us;
+        agg.sync_overrides_us += sample.sync_overrides_us;
+        agg.render_graph_us += sample.render_graph_us;
+        agg.gpu_submit_us += sample.gpu_submit_us;
+        agg.gpu_wait_us += sample.gpu_wait_us;
+        agg.cpu_unpack_us += sample.cpu_unpack_us;
+        agg.proto_encode_us += sample.proto_encode_us;
+        agg.zshim_reply_us += zshim_reply_us;
+        agg.server_e2e_us += e2e_us;
+        agg.payload_bytes += sample.payload_bytes as u64;
+        agg.n_raster += sample.n_raster as u64;
+        agg.n_compute += sample.n_compute as u64;
+        if sample.vp_active > 0 {
+            agg.vp_active_batches += 1;
+        }
+        if sample.flush_waited {
+            agg.flush_batches += 1;
+        }
+        if sample.tlas_rebuilt {
+            agg.tlas_rebuilds += 1;
+        }
+        if agg.count >= 60 {
+            let n = agg.count as f64;
+            let ms = |u: u64| (u as f64) / (n * 1000.0);
+            let sensors = (agg.n_raster + agg.n_compute) as f64;
+            let e2e_per_sensor = if sensors > 0.0 {
+                (agg.server_e2e_us as f64) / (sensors * 1000.0)
+            } else {
+                0.0
+            };
+            let total_cycle_ms = ms(agg.server_e2e_us + agg.inter_batch_us);
+            eprintln!(
+                "[bevy-v2-prof] n={} (raster={} compute={} vp_active={} flush={} tlas={}) | cycle={:.2}ms (srv={:.2}ms [{:.2}ms/s] + client_gap={:.2}ms) | wake={:.2} deltas={:.2} bvh={:.2} compute={:.2} rsetup={:.2} sync_ov={:.2} rgraph={:.2} gsubmit={:.2} gwait={:.2} unpack={:.2} enc={:.2} zreply={:.2} | payload={:.0}KB",
+                agg.count,
+                agg.n_raster,
+                agg.n_compute,
+                agg.vp_active_batches,
+                agg.flush_batches,
+                agg.tlas_rebuilds,
+                total_cycle_ms,
+                ms(agg.server_e2e_us),
+                e2e_per_sensor,
+                ms(agg.inter_batch_us),
+                ms(agg.wake_us),
+                ms(agg.deltas_us),
+                ms(agg.bvh_us),
+                ms(agg.compute_us),
+                ms(agg.raster_setup_us),
+                ms(agg.sync_overrides_us),
+                ms(agg.render_graph_us),
+                ms(agg.gpu_submit_us),
+                ms(agg.gpu_wait_us),
+                ms(agg.cpu_unpack_us),
+                ms(agg.proto_encode_us),
+                ms(agg.zshim_reply_us),
+                (agg.payload_bytes as f64) / (n * 1024.0),
+            );
+            let last = agg.last_reply_done;
+            *agg = SensorProfAgg::default();
+            agg.last_reply_done = last;
+        }
+    }
 }
 
 /// Condvar wake signal triggered whenever ANY Zenoh subscriber or queryable receives work.
@@ -633,6 +831,7 @@ struct V2Transport {
     session: ZenohSession,
     wake: Arc<WakeSignal>,
     stopping: Arc<AtomicBool>,
+    reply_buf_pool: Arc<Mutex<Vec<Vec<u8>>>>,
     _queryables: Vec<ZenohQueryable>,
     _delta_sub: ZenohWakeSubscriber,
     _disconnect_sub: ZenohWakeSubscriber,
@@ -642,11 +841,37 @@ struct V2Transport {
     disconnect_rx: Receiver<ReceivedSample>,
 }
 
+fn take_pooled_reply_buf(pool: &Arc<Mutex<Vec<Vec<u8>>>>, min_cap: usize) -> Vec<u8> {
+    if let Ok(mut g) = pool.lock() {
+        if let Some(mut v) = g.pop() {
+            v.clear();
+            if v.capacity() < min_cap {
+                v.reserve(min_cap - v.capacity());
+            }
+            return v;
+        }
+    }
+    Vec::with_capacity(min_cap)
+}
+
+fn return_pooled_reply_buf(pool: &Arc<Mutex<Vec<Vec<u8>>>>, mut buf: Vec<u8>) {
+    if buf.capacity() < 65536 {
+        return;
+    }
+    buf.clear();
+    if let Ok(mut g) = pool.lock() {
+        if g.len() < 4 {
+            g.push(buf);
+        }
+    }
+}
+
 impl V2Transport {
     fn open(session_name: &str, endpoint: &str) -> Option<Self> {
         let session = ZenohSession::open(endpoint, true, 64 * 1024 * 1024)?;
         let wake = Arc::new(WakeSignal::default());
         let stopping = Arc::new(AtomicBool::new(false));
+        let reply_buf_pool: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
 
         let (sensor_tx, sensor_batch_rx) = unbounded::<PendingRpc>();
         let (ctrl_tx, ctrl_rpc_rx) = unbounded::<PendingRpc>();
@@ -660,15 +885,18 @@ impl V2Transport {
          -> bool {
             let wake_c = wake.clone();
             let stop_c = stopping.clone();
+            let pool_c = reply_buf_pool.clone();
             let q = session.declare_queryable(&key, move |req_data, send_reply| {
                 if stop_c.load(Ordering::Acquire) {
                     return;
                 }
+                let rx_at = Instant::now();
                 let (rtx, rrx) = bounded::<Vec<Vec<u8>>>(1);
                 let rpc = PendingRpc {
                     kind,
                     payload: req_data.to_vec(),
                     reply_tx: rtx,
+                    rx_at,
                 };
                 if tx.send(rpc).is_err() {
                     return;
@@ -682,8 +910,15 @@ impl V2Transport {
                     }
                     match rrx.recv_timeout(Duration::from_millis(50)) {
                         Ok(chunks) => {
+                            let t_rep = Instant::now();
                             for chunk in chunks {
                                 send_reply(&chunk, chunk.len() >= 4096);
+                                if kind == RpcKind::SensorBatch {
+                                    return_pooled_reply_buf(&pool_c, chunk);
+                                }
+                            }
+                            if kind == RpcKind::SensorBatch {
+                                sensor_prof_finish_reply(rx_at, t_rep.elapsed().as_micros() as u64);
                             }
                             return;
                         }
@@ -775,6 +1010,7 @@ impl V2Transport {
             session,
             wake,
             stopping,
+            reply_buf_pool,
             _queryables: queryables,
             _delta_sub,
             _disconnect_sub,
@@ -808,6 +1044,7 @@ impl V2Transport {
 /// needs a deferred flush tick before subsequent RPCs or renders inspect it.
 /// Pure `TransformUpdate`s and `is_viewport` camera sync batches update existing
 /// components in-place before `PostUpdate::TransformPropagate` on the same tick.
+#[cfg(test)]
 fn delta_needs_structural_flush(b: &SceneDeltaBatch) -> bool {
     b.clear_namespace
         || !b.nodes.is_empty()
@@ -876,6 +1113,31 @@ pub fn pose3d_to_gz_pos_rot(p: &Pose3d) -> (Vec3, Quat) {
         Quat::IDENTITY
     };
     (Vec3::new(p.px as f32, p.py as f32, p.pz as f32), rot)
+}
+
+#[inline]
+fn pose3d_approx_eq(a: &Pose3d, b: &Pose3d) -> bool {
+    const EPS: f64 = 1e-7;
+    if (a.px - b.px).abs() > EPS || (a.py - b.py).abs() > EPS || (a.pz - b.pz).abs() > EPS {
+        return false;
+    }
+    let same_sign = (a.qx - b.qx).abs() <= EPS
+        && (a.qy - b.qy).abs() <= EPS
+        && (a.qz - b.qz).abs() <= EPS
+        && (a.qw - b.qw).abs() <= EPS;
+    if same_sign {
+        return true;
+    }
+    (a.qx + b.qx).abs() <= EPS
+        && (a.qy + b.qy).abs() <= EPS
+        && (a.qz + b.qz).abs() <= EPS
+        && (a.qw + b.qw).abs() <= EPS
+}
+
+#[inline]
+fn vec3d_approx_eq(a: &Vec3d, b: &Vec3d) -> bool {
+    const EPS: f64 = 1e-7;
+    (a.x - b.x).abs() <= EPS && (a.y - b.y).abs() <= EPS && (a.z - b.z).abs() <= EPS
 }
 
 #[inline]
@@ -2890,7 +3152,7 @@ struct MeshInstanceSnap {
 pub struct V2SharedGpuHandles(pub Arc<OnceLock<(RenderDevice, RenderQueue)>>);
 
 #[derive(Default)]
-struct V2RaytraceGpuState {
+pub struct V2RaytraceGpuState {
     layout: Option<wgpu::BindGroupLayout>,
     pipeline: Option<wgpu::ComputePipeline>,
     blas_version: u64,
@@ -2981,20 +3243,12 @@ impl V2RaytraceGpuState {
         self.pipeline = Some(pipeline);
     }
 
-    fn execute_raytrace(
+    fn upload_bvh_if_needed(
         &mut self,
-        render_dev: &RenderDevice,
-        render_queue: &RenderQueue,
+        dev: &wgpu::Device,
+        queue: &wgpu::Queue,
         bvh: &V2BvhCache,
-        params: &V2TraceParams,
-        ray_table: &[V2RayTableEntry],
-    ) -> Vec<V2RayHitOut> {
-        let ray_count = params.ray_count as usize;
-        if ray_count == 0 {
-            return Vec::new();
-        }
-        let dev = render_dev.wgpu_device();
-        let queue: &wgpu::Queue = render_queue;
+    ) {
         self.ensure_pipeline(dev);
 
         // Upload BLAS when version changes
@@ -3071,8 +3325,27 @@ impl V2RaytraceGpuState {
             queue.write_buffer(self.tlas_inst_buf.as_ref().unwrap(), 0, ibytes);
             self.tlas_version = bvh.tlas_version;
         }
+    }
 
-        // Ray table buffer
+    /// Encode a single raytrace compute pass + staging copy onto a caller-owned
+    /// `CommandEncoder`, returning `(staging_buffer, out_bytes)` for batched wait.
+    /// Note: callers encoding multiple compute jobs into the same encoder should
+    /// only use this when there is 1 compute job (the common case: 1 Lidar per
+    /// batch), or allocate separate per-job params/staging buffers.
+    fn encode_raytrace_into(
+        &mut self,
+        dev: &wgpu::Device,
+        queue: &wgpu::Queue,
+        params: &V2TraceParams,
+        ray_table: &[V2RayTableEntry],
+        encoder: &mut wgpu::CommandEncoder,
+    ) -> Option<(wgpu::Buffer, u64)> {
+        let ray_count = params.ray_count as usize;
+        if ray_count == 0 || self.blas_nodes_buf.is_none() || self.tlas_nodes_buf.is_none() {
+            return None;
+        }
+        self.ensure_pipeline(dev);
+
         let dummy_rt = [V2RayTableEntry::zeroed()];
         let rt_bytes = if ray_table.is_empty() {
             bytemuck::cast_slice(&dummy_rt)
@@ -3092,7 +3365,6 @@ impl V2RaytraceGpuState {
         }
         queue.write_buffer(self.ray_table_buf.as_ref().unwrap(), 0, rt_bytes);
 
-        // Output & staging buffers
         let out_bytes = (ray_count * std::mem::size_of::<V2RayHitOut>()) as u64;
         if self.out_gpu.is_none() || self.out_cap < out_bytes {
             let cap = out_bytes.next_power_of_two().max(4096);
@@ -3152,9 +3424,6 @@ impl V2RaytraceGpuState {
             ],
         });
 
-        let mut encoder = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("gz_v2_rt_encoder"),
-        });
         {
             let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("gz_v2_rt_pass"),
@@ -3164,14 +3433,41 @@ impl V2RaytraceGpuState {
             cpass.set_bind_group(0, &bg, &[]);
             cpass.dispatch_workgroups((params.ray_count).div_ceil(64), 1, 1);
         }
-        let staging = self.out_staging.as_ref().unwrap();
-        encoder.copy_buffer_to_buffer(self.out_gpu.as_ref().unwrap(), 0, staging, 0, out_bytes);
-        queue.submit(std::iter::once(encoder.finish()));
+        let staging = self.out_staging.as_ref().unwrap().clone();
+        encoder.copy_buffer_to_buffer(self.out_gpu.as_ref().unwrap(), 0, &staging, 0, out_bytes);
+        Some((staging, out_bytes))
+    }
+
+    fn execute_raytrace(
+        &mut self,
+        render_dev: &RenderDevice,
+        render_queue: &RenderQueue,
+        bvh: &V2BvhCache,
+        params: &V2TraceParams,
+        ray_table: &[V2RayTableEntry],
+    ) -> Vec<V2RayHitOut> {
+        let ray_count = params.ray_count as usize;
+        if ray_count == 0 {
+            return Vec::new();
+        }
+        let dev = render_dev.wgpu_device();
+        let queue: &wgpu::Queue = render_queue;
+        self.upload_bvh_if_needed(dev, queue, bvh);
+
+        let mut encoder = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("gz_v2_rt_encoder"),
+        });
+        let Some((staging, out_bytes)) =
+            self.encode_raytrace_into(dev, queue, params, ray_table, &mut encoder)
+        else {
+            return vec![V2RayHitOut::zeroed(); ray_count];
+        };
+        let sub_idx = queue.submit(std::iter::once(encoder.finish()));
 
         let slice = staging.slice(..out_bytes);
         slice.map_async(wgpu::MapMode::Read, |_| {});
         let _ = render_dev.poll(wgpu::PollType::Wait {
-            submission_index: None,
+            submission_index: Some(sub_idx),
             timeout: Some(Duration::from_millis(2000)),
         });
 
@@ -3393,6 +3689,26 @@ pub struct V2RasterSensorJob {
 }
 
 #[derive(Clone)]
+pub struct V2ComputeSensorJob {
+    pub item_index: usize,
+    pub sensor_id: u64,
+    pub kind: SensorKind,
+    pub width: u32,
+    pub height: u32,
+    pub params: V2TraceParams,
+    pub ray_table: Vec<V2RayTableEntry>,
+    pub want_intensity: bool,
+    pub want_return_index: bool,
+    pub want_semantic_id: bool,
+    pub want_seg_rgb: bool,
+    pub thermal_has_clamp: bool,
+    pub thermal_min: f32,
+    pub thermal_max: f32,
+    pub thermal_resolution: f32,
+    pub started_at: Instant,
+}
+
+#[derive(Clone)]
 #[allow(dead_code)]
 pub struct V2PendingRasterBatch {
     pub world_epoch: u64,
@@ -3400,8 +3716,12 @@ pub struct V2PendingRasterBatch {
     pub sim_time: f64,
     pub total_items: usize,
     pub precomputed: Vec<(usize, SensorResultItem)>,
+    pub compute_jobs: Vec<V2ComputeSensorJob>,
+    pub rt_gpu: Arc<Mutex<V2RaytraceGpuState>>,
     pub raster_jobs: Vec<V2RasterSensorJob>,
     pub reply_tx: Sender<Vec<Vec<u8>>>,
+    pub reply_buf_pool: Option<Arc<Mutex<Vec<Vec<u8>>>>>,
+    pub prof: Option<SensorBatchProfSample>,
 }
 
 #[derive(Resource, Clone, Default, ExtractResource)]
@@ -3411,12 +3731,14 @@ pub struct V2ExtractedFrame {
     pub sensor_batch: Option<V2PendingRasterBatch>,
     pub total_viewport_frames: Arc<AtomicU64>,
     pub screenshot_saved: Arc<AtomicBool>,
+    pub last_render_finish: Arc<Mutex<Option<Instant>>>,
 }
 
 /// Deferred sensor batch waiting 1 frame for newly spawned sensor cameras to materialize.
 struct DeferredSensorBatch {
     trig: SensorBatchTrigger,
     reply_tx: Sender<Vec<Vec<u8>>>,
+    rx_at: Instant,
 }
 
 // ============================================================================
@@ -3454,8 +3776,9 @@ pub struct V2ServerState {
     tex_cache: HashMap<(String, bool), Handle<Image>>,
     mesh_uri_cache: HashMap<String, Handle<Mesh>>,
     inline_mesh_cache: HashMap<u64, Handle<Mesh>>,
+    mesh_aabb_cache: HashMap<AssetId<Mesh>, Option<(Vec3, Vec3)>>,
     bvh: V2BvhCache,
-    rt_gpu: V2RaytraceGpuState,
+    rt_gpu: Arc<Mutex<V2RaytraceGpuState>>,
     deferred_sensor_batches: VecDeque<DeferredSensorBatch>,
     consecutive_flush_ticks: u32,
     env_warmup_ticks: u32,
@@ -3463,6 +3786,8 @@ pub struct V2ServerState {
     initial_defaults: Option<InitialRendererDefaults>,
     scene_default_ibl_intensity: Option<f32>,
     next_viewport_tick: Instant,
+    last_sensor_batch_at: Option<Instant>,
+    last_render_finish: Arc<Mutex<Option<Instant>>>,
     last_gc_check: Instant,
     total_viewport_frames: Arc<AtomicU64>,
     screenshot_saved: Arc<AtomicBool>,
@@ -3498,8 +3823,9 @@ impl V2ServerState {
             tex_cache: HashMap::new(),
             mesh_uri_cache: HashMap::new(),
             inline_mesh_cache: HashMap::new(),
+            mesh_aabb_cache: HashMap::new(),
             bvh: V2BvhCache::default(),
-            rt_gpu: V2RaytraceGpuState::default(),
+            rt_gpu: Arc::new(Mutex::new(V2RaytraceGpuState::default())),
             deferred_sensor_batches: VecDeque::new(),
             consecutive_flush_ticks: 0,
             env_warmup_ticks: 6,
@@ -3507,6 +3833,8 @@ impl V2ServerState {
             initial_defaults: None,
             scene_default_ibl_intensity: None,
             next_viewport_tick: Instant::now(),
+            last_sensor_batch_at: None,
+            last_render_finish: Arc::new(Mutex::new(None)),
             last_gc_check: Instant::now(),
             total_viewport_frames: Arc::new(AtomicU64::new(0)),
             screenshot_saved: Arc::new(AtomicBool::new(false)),
@@ -3752,6 +4080,21 @@ impl V2ServerState {
             scale *= ls;
         }
         (pos, rot, scale)
+    }
+
+    /// Compute the Bevy Y-up world matrix corresponding to a Gazebo node (matching
+    /// `world_root` `-FRAC_PI_2` X rotation composed with the node's parent chain).
+    fn compute_world_mat_bevy(&self, ns_prefix: &str, node_id: u64) -> Mat4 {
+        let (pos, rot, scale) = self.compute_world_pose_gz(ns_prefix, node_id);
+        let geom_scale = self
+            .namespaces
+            .get(ns_prefix)
+            .and_then(|ns| ns.nodes.get(&node_id))
+            .map(|r| r.geom_scale)
+            .unwrap_or(Vec3::ONE);
+        let r_gz_to_bevy = Quat::from_rotation_x(-FRAC_PI_2);
+        let gz_mat = Mat4::from_scale_rotation_translation(scale * geom_scale, rot, pos);
+        Mat4::from_quat(r_gz_to_bevy) * gz_mat
     }
 
     fn compute_node_world_aabb_gz(&self, ns_prefix: &str, node_id: u64) -> Option<(Vec3, Vec3)> {
@@ -4016,6 +4359,10 @@ impl V2ServerState {
         self.quality_sync_ver = self.quality_sync_ver.wrapping_add(1);
     }
 
+    /// Apply a `SceneDeltaBatch` to ECS and return `(structural_change, mesh_transform_changed)`.
+    /// `structural_change` is true ONLY when ECS entities were spawned/despawned/reparented
+    /// and need a deferred flush tick; pure transform updates and in-place sensor updates
+    /// apply immediately on the same tick with zero flush overhead.
     #[allow(clippy::too_many_arguments)]
     fn apply_delta_batch(
         &mut self,
@@ -4033,9 +4380,11 @@ impl V2ServerState {
         vis_q: &mut Query<&mut Visibility>,
         meta_q: &mut Query<&mut V2VisualMeta>,
         cam_q: &mut Query<(&mut Camera, &mut Projection, &mut RenderLayers), Without<MainViewportCamera>>,
-    ) {
+    ) -> (bool, bool) {
         self.ensure_unit_meshes(meshes);
         self.touch_client(batch.client_id);
+        let mut structural_change = false;
+        let mut mesh_transform_changed = false;
 
         if let Some(cs) = self.clients.get_mut(&batch.client_id) {
             if batch.seq > 0 {
@@ -4098,6 +4447,7 @@ impl V2ServerState {
                 self.world_latest_seq = batch.seq;
             }
             sync.geometry_version = sync.geometry_version.wrapping_add(1);
+            structural_change = true;
         }
 
         self.namespaces
@@ -4126,6 +4476,7 @@ impl V2ServerState {
                         e.despawn();
                     }
                     sync.geometry_version = sync.geometry_version.wrapping_add(1);
+                    structural_change = true;
                 }
             }
         }
@@ -4136,6 +4487,7 @@ impl V2ServerState {
                         if let Ok(mut e) = commands.get_entity(ent) {
                             e.despawn();
                         }
+                        structural_change = true;
                     }
                 }
             }
@@ -4148,13 +4500,21 @@ impl V2ServerState {
                             e.despawn();
                         }
                         quality.dirty = true;
+                        structural_change = true;
                     }
                 }
             }
         }
         for &nid in &batch.destroy_nodes {
-            self.destroy_node(&ns_prefix, nid, commands);
-            sync.geometry_version = sync.geometry_version.wrapping_add(1);
+            if self
+                .namespaces
+                .get(&ns_prefix)
+                .is_some_and(|ns| ns.nodes.contains_key(&nid))
+            {
+                self.destroy_node(&ns_prefix, nid, commands);
+                sync.geometry_version = sync.geometry_version.wrapping_add(1);
+                structural_change = true;
+            }
         }
         for &mid in &batch.destroy_materials {
             if let Some(ns) = self.namespaces.get_mut(&ns_prefix) {
@@ -4188,6 +4548,8 @@ impl V2ServerState {
         };
         if batch.nodes.iter().any(&allow_node) {
             sync.geometry_version = sync.geometry_version.wrapping_add(1);
+            VISUAL_FLAGS_EPOCH.fetch_add(1, Ordering::Release);
+            structural_change = true;
         }
         for node in batch.nodes.iter().filter(|n| allow_node(n)) {
             self.upsert_node(
@@ -4213,12 +4575,9 @@ impl V2ServerState {
             }
         }
 
-        // 4. Transforms
-        if !batch.transforms.is_empty() {
-            sync.geometry_version = sync.geometry_version.wrapping_add(1);
-        }
+        // 4. Transforms (only bump geometry_version when a mesh node actually changed!)
         for tf in &batch.transforms {
-            self.apply_transform(
+            let (mesh_changed, reparented) = self.apply_transform(
                 &ns_prefix,
                 tf,
                 world_root,
@@ -4226,10 +4585,20 @@ impl V2ServerState {
                 transform_q,
                 meta_q,
             );
+            if mesh_changed {
+                mesh_transform_changed = true;
+                sync.geometry_version = sync.geometry_version.wrapping_add(1);
+            }
+            if reparented {
+                structural_change = true;
+            }
         }
 
         // 5. Lights (never duplicate world lights from a demoted early standalone GUI)
         if !is_demoted_world_client {
+            if !batch.lights.is_empty() {
+                structural_change = true;
+            }
             for light in &batch.lights {
                 self.upsert_light(&ns_prefix, light, world_root, commands, quality);
             }
@@ -4237,7 +4606,7 @@ impl V2ServerState {
 
         // 6. Sensors (also syncs viewport camera poses sent via RemoteCamera::SyncViewportCamera!)
         for sensor in &batch.sensors {
-            self.upsert_sensor(
+            if self.upsert_sensor(
                 &ns_prefix,
                 batch.client_id,
                 sensor,
@@ -4246,12 +4615,15 @@ impl V2ServerState {
                 quality,
                 transform_q,
                 cam_q,
-            );
+            ) {
+                structural_change = true;
+            }
         }
 
         // 7. Dynamic geometries
         if !batch.dynamic_geoms.is_empty() {
             sync.geometry_version = sync.geometry_version.wrapping_add(1);
+            structural_change = true;
         }
         for dg in &batch.dynamic_geoms {
             self.upsert_dynamic_geom(
@@ -4275,7 +4647,10 @@ impl V2ServerState {
                 meta_q,
             );
             sync.geometry_version = sync.geometry_version.wrapping_add(1);
+            VISUAL_FLAGS_EPOCH.fetch_add(1, Ordering::Release);
         }
+
+        (structural_change, mesh_transform_changed)
     }
 
     fn destroy_node(&mut self, ns_prefix: &str, node_id: u64, commands: &mut Commands) {
@@ -4733,6 +5108,9 @@ impl V2ServerState {
         }
     }
 
+    /// Apply a `TransformUpdate` and return `(mesh_changed, reparented)`.
+    /// Skips no-op updates and avoids bumping `geometry_version` for non-mesh nodes
+    /// (lights, sensors, viewports) so static-scene TLAS caches remain hot.
     fn apply_transform(
         &mut self,
         ns_prefix: &str,
@@ -4741,7 +5119,7 @@ impl V2ServerState {
         commands: &mut Commands,
         transform_q: &mut Query<&mut Transform, Without<MainViewportCamera>>,
         meta_q: &mut Query<&mut V2VisualMeta>,
-    ) {
+    ) -> (bool, bool) {
         let (lp, lr) = pose3d_to_gz_pos_rot(&t.local_pose);
         let lin_v = Vec3::new(t.linear_velocity.x, t.linear_velocity.y, t.linear_velocity.z);
         let ang_v = Vec3::new(t.angular_velocity.x, t.angular_velocity.y, t.angular_velocity.z);
@@ -4751,29 +5129,43 @@ impl V2ServerState {
             .get_mut(ns_prefix)
             .and_then(|ns| ns.nodes.get_mut(&t.node_id))
             .map(|rec| {
+                let did_reparent = t.reparent && rec.spec.parent_id != t.parent_id;
+                let pose_changed = !pose3d_approx_eq(&rec.spec.local_pose, &t.local_pose)
+                    || !vec3d_approx_eq(&rec.spec.local_scale, &t.local_scale);
+                let vel_changed = (rec.lin_vel_gz - lin_v).length_squared() > 1e-10
+                    || (rec.ang_vel_gz - ang_v).length_squared() > 1e-10;
+                if !did_reparent && !pose_changed && !vel_changed {
+                    return None;
+                }
                 rec.spec.local_pose = t.local_pose;
                 rec.spec.local_scale = t.local_scale;
                 rec.lin_vel_gz = lin_v;
                 rec.ang_vel_gz = ang_v;
-                if t.reparent {
+                if did_reparent {
                     rec.spec.parent_id = t.parent_id;
                 }
-                (rec.entity, rec.mesh_child, rec.geom_scale)
+                Some((rec.entity, rec.mesh_child, rec.geom_scale, did_reparent))
             });
 
-        if let Some((ent, mesh_child, geom_scale)) = node_target {
-            if t.reparent {
+        if let Some(opt) = node_target {
+            let Some((ent, mesh_child, geom_scale, did_reparent)) = opt else {
+                return (false, false);
+            };
+            if did_reparent {
                 let new_parent = self.resolve_parent_entity(ns_prefix, t.parent_id, world_root);
                 commands.entity(ent).insert(ChildOf(new_parent));
             }
+            let new_scale = Vec3::new(
+                t.local_scale.x as f32 * geom_scale.x,
+                t.local_scale.y as f32 * geom_scale.y,
+                t.local_scale.z as f32 * geom_scale.z,
+            );
             if let Ok(mut tf) = transform_q.get_mut(ent) {
-                tf.translation = lp;
-                tf.rotation = lr;
-                tf.scale = Vec3::new(
-                    t.local_scale.x as f32 * geom_scale.x,
-                    t.local_scale.y as f32 * geom_scale.y,
-                    t.local_scale.z as f32 * geom_scale.z,
-                );
+                if tf.translation != lp || tf.rotation != lr || tf.scale != new_scale {
+                    tf.translation = lp;
+                    tf.rotation = lr;
+                    tf.scale = new_scale;
+                }
             }
             let lin_b = gz_to_bevy_dir(lin_v);
             let ang_b = gz_to_bevy_dir(ang_v);
@@ -4787,7 +5179,7 @@ impl V2ServerState {
                     m.ang_vel_bevy = ang_b;
                 }
             }
-            return;
+            return (true, did_reparent);
         }
 
         // Check lights
@@ -4796,21 +5188,25 @@ impl V2ServerState {
             .get_mut(ns_prefix)
             .and_then(|ns| ns.lights.get_mut(&t.node_id))
             .map(|rec| {
+                let did_reparent = t.reparent && rec.spec.parent_id != t.parent_id;
                 rec.spec.local_pose = t.local_pose;
-                if t.reparent {
+                if did_reparent {
                     rec.spec.parent_id = t.parent_id;
                 }
-                (rec.entity, rec.spec.direction, rec.spec.kind)
+                (rec.entity, rec.spec.direction, rec.spec.kind, did_reparent)
             });
-        if let Some((ent, dir, kind)) = light_target {
-            if t.reparent {
+        if let Some((ent, dir, kind, did_reparent)) = light_target {
+            if did_reparent {
                 let new_parent = self.resolve_parent_entity(ns_prefix, t.parent_id, world_root);
                 commands.entity(ent).insert(ChildOf(new_parent));
             }
+            let new_tf = Self::compute_light_local_transform(&t.local_pose, dir, kind);
             if let Ok(mut tf) = transform_q.get_mut(ent) {
-                *tf = Self::compute_light_local_transform(&t.local_pose, dir, kind);
+                if *tf != new_tf {
+                    *tf = new_tf;
+                }
             }
-            return;
+            return (false, did_reparent);
         }
 
         // Check sensors
@@ -4834,8 +5230,11 @@ impl V2ServerState {
                     qz: wr.z as f64,
                     qw: wr.w as f64,
                 };
+                let new_tf = gz_pose_to_bevy_camera_transform(&pose);
                 if let Ok(mut tf) = transform_q.get_mut(ce) {
-                    *tf = gz_pose_to_bevy_camera_transform(&pose);
+                    if *tf != new_tf {
+                        *tf = new_tf;
+                    }
                 }
             }
         }
@@ -4844,11 +5243,15 @@ impl V2ServerState {
         for vp in self.viewports.values_mut() {
             if vp.namespace_prefix == ns_prefix && vp.camera_id == t.node_id {
                 vp.config.camera_pose = t.local_pose;
+                let new_tf = gz_pose_to_bevy_camera_transform(&t.local_pose);
                 if let Ok(mut tf) = transform_q.get_mut(vp.cam_entity) {
-                    *tf = gz_pose_to_bevy_camera_transform(&t.local_pose);
+                    if *tf != new_tf {
+                        *tf = new_tf;
+                    }
                 }
             }
         }
+        (false, false)
     }
 
     fn compute_light_local_transform(pose: &Pose3d, direction: Vec3f, kind: LightKind) -> Transform {
@@ -5053,6 +5456,8 @@ impl V2ServerState {
         quality.dirty = true;
     }
 
+    /// Upsert a sensor and return true ONLY when a new ECS camera entity was spawned
+    /// or an old one despawned (in-place updates never require a structural flush tick).
     #[allow(clippy::too_many_arguments)]
     fn upsert_sensor(
         &mut self,
@@ -5064,9 +5469,9 @@ impl V2ServerState {
         quality: &QualityState,
         transform_q: &mut Query<&mut Transform, Without<MainViewportCamera>>,
         cam_q: &mut Query<(&mut Camera, &mut Projection, &mut RenderLayers), Without<MainViewportCamera>>,
-    ) {
+    ) -> bool {
         if s.sensor_id == 0 {
-            return;
+            return false;
         }
 
         // If this matches an active viewport camera (e.g. RemoteCamera::SyncViewportCamera!),
@@ -5175,13 +5580,16 @@ impl V2ServerState {
                     qz: wr.z as f64,
                     qw: wr.w as f64,
                 };
+                let new_tf = gz_pose_to_bevy_camera_transform(&pose);
                 if let Ok(mut tf) = transform_q.get_mut(cam_ent) {
-                    *tf = gz_pose_to_bevy_camera_transform(&pose);
+                    if *tf != new_tf {
+                        *tf = new_tf;
+                    }
                 }
                 if let Ok((_, mut proj, mut layers)) = cam_q.get_mut(cam_ent) {
                     let near = if s.near_clip > 0.0 { s.near_clip } else { 0.05 };
                     let far = if s.far_clip > near { s.far_clip } else { 100.0 };
-                    *proj = make_camera_projection(
+                    let new_proj = make_camera_projection(
                         s.width.max(1),
                         s.height.max(1),
                         s.hfov,
@@ -5189,19 +5597,27 @@ impl V2ServerState {
                         far,
                         s.is_orthographic,
                     );
-                    *layers = visibility_mask_to_render_layers(s.visibility_mask);
+                    if proj.get_clip_from_view() != new_proj.get_clip_from_view() {
+                        *proj = new_proj;
+                    }
+                    let new_layers = visibility_mask_to_render_layers(s.visibility_mask);
+                    if *layers != new_layers {
+                        *layers = new_layers;
+                    }
                 }
             }
-            return;
+            return false;
         }
 
         // Remove old sensor if present
+        let mut structural = false;
         if let Some(ns) = self.namespaces.get_mut(ns_prefix) {
             if let Some(old) = ns.sensors.remove(&s.sensor_id) {
                 if let Some(ce) = old.cam_entity {
                     if let Ok(mut e) = commands.get_entity(ce) {
                         e.despawn();
                     }
+                    structural = true;
                 }
             }
         }
@@ -5278,6 +5694,7 @@ impl V2ServerState {
             apply_v2_camera_quality(&mut ec, quality, None, false, None, None);
             cam_entity = Some(ec.id());
             color_image = Some(color_h);
+            structural = true;
         }
 
         if let Some(ns) = self.namespaces.get_mut(ns_prefix) {
@@ -5293,6 +5710,7 @@ impl V2ServerState {
                 },
             );
         }
+        structural
     }
 
     fn upsert_dynamic_geom(
@@ -5791,7 +6209,48 @@ impl V2ServerState {
             .collect()
     }
 
-    fn handle_scene_meta(&mut self, data: &[u8]) -> Vec<u8> {
+    fn mesh_local_aabb(
+        &mut self,
+        mesh_id: AssetId<Mesh>,
+        meshes: &Assets<Mesh>,
+    ) -> Option<(Vec3, Vec3)> {
+        if let Some(&cached) = self.mesh_aabb_cache.get(&mesh_id) {
+            return cached;
+        }
+        let mesh = meshes.get(mesh_id)?;
+        let bounds = match mesh.attribute(Mesh::ATTRIBUTE_POSITION) {
+            Some(VertexAttributeValues::Float32x3(pts)) if !pts.is_empty() => {
+                let mut mn = Vec3::splat(f32::INFINITY);
+                let mut mx = Vec3::splat(f32::NEG_INFINITY);
+                for p in pts {
+                    let v = Vec3::new(p[0], p[1], p[2]);
+                    mn = mn.min(v);
+                    mx = mx.max(v);
+                }
+                if mn.is_finite() && mx.is_finite() {
+                    Some((mn, mx))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        self.mesh_aabb_cache.insert(mesh_id, bounds);
+        bounds
+    }
+
+    fn handle_scene_meta(
+        &mut self,
+        data: &[u8],
+        meshes: &Assets<Mesh>,
+        mesh_inst_q: &Query<(
+            &GlobalTransform,
+            &Mesh3d,
+            Option<&V2VisualMeta>,
+            Option<&InheritedVisibility>,
+        )>,
+        bvh_deltas: &HashMap<(String, u64), Mat4>,
+    ) -> Vec<u8> {
         if let Some(req) = decode_scene_meta_request(data) {
             self.touch_client(req.client_id);
         }
@@ -5807,6 +6266,166 @@ impl V2ServerState {
             .get("world")
             .map(|w| w.nodes.keys().copied().collect())
             .unwrap_or_default();
+
+        // Precompute Gazebo world poses and parent links for all world nodes
+        let mut world_poses: HashMap<u64, (Vec3, Quat, Vec3)> =
+            HashMap::with_capacity(node_ids.len());
+        let mut parent_map: HashMap<u64, u64> = HashMap::with_capacity(node_ids.len());
+        for &nid in &node_ids {
+            let wp = self.compute_world_pose_gz("world", nid);
+            world_poses.insert(nid, wp);
+            if let Some(rec) = self
+                .namespaces
+                .get("world")
+                .and_then(|w| w.nodes.get(&nid))
+            {
+                parent_map.insert(nid, rec.spec.parent_id);
+            }
+        }
+
+        let mut world_aabbs: HashMap<u64, (Vec3, Vec3)> = HashMap::with_capacity(node_ids.len());
+        let mut local_aabbs: HashMap<u64, (Vec3, Vec3)> = HashMap::with_capacity(node_ids.len());
+        let mut ecs_covered: HashSet<u64> = HashSet::new();
+
+        let merge_corners_up_chain = |start_nid: u64,
+                                      corners_gz: &[Vec3; 8],
+                                      world_poses: &HashMap<u64, (Vec3, Quat, Vec3)>,
+                                      parent_map: &HashMap<u64, u64>,
+                                      world_aabbs: &mut HashMap<u64, (Vec3, Vec3)>,
+                                      local_aabbs: &mut HashMap<u64, (Vec3, Vec3)>| {
+            let mut cur = start_nid;
+            let mut guard = 0;
+            while cur != 0 && guard < 64 {
+                guard += 1;
+                if let Some(&(cpos, crot, _)) = world_poses.get(&cur) {
+                    let inv_rot = crot.inverse();
+                    let w_ent = world_aabbs
+                        .entry(cur)
+                        .or_insert((Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)));
+                    let l_ent = local_aabbs
+                        .entry(cur)
+                        .or_insert((Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)));
+                    for &p_gz in corners_gz {
+                        w_ent.0 = w_ent.0.min(p_gz);
+                        w_ent.1 = w_ent.1.max(p_gz);
+                        // Unscaled local frame of `cur` (matches Ogre2Visual::LocalBoundingBox
+                        // and SelectEntities WireBox which uses SetInheritScale(false))
+                        let p_loc = inv_rot * (p_gz - cpos);
+                        l_ent.0 = l_ent.0.min(p_loc);
+                        l_ent.1 = l_ent.1.max(p_loc);
+                    }
+                }
+                cur = parent_map.get(&cur).copied().unwrap_or(0);
+            }
+        };
+
+        // Pass 1: Use actual loaded Bevy ECS Mesh3d vertex AABBs (handles glTF, OBJ, STL,
+        // DAE, primitives, inline meshes with exact transforms) and aggregate up parent chains!
+        let r_bevy_to_gz = Quat::from_rotation_x(FRAC_PI_2);
+        let ecs_meshes: Vec<(u64, AssetId<Mesh>, Mat4)> = mesh_inst_q
+            .iter()
+            .filter_map(|(gtf, mesh3d, meta_opt, _)| {
+                let meta = meta_opt?;
+                if meta.namespace != "world" {
+                    return None;
+                }
+                let mut wm = gtf.to_matrix();
+                if !bvh_deltas.is_empty() {
+                    if let Some(delta) = bvh_deltas.get(&(meta.namespace.clone(), meta.node_id)) {
+                        wm = *delta * wm;
+                    }
+                }
+                Some((meta.node_id, mesh3d.0.id(), wm))
+            })
+            .collect();
+
+        for (nid, mesh_id, wm_bevy) in ecs_meshes {
+            let Some((mn, mx)) = self.mesh_local_aabb(mesh_id, meshes) else {
+                continue;
+            };
+            ecs_covered.insert(nid);
+            let corners_gz = [
+                r_bevy_to_gz * wm_bevy.transform_point3(Vec3::new(mn.x, mn.y, mn.z)),
+                r_bevy_to_gz * wm_bevy.transform_point3(Vec3::new(mx.x, mn.y, mn.z)),
+                r_bevy_to_gz * wm_bevy.transform_point3(Vec3::new(mn.x, mx.y, mn.z)),
+                r_bevy_to_gz * wm_bevy.transform_point3(Vec3::new(mx.x, mx.y, mn.z)),
+                r_bevy_to_gz * wm_bevy.transform_point3(Vec3::new(mn.x, mn.y, mx.z)),
+                r_bevy_to_gz * wm_bevy.transform_point3(Vec3::new(mx.x, mn.y, mx.z)),
+                r_bevy_to_gz * wm_bevy.transform_point3(Vec3::new(mn.x, mx.y, mx.z)),
+                r_bevy_to_gz * wm_bevy.transform_point3(Vec3::new(mx.x, mx.y, mx.z)),
+            ];
+            merge_corners_up_chain(
+                nid,
+                &corners_gz,
+                &world_poses,
+                &parent_map,
+                &mut world_aabbs,
+                &mut local_aabbs,
+            );
+        }
+
+        // Pass 2: Analytical fallback for primitives & inline meshes whose Mesh3d hasn't
+        // propagated through PostUpdate yet. Intentionally does NOT fabricate [-0.5..+0.5]
+        // for unloaded async MeshUri (glTF) assets so RenderUtil cleanly re-syncs once loaded!
+        for &nid in &node_ids {
+            if ecs_covered.contains(&nid) {
+                continue;
+            }
+            let Some(rec) = self
+                .namespaces
+                .get("world")
+                .and_then(|w| w.nodes.get(&nid))
+            else {
+                continue;
+            };
+            let local_b = primitive_local_bounds_gz(rec.spec.geom_kind, rec.spec.geom_params)
+                .or_else(|| {
+                    if rec.spec.has_inline_mesh && !rec.spec.inline_mesh.positions.is_empty() {
+                        let mut mn = Vec3::splat(f32::INFINITY);
+                        let mut mx = Vec3::splat(f32::NEG_INFINITY);
+                        for c in rec.spec.inline_mesh.positions.chunks_exact(3) {
+                            let p = Vec3::new(c[0], c[1], c[2]);
+                            mn = mn.min(p);
+                            mx = mx.max(p);
+                        }
+                        if mn.is_finite() && mx.is_finite() {
+                            Some((mn, mx))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                });
+            let Some((lmn, lmx)) = local_b else {
+                continue;
+            };
+            let Some(&(pos, rot, scale)) = world_poses.get(&nid) else {
+                continue;
+            };
+            let eff_scale = scale * rec.geom_scale;
+            let mn = lmn * eff_scale;
+            let mx = lmx * eff_scale;
+            let corners_gz = [
+                pos + rot * Vec3::new(mn.x, mn.y, mn.z),
+                pos + rot * Vec3::new(mx.x, mn.y, mn.z),
+                pos + rot * Vec3::new(mn.x, mx.y, mn.z),
+                pos + rot * Vec3::new(mx.x, mx.y, mn.z),
+                pos + rot * Vec3::new(mn.x, mn.y, mx.z),
+                pos + rot * Vec3::new(mx.x, mn.y, mx.z),
+                pos + rot * Vec3::new(mn.x, mx.y, mx.z),
+                pos + rot * Vec3::new(mx.x, mx.y, mx.z),
+            ];
+            merge_corners_up_chain(
+                nid,
+                &corners_gz,
+                &world_poses,
+                &parent_map,
+                &mut world_aabbs,
+                &mut local_aabbs,
+            );
+        }
+
         for nid in node_ids {
             let Some(rec) = self
                 .namespaces
@@ -5815,10 +6434,27 @@ impl V2ServerState {
             else {
                 continue;
             };
-            let (wp, wr, _) = self.compute_world_pose_gz("world", nid);
-            let (aabb_min, aabb_max) = self
-                .compute_node_world_aabb_gz("world", nid)
+            let (wp, wr, _) = world_poses.get(&nid).copied().unwrap_or((Vec3::ZERO, Quat::IDENTITY, Vec3::ONE));
+            let (aabb_min, aabb_max) = world_aabbs
+                .get(&nid)
+                .copied()
                 .unwrap_or((Vec3::ZERO, Vec3::ZERO));
+            let (has_local_aabb, local_aabb_min, local_aabb_max) = match local_aabbs.get(&nid) {
+                Some(&(lmn, lmx)) if lmn.is_finite() && lmx.is_finite() => (
+                    true,
+                    Vec3d {
+                        x: lmn.x as f64,
+                        y: lmn.y as f64,
+                        z: lmn.z as f64,
+                    },
+                    Vec3d {
+                        x: lmx.x as f64,
+                        y: lmx.y as f64,
+                        z: lmx.z as f64,
+                    },
+                ),
+                _ => (false, Vec3d::default(), Vec3d::default()),
+            };
             rep.entries.push(SceneMetaEntry {
                 entity_id: rec.spec.entity_id,
                 visual_id: rec.spec.node_id,
@@ -5845,6 +6481,9 @@ impl V2ServerState {
                 },
                 is_visual: rec.spec.is_visual,
                 is_light: false,
+                has_local_aabb,
+                local_aabb_min,
+                local_aabb_max,
             });
         }
 
@@ -5875,6 +6514,9 @@ impl V2ServerState {
                     aabb_max: Vec3d::default(),
                     is_visual: false,
                     is_light: true,
+                    has_local_aabb: false,
+                    local_aabb_min: Vec3d::default(),
+                    local_aabb_max: Vec3d::default(),
                 });
             }
         }
@@ -6514,25 +7156,19 @@ impl V2ServerState {
         encode_renderer_settings_reply(&rep)
     }
 
-    fn execute_compute_sensor(
-        &mut self,
+    fn prepare_compute_sensor_job(
+        &self,
+        item_index: usize,
         spec: &SensorUpsert,
         trig: &SensorTriggerItem,
-        gpu_handles: &V2SharedGpuHandles,
-    ) -> SensorResultItem {
-        let t0 = Instant::now();
+    ) -> Option<V2ComputeSensorJob> {
         let out_mask = if trig.output_mask != 0 {
             trig.output_mask
         } else {
             spec.output_mask
         };
         let (origin, bx, by, bz) = gz_pose_to_bevy_basis(&trig.world_pose);
-
-        let mut res = SensorResultItem {
-            sensor_id: spec.sensor_id,
-            kind: spec.kind,
-            ..Default::default()
-        };
+        let started_at = Instant::now();
 
         match spec.kind {
             SensorKind::GpuRays => {
@@ -6662,33 +7298,25 @@ impl V2ServerState {
                         (p, Vec::new(), hc, vc)
                     };
 
-                let hits = if let Some((dev, queue)) = gpu_handles.0.get() {
-                    self.rt_gpu
-                        .execute_raytrace(dev, queue, &self.bvh, &params, &rt_entries)
-                } else {
-                    self.bvh.trace_rays_cpu(&params, &rt_entries)
-                };
-
-                res.width = out_w;
-                res.height = out_h;
-                res.pixel_format = PF_FLOAT32_RGB;
-                res.depth_data = hits.iter().map(|h| h.distance).collect();
-                res.output_mask |= SENSOR_OUT_DEPTH;
-
-                if out_mask == 0 || (out_mask & SENSOR_OUT_INTENSITY) != 0 {
-                    res.intensity_data = hits.iter().map(|h| h.aux).collect();
-                    res.output_mask |= SENSOR_OUT_INTENSITY;
-                }
-                if (out_mask & SENSOR_OUT_RETURN_INDEX) != 0
-                    || (spec.has_ray_table && spec.ray_table.max_returns > 1)
-                {
-                    res.return_index_data = hits.iter().map(|h| h.return_index as u8).collect();
-                    res.output_mask |= SENSOR_OUT_RETURN_INDEX;
-                }
-                if (out_mask & SENSOR_OUT_SEMANTIC_ID) != 0 {
-                    res.semantic_id_data = hits.iter().map(|h| h.semantic_id).collect();
-                    res.output_mask |= SENSOR_OUT_SEMANTIC_ID;
-                }
+                Some(V2ComputeSensorJob {
+                    item_index,
+                    sensor_id: spec.sensor_id,
+                    kind: spec.kind,
+                    width: out_w,
+                    height: out_h,
+                    params,
+                    ray_table: rt_entries,
+                    want_intensity: out_mask == 0 || (out_mask & SENSOR_OUT_INTENSITY) != 0,
+                    want_return_index: (out_mask & SENSOR_OUT_RETURN_INDEX) != 0
+                        || (spec.has_ray_table && spec.ray_table.max_returns > 1),
+                    want_semantic_id: (out_mask & SENSOR_OUT_SEMANTIC_ID) != 0,
+                    want_seg_rgb: false,
+                    thermal_has_clamp: false,
+                    thermal_min: 0.0,
+                    thermal_max: 0.0,
+                    thermal_resolution: 0.01,
+                    started_at,
+                })
             }
             SensorKind::ThermalCamera => {
                 let w = if trig.width > 0 { trig.width } else { spec.width }.max(1);
@@ -6717,7 +7345,6 @@ impl V2ServerState {
                 } else {
                     0.01
                 };
-
                 let params = V2TraceParams {
                     origin: origin.to_array(),
                     range_min: near_c,
@@ -6740,29 +7367,25 @@ impl V2ServerState {
                     ambient_temp: amb_t,
                     seg_type: 0,
                 };
-                let hits = if let Some((dev, queue)) = gpu_handles.0.get() {
-                    self.rt_gpu
-                        .execute_raytrace(dev, queue, &self.bvh, &params, &[])
-                } else {
-                    self.bvh.trace_rays_cpu(&params, &[])
-                };
-
-                let has_clamp =
-                    spec.thermal_max_temp > spec.thermal_min_temp && spec.thermal_max_temp > 0.0;
-                res.width = w;
-                res.height = h;
-                res.pixel_format = PF_L16;
-                res.thermal_data = hits
-                    .iter()
-                    .map(|hit| {
-                        let mut temp = hit.aux;
-                        if has_clamp {
-                            temp = temp.clamp(spec.thermal_min_temp, spec.thermal_max_temp);
-                        }
-                        (temp / resolution).round().clamp(0.0, 65535.0) as u16
-                    })
-                    .collect();
-                res.output_mask = SENSOR_OUT_THERMAL;
+                Some(V2ComputeSensorJob {
+                    item_index,
+                    sensor_id: spec.sensor_id,
+                    kind: spec.kind,
+                    width: w,
+                    height: h,
+                    params,
+                    ray_table: Vec::new(),
+                    want_intensity: false,
+                    want_return_index: false,
+                    want_semantic_id: false,
+                    want_seg_rgb: false,
+                    thermal_has_clamp: spec.thermal_max_temp > spec.thermal_min_temp
+                        && spec.thermal_max_temp > 0.0,
+                    thermal_min: spec.thermal_min_temp,
+                    thermal_max: spec.thermal_max_temp,
+                    thermal_resolution: resolution,
+                    started_at,
+                })
             }
             SensorKind::SegmentationCamera => {
                 let w = if trig.width > 0 { trig.width } else { spec.width }.max(1);
@@ -6781,7 +7404,6 @@ impl V2ServerState {
                 } else {
                     200.0
                 };
-
                 let params = V2TraceParams {
                     origin: origin.to_array(),
                     range_min: near_c,
@@ -6804,38 +7426,107 @@ impl V2ServerState {
                     ambient_temp: 0.0,
                     seg_type: spec.segmentation_type as u32,
                 };
-                let hits = if let Some((dev, queue)) = gpu_handles.0.get() {
-                    self.rt_gpu
-                        .execute_raytrace(dev, queue, &self.bvh, &params, &[])
-                } else {
-                    self.bvh.trace_rays_cpu(&params, &[])
-                };
-
-                res.width = w;
-                res.height = h;
-                res.pixel_format = PF_R8G8B8;
-                let want_sem = out_mask == 0 || (out_mask & SENSOR_OUT_SEMANTIC_ID) != 0;
-                let want_rgb = (out_mask & SENSOR_OUT_RGB) != 0;
-                if want_sem {
-                    res.semantic_id_data = hits.iter().map(|h| h.semantic_id).collect();
-                    res.output_mask |= SENSOR_OUT_SEMANTIC_ID;
-                }
-                if want_rgb {
-                    let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
-                    for hit in &hits {
-                        let c = deterministic_seg_color(hit.semantic_id);
-                        rgb.extend_from_slice(&c);
-                    }
-                    res.rgb_data = rgb;
-                    res.output_mask |= SENSOR_OUT_RGB;
-                }
+                Some(V2ComputeSensorJob {
+                    item_index,
+                    sensor_id: spec.sensor_id,
+                    kind: spec.kind,
+                    width: w,
+                    height: h,
+                    params,
+                    ray_table: Vec::new(),
+                    want_intensity: false,
+                    want_return_index: false,
+                    want_semantic_id: out_mask == 0 || (out_mask & SENSOR_OUT_SEMANTIC_ID) != 0,
+                    want_seg_rgb: (out_mask & SENSOR_OUT_RGB) != 0,
+                    thermal_has_clamp: false,
+                    thermal_min: 0.0,
+                    thermal_max: 0.0,
+                    thermal_resolution: 0.01,
+                    started_at,
+                })
             }
-            _ => {}
+            _ => None,
         }
-
-        res.render_ms = t0.elapsed().as_secs_f32() * 1000.0;
-        res
     }
+
+    fn execute_compute_job(
+        &mut self,
+        job: &V2ComputeSensorJob,
+        gpu_handles: &V2SharedGpuHandles,
+    ) -> SensorResultItem {
+        let hits = if let Some((dev, queue)) = gpu_handles.0.get() {
+            if let Ok(mut rt) = self.rt_gpu.lock() {
+                rt.execute_raytrace(dev, queue, &self.bvh, &job.params, &job.ray_table)
+            } else {
+                self.bvh.trace_rays_cpu(&job.params, &job.ray_table)
+            }
+        } else {
+            self.bvh.trace_rays_cpu(&job.params, &job.ray_table)
+        };
+        hits_to_sensor_result_item(job, &hits)
+    }
+}
+
+fn hits_to_sensor_result_item(job: &V2ComputeSensorJob, hits: &[V2RayHitOut]) -> SensorResultItem {
+    let mut res = SensorResultItem {
+        sensor_id: job.sensor_id,
+        kind: job.kind,
+        width: job.width,
+        height: job.height,
+        ..Default::default()
+    };
+    match job.kind {
+        SensorKind::GpuRays => {
+            res.pixel_format = PF_FLOAT32_RGB;
+            res.depth_data = hits.iter().map(|h| h.distance).collect();
+            res.output_mask |= SENSOR_OUT_DEPTH;
+            if job.want_intensity {
+                res.intensity_data = hits.iter().map(|h| h.aux).collect();
+                res.output_mask |= SENSOR_OUT_INTENSITY;
+            }
+            if job.want_return_index {
+                res.return_index_data = hits.iter().map(|h| h.return_index as u8).collect();
+                res.output_mask |= SENSOR_OUT_RETURN_INDEX;
+            }
+            if job.want_semantic_id {
+                res.semantic_id_data = hits.iter().map(|h| h.semantic_id).collect();
+                res.output_mask |= SENSOR_OUT_SEMANTIC_ID;
+            }
+        }
+        SensorKind::ThermalCamera => {
+            res.pixel_format = PF_L16;
+            res.thermal_data = hits
+                .iter()
+                .map(|hit| {
+                    let mut temp = hit.aux;
+                    if job.thermal_has_clamp {
+                        temp = temp.clamp(job.thermal_min, job.thermal_max);
+                    }
+                    (temp / job.thermal_resolution).round().clamp(0.0, 65535.0) as u16
+                })
+                .collect();
+            res.output_mask = SENSOR_OUT_THERMAL;
+        }
+        SensorKind::SegmentationCamera => {
+            res.pixel_format = PF_R8G8B8;
+            if job.want_semantic_id {
+                res.semantic_id_data = hits.iter().map(|h| h.semantic_id).collect();
+                res.output_mask |= SENSOR_OUT_SEMANTIC_ID;
+            }
+            if job.want_seg_rgb {
+                let mut rgb = Vec::with_capacity((job.width as usize) * (job.height as usize) * 3);
+                for hit in hits {
+                    let c = deterministic_seg_color(hit.semantic_id);
+                    rgb.extend_from_slice(&c);
+                }
+                res.rgb_data = rgb;
+                res.output_mask |= SENSOR_OUT_RGB;
+            }
+        }
+        _ => {}
+    }
+    res.render_ms = job.started_at.elapsed().as_secs_f32() * 1000.0;
+    res
 }
 
 // ============================================================================
@@ -7108,9 +7799,11 @@ pub(crate) fn sync_v2_visual_overrides_system(
             Without<MainViewportCamera>,
         ),
     >,
+    mut last_flags_epoch: Local<u64>,
 ) {
     // Strip AtmosphereEnvironmentMapLight from the inactive v2 anchor camera so Bevy 0.20's
     // atmosphere probe pass cannot unwrap on an empty AtmosphereTransforms buffer during idle ticks.
+    let prof_sync_t0 = if sensor_prof_enabled() { Some(Instant::now()) } else { None };
     for ent in &inactive_atmo_q {
         commands
             .entity(ent)
@@ -7211,24 +7904,37 @@ pub(crate) fn sync_v2_visual_overrides_system(
         }
     }
 
+    let cur_flags_epoch = VISUAL_FLAGS_EPOCH.load(Ordering::Acquire);
+    let flags_dirty = *last_flags_epoch != cur_flags_epoch;
+    *last_flags_epoch = cur_flags_epoch;
+
     for (ent, mat_comp, own_meta, mut ov_state) in &mut mesh_q {
+        // Fast path: when mesh already has own_meta + applied override state and
+        // no VisualFlagsUpdate/NodeUpsert occurred since last tick, skip ancestor walk & String clones.
+        if !flags_dirty {
+            if let (Some(own), Some(ov)) = (own_meta, ov_state.as_ref()) {
+                if ov.applied_flags_version == own.flags_version {
+                    continue;
+                }
+            }
+        }
         // Walk up to find an ancestor V2VisualMeta (for glTF descendant meshes) so
         // dynamic VisualFlagsUpdate on a glTF parent always propagates down to children.
-        let mut ancestor_meta: Option<V2VisualMeta> = None;
+        let mut ancestor_meta: Option<&V2VisualMeta> = None;
         {
             let mut cur = ent;
             for _ in 0..16 {
                 let Ok(p) = parent_q.get(cur) else { break };
                 cur = p.parent();
                 if let Ok(m) = meta_q.get(cur) {
-                    ancestor_meta = Some(m.clone());
+                    ancestor_meta = Some(m);
                     break;
                 }
             }
         }
         let (resolved_meta, need_sync_meta) = match (own_meta, ancestor_meta) {
             (Some(own), Some(anc)) if anc.flags_version > own.flags_version => (Some(anc), true),
-            (Some(own), _) => (Some(own.clone()), false),
+            (Some(own), _) => (Some(own), false),
             (None, Some(anc)) => (Some(anc), true),
             (None, None) => (None, false),
         };
@@ -7328,6 +8034,9 @@ pub(crate) fn sync_v2_visual_overrides_system(
             });
         }
     }
+    if let Some(t0) = prof_sync_t0 {
+        LAST_SYNC_OVERRIDES_US.store(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+    }
 }
 
 /// Wait on Zenoh events or next viewport deadline without spinning CPU.
@@ -7360,16 +8069,36 @@ fn v2_pace_and_wake_system(state: Res<V2ServerState>) {
             return;
         }
         const WAKE_SLACK: Duration = Duration::from_micros(500);
+        // When sensors are actively running and a combined sensor+viewport frame
+        // took longer than `frame_interval` (e.g. Warehouse Ultra ~18 ms > 16.7 ms),
+        // pace the next standalone viewport render from render completion so we don't
+        // spin an immediate back-to-back standalone viewport frame that stalls the
+        // very next 30 Hz SensorBatch (urgent RPCs still wake immediately!).
+        let mut deadline = state.next_viewport_tick;
+        let sensors_active = state
+            .last_sensor_batch_at
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(1));
+        if sensors_active {
+            if let Ok(g) = state.last_render_finish.lock() {
+                if let Some(last_fin) = *g {
+                    if last_fin > deadline {
+                        let interval = Duration::from_secs_f64(
+                            1.0 / state.cfg.target_fps.clamp(1.0, 1000.0),
+                        );
+                        deadline = last_fin + interval;
+                    }
+                }
+            }
+        }
         loop {
             if tr.has_urgent_work() {
                 return;
             }
             let now = Instant::now();
-            if now + WAKE_SLACK >= state.next_viewport_tick {
+            if now + WAKE_SLACK >= deadline {
                 return;
             }
-            let wait = state
-                .next_viewport_tick
+            let wait = deadline
                 .saturating_duration_since(now)
                 .min(Duration::from_millis(50));
             tr.wake.wait_timeout(wait);
@@ -7450,6 +8179,7 @@ pub(crate) fn v2_server_update_system(
     mut clear_color: ResMut<ClearColor>,
     mut quality: ResMut<QualityState>,
     mut gi: ResMut<GiBakeState>,
+    mut vp_enabled: ResMut<ViewportEnabled>,
     gpu_handles: Res<V2SharedGpuHandles>,
     frame_count: Res<FrameCount>,
     mut exit_writer: MessageWriter<AppExit>,
@@ -7566,6 +8296,7 @@ pub(crate) fn v2_server_update_system(
     }
 
     // 2. Drain ALL pending SceneDeltaBatch updates before any RPC or sensor execution
+    let t_deltas = Instant::now();
     let deltas: Vec<SceneDeltaBatch> = state
         .transport
         .as_ref()
@@ -7580,9 +8311,35 @@ pub(crate) fn v2_server_update_system(
         })
         .unwrap_or_default();
 
+    // Snapshot pre-delta Bevy world matrices ONLY when a batch contains a
+    // TransformUpdate referencing an existing mesh/hierarchy node, so compute
+    // sensors & RayPick can apply exact world transforms on the SAME tick with
+    // zero wasted deferred flush ticks!
+    let has_mesh_tf_candidate = deltas.iter().any(|b| {
+        !b.transforms.is_empty()
+            && state.namespaces.values().any(|ns| {
+                b.transforms
+                    .iter()
+                    .any(|t| ns.nodes.contains_key(&t.node_id))
+            })
+    });
+    let old_node_mats: Vec<(String, u64, Mat4)> = if has_mesh_tf_candidate {
+        let mut snap = Vec::new();
+        for (ns_name, ns) in &state.namespaces {
+            for &nid in ns.nodes.keys() {
+                snap.push((ns_name.clone(), nid, state.compute_world_mat_bevy(ns_name, nid)));
+            }
+        }
+        snap
+    } else {
+        Vec::new()
+    };
+
+    let mut any_structural_change = false;
+    let mut any_mesh_transform_changed = false;
     for batch in &deltas {
         let mut meta_q = meta_set.p1();
-        state.apply_delta_batch(
+        let (sc, mc) = state.apply_delta_batch(
             batch,
             world_root,
             &mut commands,
@@ -7598,28 +8355,31 @@ pub(crate) fn v2_server_update_system(
             &mut meta_q,
             &mut cam_q,
         );
+        any_structural_change |= sc;
+        any_mesh_transform_changed |= mc;
     }
 
-    // Only run a deferred flush tick when deltas actually mutated entity structure
-    // (or updated transforms right before a pending RayPick/SensorBatch RPC), or
-    // during cubemap GPU prefilter warmup. Pure TransformUpdate and viewport-camera
-    // sync batches update components in-place before PostUpdate::TransformPropagate
-    // on the same tick.
-    //
-    // CRITICAL: Keep active `V2ViewportCamera`s ACTIVE even during flush ticks
-    // (skipping only SHM publish and sensor cameras) so Bevy never runs a tick
-    // with `cam.is_active == false`, which would both break TAA `FrameCount % 2`
-    // history continuity AND cause `prepare_clusters_for_gpu_clustering` to evict
-    // the view's `ViewClusteringReadbackData` (blinking all local spot/point lights
-    // off for 3 frames while GPU cluster buffers re-grow).
+    let mut tick_bvh_deltas: HashMap<(String, u64), Mat4> = HashMap::new();
+    if any_mesh_transform_changed && !old_node_mats.is_empty() {
+        for (ns_name, nid, old_mat) in old_node_mats {
+            let new_mat = state.compute_world_mat_bevy(&ns_name, nid);
+            if old_mat.abs_diff_eq(new_mat, 1e-6) {
+                continue;
+            }
+            if old_mat.determinant().abs() > 1e-12 {
+                tick_bvh_deltas.insert((ns_name, nid), new_mat * old_mat.inverse());
+            }
+        }
+    }
+    let deltas_us = t_deltas.elapsed().as_micros() as u64;
+
+    // Only run a deferred flush tick when deltas actually spawned/despawned/reparented
+    // ECS entities (or during cubemap GPU prefilter warmup). Pure TransformUpdates and
+    // in-place sensor/viewport syncs apply on the exact same tick (raster via
+    // PostUpdate::TransformPropagate, compute/RayPick via `tick_bvh_deltas`) with ZERO
+    // wasted ticks!
     let cur_fc = frame_count.0;
-    let has_pending_rpc = state
-        .transport
-        .as_ref()
-        .is_some_and(|tr| !tr.sensor_batch_rx.is_empty() || !tr.ctrl_rpc_rx.is_empty());
-    let needs_flush = deltas.iter().any(delta_needs_structural_flush)
-        || (has_pending_rpc && deltas.iter().any(|b| !b.transforms.is_empty()));
-    if (needs_flush && state.consecutive_flush_ticks == 0)
+    if (any_structural_change && state.consecutive_flush_ticks == 0)
         || (state.env_warmup_ticks >= 3 && state.consecutive_flush_ticks < 2)
     {
         state.consecutive_flush_ticks += 1;
@@ -7627,14 +8387,18 @@ pub(crate) fn v2_server_update_system(
             for s in ns.sensors.values() {
                 if let Some(ce) = s.cam_entity {
                     if let Ok((mut cam, _, _)) = cam_q.get_mut(ce) {
-                        cam.is_active = false;
+                        if cam.is_active {
+                            cam.is_active = false;
+                        }
                     }
                 }
             }
         }
         for vp in state.viewports.values_mut() {
             if let Ok((mut cam, _, _)) = cam_q.get_mut(vp.cam_entity) {
-                cam.is_active = vp.active;
+                if cam.is_active != vp.active {
+                    cam.is_active = vp.active;
+                }
                 if vp.active {
                     if taa_needs_reset_for_frame(vp.last_rendered_frame_count, cur_fc) {
                         if let Ok(mut taa) = taa_q.get_mut(vp.cam_entity) {
@@ -7647,7 +8411,16 @@ pub(crate) fn v2_server_update_system(
         }
         return;
     }
+    let flush_waited = state.consecutive_flush_ticks > 0;
     state.consecutive_flush_ticks = 0;
+
+    // Keep ViewportEnabled in sync with actual active GUI viewports so headless
+    // sensor-only sessions skip viewport-only PCSS shadow softening automatically.
+    let has_active_vp_now = state.viewports.values().any(|vp| vp.active);
+    if vp_enabled.0 != has_active_vp_now {
+        vp_enabled.0 = has_active_vp_now;
+        quality.dirty = true;
+    }
 
     // Re-sync camera quality whenever QualityState changed (e.g. HDRI/ambient/exposure update)
     if quality.dirty {
@@ -7686,7 +8459,8 @@ pub(crate) fn v2_server_update_system(
         &Mesh3d,
         Option<&V2VisualMeta>,
         Option<&InheritedVisibility>,
-    )>|
+    )>,
+                              bvh_deltas: &HashMap<(String, u64), Mat4>|
      -> Vec<MeshInstanceSnap> {
         let mut snaps = Vec::new();
         for (gtf, mesh3d, meta_opt, inh_vis) in mesh_inst_q.iter() {
@@ -7696,9 +8470,15 @@ pub(crate) fn v2_server_update_system(
             let Some(meta) = meta_opt else {
                 continue;
             };
+            let mut world_mat = gtf.to_matrix();
+            if !bvh_deltas.is_empty() {
+                if let Some(delta) = bvh_deltas.get(&(meta.namespace.clone(), meta.node_id)) {
+                    world_mat = *delta * world_mat;
+                }
+            }
             snaps.push(MeshInstanceSnap {
                 mesh_id: mesh3d.0.id(),
-                world_mat: gtf.to_matrix(),
+                world_mat,
                 visibility_mask: meta.visibility_mask,
                 entity_id: meta.entity_id,
                 visual_id: meta.node_id,
@@ -7728,6 +8508,7 @@ pub(crate) fn v2_server_update_system(
                 next_sensor_batch = Some(DeferredSensorBatch {
                     trig,
                     reply_tx: rpc.reply_tx,
+                    rx_at: rpc.rx_at,
                 });
             } else {
                 let empty = SensorBatchResult {
@@ -7743,6 +8524,7 @@ pub(crate) fn v2_server_update_system(
 
     if let Some(sb) = next_sensor_batch {
         state.touch_client(sb.trig.client_id);
+        state.last_sensor_batch_at = Some(tick_start);
 
         // Check if any requested raster camera entity was just spawned this frame and isn't in ECS yet
         let mut need_defer = false;
@@ -7777,16 +8559,23 @@ pub(crate) fn v2_server_update_system(
             sensor_batch_active_this_frame = true;
         } else {
             // Rebuild BVH once for all compute sensors in this batch
+            let t_bvh = Instant::now();
+            let prev_tlas_ver = state.bvh.tlas_version;
             if has_compute {
-                let snaps = collect_mesh_snaps(&meta_set.p0());
+                let snaps = collect_mesh_snaps(&meta_set.p0(), &tick_bvh_deltas);
                 state
                     .bvh
                     .rebuild_tlas_if_needed(sync.geometry_version, &meshes, &snaps);
             }
+            let bvh_us = t_bvh.elapsed().as_micros() as u64;
+            let tlas_rebuilt = state.bvh.tlas_version != prev_tlas_ver;
 
             let mut precomputed: Vec<(usize, SensorResultItem)> = Vec::new();
+            let mut prepared_compute: Vec<V2ComputeSensorJob> = Vec::new();
             let mut raster_jobs: Vec<V2RasterSensorJob> = Vec::new();
             let mut activated_sensor_cams: HashSet<Entity> = HashSet::new();
+            let mut compute_us: u64 = 0;
+            let mut raster_setup_us: u64 = 0;
 
             for (item_idx, item) in sb.trig.items.iter().enumerate() {
                 let Some(ns_name) = state.find_sensor_ns_and_id(sb.trig.client_id, item.sensor_id)
@@ -7804,13 +8593,17 @@ pub(crate) fn v2_server_update_system(
                     SensorKind::GpuRays
                     | SensorKind::ThermalCamera
                     | SensorKind::SegmentationCamera => {
-                        let r = state.execute_compute_sensor(&spec, item, &gpu_handles);
-                        precomputed.push((item_idx, r));
+                        let tc = Instant::now();
+                        if let Some(job) = state.prepare_compute_sensor_job(item_idx, &spec, item) {
+                            prepared_compute.push(job);
+                        }
+                        compute_us += tc.elapsed().as_micros() as u64;
                     }
                     SensorKind::Camera
                     | SensorKind::DepthCamera
                     | SensorKind::RgbdCamera
                     | SensorKind::WideAngleCamera => {
+                        let trs = Instant::now();
                         let out_mask = if item.output_mask != 0 {
                             item.output_mask
                         } else {
@@ -7878,14 +8671,19 @@ pub(crate) fn v2_server_update_system(
                             rec.color_target_active = false;
                         }
 
+                        let new_tf = gz_pose_to_bevy_camera_transform(&item.world_pose);
                         if let Ok(mut tf) = transform_q.get_mut(cam_ent) {
-                            *tf = gz_pose_to_bevy_camera_transform(&item.world_pose);
+                            if *tf != new_tf {
+                                *tf = new_tf;
+                            }
                         }
                         if let Ok((mut cam, mut proj, mut layers)) = cam_q.get_mut(cam_ent) {
-                            cam.is_active = true;
+                            if !cam.is_active {
+                                cam.is_active = true;
+                            }
                             let near = rec.near_plane as f64;
                             let far = (rec.spec.far_clip).max(near + 1.0) * 1.1;
-                            *proj = make_camera_projection(
+                            let new_proj = make_camera_projection(
                                 w,
                                 h,
                                 rec.spec.hfov,
@@ -7893,7 +8691,14 @@ pub(crate) fn v2_server_update_system(
                                 far,
                                 rec.spec.is_orthographic,
                             );
-                            *layers = visibility_mask_to_render_layers(rec.spec.visibility_mask);
+                            if proj.get_clip_from_view() != new_proj.get_clip_from_view() {
+                                *proj = new_proj;
+                            }
+                            let new_layers =
+                                visibility_mask_to_render_layers(rec.spec.visibility_mask);
+                            if *layers != new_layers {
+                                *layers = new_layers;
+                            }
                         }
                         activated_sensor_cams.insert(cam_ent);
 
@@ -7929,26 +8734,37 @@ pub(crate) fn v2_server_update_system(
                             want_depth,
                             started_at: Instant::now(),
                         });
+                        raster_setup_us += trs.elapsed().as_micros() as u64;
                     }
                     _ => {}
                 }
             }
 
-            // Deactivate any untriggered sensor cameras
+            // Deactivate any untriggered sensor cameras (only mutate when changing)
             for ns in state.namespaces.values() {
                 for s in ns.sensors.values() {
                     if let Some(ce) = s.cam_entity {
                         if !activated_sensor_cams.contains(&ce) {
                             if let Ok((mut cam, _, _)) = cam_q.get_mut(ce) {
-                                cam.is_active = false;
+                                if cam.is_active {
+                                    cam.is_active = false;
+                                }
                             }
                         }
                     }
                 }
             }
 
+            let wake_us = tick_start.saturating_duration_since(sb.rx_at).as_micros() as u64;
             if raster_jobs.is_empty() {
-                // Pure compute sensor batch (GpuRays / Thermal / Segmentation) -> reply IMMEDIATELY!
+                // Pure compute sensor batch (GpuRays / Thermal / Segmentation) -> run & reply IMMEDIATELY!
+                let n_compute = prepared_compute.len();
+                let tc = Instant::now();
+                for job in &prepared_compute {
+                    let r = state.execute_compute_job(job, &gpu_handles);
+                    precomputed.push((job.item_index, r));
+                }
+                compute_us += tc.elapsed().as_micros() as u64;
                 precomputed.sort_by_key(|(idx, _)| *idx);
                 let result = SensorBatchResult {
                     world_epoch: state.world_epoch,
@@ -7956,16 +8772,109 @@ pub(crate) fn v2_server_update_system(
                     sim_time: sb.trig.sim_time,
                     results: precomputed.into_iter().map(|(_, r)| r).collect(),
                 };
-                let _ = sb.reply_tx.send(vec![encode_sensor_batch_result(&result)]);
+                let t_enc = Instant::now();
+                let encoded = encode_sensor_batch_result(&result);
+                let enc_us = t_enc.elapsed().as_micros() as u64;
+                if sensor_prof_enabled() {
+                    sensor_prof_record_stage(SensorBatchProfSample {
+                        update_done_at: None,
+                        wake_us,
+                        deltas_us,
+                        bvh_us,
+                        compute_us,
+                        raster_setup_us,
+                        sync_overrides_us: 0,
+                        render_graph_us: 0,
+                        gpu_submit_us: 0,
+                        gpu_wait_us: 0,
+                        cpu_unpack_us: 0,
+                        proto_encode_us: enc_us,
+                        payload_bytes: encoded.len(),
+                        n_raster: 0,
+                        n_compute,
+                        vp_active: 0,
+                        flush_waited,
+                        tlas_rebuilt,
+                    });
+                }
+                let _ = sb.reply_tx.send(vec![encoded]);
             } else {
+                // Combined raster + compute batch: pipeline up to 1 GPU compute sensor
+                // (the common Lidar + Camera/RGB-D case) into `v2_render_finish_system`'s
+                // single CommandEncoder & single `poll(Wait)` so compute NEVER stalls `Update`
+                // waiting for the previous frame's viewport GPU work!
+                let n_raster = raster_jobs.len();
+                let n_compute = prepared_compute.len();
+                let mut pipelined_compute: Vec<V2ComputeSensorJob> = Vec::new();
+                if !prepared_compute.is_empty() {
+                    let can_gpu = gpu_handles.0.get().is_some();
+                    if can_gpu {
+                        // Upload BLAS/TLAS non-blockingly now (0 µs when cached)
+                        if let Some((dev, queue)) = gpu_handles.0.get() {
+                            if let Ok(mut rt) = state.rt_gpu.lock() {
+                                rt.upload_bvh_if_needed(dev.wgpu_device(), queue, &state.bvh);
+                            }
+                        }
+                        // Pipeline the last compute job into RenderGraph::Finish; run any extras immediately
+                        let last = prepared_compute.pop().unwrap();
+                        if !prepared_compute.is_empty() {
+                            let tc = Instant::now();
+                            for extra in &prepared_compute {
+                                let r = state.execute_compute_job(extra, &gpu_handles);
+                                precomputed.push((extra.item_index, r));
+                            }
+                            compute_us += tc.elapsed().as_micros() as u64;
+                        }
+                        pipelined_compute.push(last);
+                    } else {
+                        let tc = Instant::now();
+                        for job in &prepared_compute {
+                            let r = state.execute_compute_job(job, &gpu_handles);
+                            precomputed.push((job.item_index, r));
+                        }
+                        compute_us += tc.elapsed().as_micros() as u64;
+                    }
+                }
+                let prof = if sensor_prof_enabled() {
+                    Some(SensorBatchProfSample {
+                        update_done_at: None,
+                        wake_us,
+                        deltas_us,
+                        bvh_us,
+                        compute_us,
+                        raster_setup_us,
+                        sync_overrides_us: 0,
+                        render_graph_us: 0,
+                        gpu_submit_us: 0,
+                        gpu_wait_us: 0,
+                        cpu_unpack_us: 0,
+                        proto_encode_us: 0,
+                        payload_bytes: 0,
+                        n_raster,
+                        n_compute,
+                        vp_active: 0,
+                        flush_waited,
+                        tlas_rebuilt,
+                    })
+                } else {
+                    None
+                };
+                let reply_buf_pool = state
+                    .transport
+                    .as_ref()
+                    .map(|tr| tr.reply_buf_pool.clone());
                 extracted.sensor_batch = Some(V2PendingRasterBatch {
                     world_epoch: state.world_epoch,
                     batch_seq: sb.trig.batch_seq,
                     sim_time: sb.trig.sim_time,
                     total_items: sb.trig.items.len(),
                     precomputed,
+                    compute_jobs: pipelined_compute,
+                    rt_gpu: state.rt_gpu.clone(),
                     raster_jobs,
                     reply_tx: sb.reply_tx,
+                    reply_buf_pool,
+                    prof,
                 });
                 sensor_batch_active_this_frame = true;
             }
@@ -8049,7 +8958,12 @@ pub(crate) fn v2_server_update_system(
                 let _ = rpc.reply_tx.send(chunks);
             }
             RpcKind::SceneMeta => {
-                let rep = state.handle_scene_meta(&rpc.payload);
+                let rep = state.handle_scene_meta(
+                    &rpc.payload,
+                    &meshes,
+                    &meta_set.p0(),
+                    &tick_bvh_deltas,
+                );
                 let _ = rpc.reply_tx.send(vec![rep]);
             }
             RpcKind::AssetBlob => {
@@ -8057,7 +8971,7 @@ pub(crate) fn v2_server_update_system(
                 let _ = rpc.reply_tx.send(vec![rep]);
             }
             RpcKind::RayPick => {
-                let snaps = collect_mesh_snaps(&meta_set.p0());
+                let snaps = collect_mesh_snaps(&meta_set.p0(), &tick_bvh_deltas);
                 let rep = state.handle_ray_pick(
                     &rpc.payload,
                     sync.geometry_version,
@@ -8237,6 +9151,15 @@ pub(crate) fn v2_server_update_system(
     } else if sensor_batch_active_this_frame && !frame_interval.is_zero() && state.next_viewport_tick < now {
         // Drop stale viewport deadlines accumulated during headless sensor lockstep bursts
         state.next_viewport_tick = now;
+    }
+
+    let vp_job_count = extracted.viewport_jobs.len();
+    if let Some(ref mut sb) = extracted.sensor_batch {
+        if let Some(ref mut p) = sb.prof {
+            p.vp_active = vp_job_count;
+            p.update_done_at = Some(Instant::now());
+            PROF_T_UPDATE_END.store(prof_now_ns(), Ordering::Relaxed);
+        }
     }
 
     // Check exit conditions (--max-frames or --exit-after-screenshot)
@@ -8607,6 +9530,7 @@ fn v2_render_finish_system(
         MainEntity,
         Option<&ViewDepthStencilTexture>,
         Option<&ViewPrepassTextures>,
+        Option<&ExtractedView>,
     )>,
 ) {
     let Some(ext) = extracted else {
@@ -8654,6 +9578,36 @@ fn v2_render_finish_system(
 
     // 2. Execute raster SensorBatch readbacks (Camera / DepthCamera / RgbdCamera)
     if let Some(ref sb) = ext.sensor_batch {
+        let t_rf_start = Instant::now();
+        if sensor_prof_enabled() && sb.batch_seq > 30 && !PROF_STAGE_PRINTED.swap(true, Ordering::Relaxed) {
+            let t_fin = prof_now_ns();
+            let t_ue = PROF_T_UPDATE_END.load(Ordering::Relaxed);
+            let t_ml = PROF_T_MAIN_LAST.load(Ordering::Relaxed);
+            let t_ps = PROF_T_PREPARE_START.load(Ordering::Relaxed);
+            let t_qs = PROF_T_QUEUE_START.load(Ordering::Relaxed);
+            let t_gb = PROF_T_GRAPH_BEGIN.load(Ordering::Relaxed);
+            let t_gs = PROF_T_GRAPH_SUBMIT.load(Ordering::Relaxed);
+            let active_views = views.iter().filter(|(_, _, _, v)| v.is_some()).count();
+            let ms = |a: u64, b: u64| b.saturating_sub(a) as f64 / 1e6;
+            eprintln!(
+                "[bevy-v2-stages] seq={} views={} | main_tail={:.2}ms extract={:.2}ms prepare={:.2}ms queue={:.2}ms graph_render={:.2}ms graph_submit={:.2}ms (sum={:.2}ms)",
+                sb.batch_seq,
+                active_views,
+                ms(t_ue, t_ml),
+                ms(t_ml, t_ps),
+                ms(t_ps, t_qs),
+                ms(t_qs, t_gb),
+                ms(t_gb, t_gs),
+                ms(t_gs, t_fin),
+                ms(t_ue, t_fin),
+            );
+        }
+        let render_graph_us = sb
+            .prof
+            .as_ref()
+            .and_then(|p| p.update_done_at)
+            .map(|t| t_rf_start.saturating_duration_since(t).as_micros() as u64)
+            .unwrap_or(0);
         pipes.ensure_rgbd(dev);
         let mut encoder = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("gz_v2_sensor_batch_encoder"),
@@ -8711,7 +9665,7 @@ fn v2_render_finish_system(
             let mut depth_buf = None;
             if job.want_depth {
                 let mut depth_view: Option<&wgpu::TextureView> = None;
-                for (main_ent, vd, pp) in &views {
+                for (main_ent, vd, pp, _) in &views {
                     if main_ent == job.cam_entity {
                         if let Some(vd) = vd {
                             depth_view = Some(&vd.attachment.texture.default_view);
@@ -8780,7 +9734,35 @@ fn v2_render_finish_system(
             });
         }
 
-        queue.submit(std::iter::once(encoder.finish()));
+        // Also encode any pipelined GPU compute sensor (e.g. GpuRays Lidar) into the
+        // EXACT SAME CommandEncoder so raster + compute finish in ONE submission & ONE wait!
+        struct ComputeReadback {
+            job: V2ComputeSensorJob,
+            staging: wgpu::Buffer,
+            out_bytes: u64,
+        }
+        let mut compute_readbacks: Vec<ComputeReadback> = Vec::with_capacity(sb.compute_jobs.len());
+        if !sb.compute_jobs.is_empty() {
+            if let Ok(mut rt) = sb.rt_gpu.lock() {
+                for cjob in &sb.compute_jobs {
+                    if let Some((staging, out_bytes)) = rt.encode_raytrace_into(
+                        dev,
+                        queue,
+                        &cjob.params,
+                        &cjob.ray_table,
+                        &mut encoder,
+                    ) {
+                        compute_readbacks.push(ComputeReadback {
+                            job: cjob.clone(),
+                            staging,
+                            out_bytes,
+                        });
+                    }
+                }
+            }
+        }
+
+        let sub_idx = queue.submit(std::iter::once(encoder.finish()));
         for rb in &readbacks {
             if let Some((ref buf, _)) = rb.rgb_buf {
                 buf.slice(..).map_async(wgpu::MapMode::Read, |_| {});
@@ -8789,115 +9771,273 @@ fn v2_render_finish_system(
                 buf.slice(..).map_async(wgpu::MapMode::Read, |_| {});
             }
         }
+        for crb in &compute_readbacks {
+            crb.staging
+                .slice(..crb.out_bytes)
+                .map_async(wgpu::MapMode::Read, |_| {});
+        }
+        let gpu_submit_us = t_rf_start.elapsed().as_micros() as u64;
+        let t_wait = Instant::now();
         let _ = render_device.poll(wgpu::PollType::Wait {
-            submission_index: None,
+            submission_index: Some(sub_idx),
             timeout: Some(Duration::from_millis(2000)),
         });
+        let gpu_wait_us = t_wait.elapsed().as_micros() as u64;
+        let t_unpack = Instant::now();
 
-        let mut merged: Vec<(usize, SensorResultItem)> = sb.precomputed.clone();
+        // Build unified ordered item list (precomputed + compute + raster) and stream
+        // directly from mapped GPU staging buffers into a pooled reply buffer with ZERO
+        // intermediate rgb_data/depth_data heap allocations or dead zero-fills!
+        let mut computed_items: Vec<(usize, SensorResultItem)> = sb.precomputed.clone();
+        for crb in compute_readbacks {
+            let ray_count = crb.job.params.ray_count as usize;
+            let mut hits = vec![V2RayHitOut::zeroed(); ray_count];
+            if let Ok(mapped) = crb.staging.slice(..crb.out_bytes).get_mapped_range() {
+                let dst = bytemuck::cast_slice_mut::<V2RayHitOut, u8>(&mut hits);
+                if mapped.len() >= dst.len() {
+                    dst.copy_from_slice(&mapped[..dst.len()]);
+                }
+            }
+            crb.staging.unmap();
+            computed_items.push((crb.job.item_index, hits_to_sensor_result_item(&crb.job, &hits)));
+        }
 
-        for rb in readbacks {
-            let w = rb.job.width;
-            let h = rb.job.height;
-            let mut item = SensorResultItem {
-                sensor_id: rb.job.sensor_id,
-                kind: rb.job.kind,
-                width: w,
-                height: h,
-                output_mask: 0,
-                pixel_format: rb.job.pixel_format,
-                render_ms: rb.job.started_at.elapsed().as_secs_f32() * 1000.0,
-                ..Default::default()
-            };
+        enum OutSlot<'a> {
+            Ready(&'a SensorResultItem),
+            Raster(usize),
+        }
+        let mut slots: Vec<(usize, OutSlot)> =
+            Vec::with_capacity(computed_items.len() + readbacks.len());
+        for (idx, it) in &computed_items {
+            slots.push((*idx, OutSlot::Ready(it)));
+        }
+        for (ri, rb) in readbacks.iter().enumerate() {
+            slots.push((rb.job.item_index, OutSlot::Raster(ri)));
+        }
+        slots.sort_by_key(|(idx, _)| *idx);
 
-            if let Some((ref buf, padded_bpr)) = rb.rgb_buf {
-                if let Ok(mapped) = buf.slice(..).get_mapped_range() {
-                    let bpr = padded_bpr as usize;
-                    let rw = w as usize;
-                    let rh = h as usize;
+        // Estimate exact wire size upfront so ByteWriter never reallocates
+        let mut est_bytes = 64usize;
+        for (_, it) in &computed_items {
+            est_bytes += 64
+                + it.rgb_data.len()
+                + it.depth_data.len() * 4
+                + it.intensity_data.len() * 4
+                + it.return_index_data.len()
+                + it.semantic_id_data.len() * 4
+                + it.thermal_data.len() * 2;
+        }
+        for rb in &readbacks {
+            let px = (rb.job.width as usize) * (rb.job.height as usize);
+            est_bytes += 64;
+            if rb.rgb_buf.is_some() {
+                est_bytes += px * 4;
+            }
+            if rb.depth_buf.is_some() {
+                est_bytes += px * 4;
+            }
+        }
+
+        let reuse_buf = sb
+            .reply_buf_pool
+            .as_ref()
+            .map(|p| take_pooled_reply_buf(p, est_bytes))
+            .unwrap_or_else(|| Vec::with_capacity(est_bytes));
+        let mut w = ByteWriter::from_reusable_vec(reuse_buf, est_bytes);
+        w.begin_msg(MsgType::SensorBatchResult, 0);
+        w.write_u64(sb.world_epoch);
+        w.write_u64(sb.batch_seq);
+        w.write_f64(sb.sim_time);
+        w.write_u32(slots.len() as u32);
+
+        for (_, slot) in slots {
+            match slot {
+                OutSlot::Ready(res) => {
+                    w.write_u64(res.sensor_id);
+                    w.write_u8(res.kind as u8);
+                    w.write_u32(res.width);
+                    w.write_u32(res.height);
+                    w.write_u32(res.output_mask);
+                    w.write_u32(res.pixel_format);
+                    w.write_f32(res.render_ms);
+                    w.write_bytes(&res.rgb_data);
+                    w.write_f32_vec(&res.depth_data);
+                    w.write_f32_vec(&res.intensity_data);
+                    w.write_bytes(&res.return_index_data);
+                    w.write_u32_vec(&res.semantic_id_data);
+                    w.write_u16_vec(&res.thermal_data);
+                }
+                OutSlot::Raster(ri) => {
+                    let rb = &readbacks[ri];
+                    let rw = rb.job.width as usize;
+                    let rh = rb.job.height as usize;
                     let want_rgba = rb.job.pixel_format == PF_R8G8B8A8
                         || (rb.job.output_mask & SENSOR_OUT_RGBA) != 0;
                     let want_bgr = rb.job.pixel_format == PF_B8G8R8;
                     let want_l8 = rb.job.pixel_format == PF_L8;
 
-                    if want_rgba {
-                        let mut out = vec![0u8; rw * rh * 4];
-                        for y in 0..rh {
-                            let src = &mapped[y * bpr..y * bpr + rw * 4];
-                            let dst = &mut out[y * rw * 4..(y + 1) * rw * 4];
-                            dst.copy_from_slice(src);
-                            for px in dst.chunks_exact_mut(4) {
-                                px[3] = 255;
-                            }
+                    let rgb_view = rb
+                        .rgb_buf
+                        .as_ref()
+                        .and_then(|(buf, bpr)| buf.slice(..).get_mapped_range().ok().map(|m| (m, *bpr as usize)));
+                    let depth_view = rb
+                        .depth_buf
+                        .as_ref()
+                        .and_then(|buf| buf.slice(..).get_mapped_range().ok());
+
+                    let mut out_mask = 0u32;
+                    let mut out_fmt = rb.job.pixel_format;
+                    if rgb_view.is_some() {
+                        if want_rgba {
+                            out_fmt = PF_R8G8B8A8;
+                            out_mask |= SENSOR_OUT_RGBA;
+                        } else if want_l8 {
+                            out_fmt = PF_L8;
+                            out_mask |= SENSOR_OUT_RGB;
+                        } else {
+                            out_fmt = if want_bgr { PF_B8G8R8 } else { PF_R8G8B8 };
+                            out_mask |= SENSOR_OUT_RGB;
                         }
-                        item.rgb_data = out;
-                        item.pixel_format = PF_R8G8B8A8;
-                        item.output_mask |= SENSOR_OUT_RGBA;
-                    } else if want_l8 {
-                        let mut out = vec![0u8; rw * rh];
-                        for y in 0..rh {
-                            let src = &mapped[y * bpr..y * bpr + rw * 4];
-                            for x in 0..rw {
-                                let lum = 0.299 * src[x * 4] as f32
-                                    + 0.587 * src[x * 4 + 1] as f32
-                                    + 0.114 * src[x * 4 + 2] as f32;
-                                out[y * rw + x] = lum.round().clamp(0.0, 255.0) as u8;
-                            }
-                        }
-                        item.rgb_data = out;
-                        item.pixel_format = PF_L8;
-                        item.output_mask |= SENSOR_OUT_RGB;
-                    } else {
-                        let mut out = vec![0u8; rw * rh * 3];
-                        for y in 0..rh {
-                            let src = &mapped[y * bpr..y * bpr + rw * 4];
-                            let dst = &mut out[y * rw * 3..(y + 1) * rw * 3];
-                            for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(3)) {
-                                if want_bgr {
-                                    d[0] = s[2];
-                                    d[1] = s[1];
-                                    d[2] = s[0];
-                                } else {
-                                    d[0] = s[0];
-                                    d[1] = s[1];
-                                    d[2] = s[2];
+                    }
+                    if depth_view.is_some() {
+                        out_mask |= SENSOR_OUT_DEPTH;
+                    }
+
+                    w.write_u64(rb.job.sensor_id);
+                    w.write_u8(rb.job.kind as u8);
+                    w.write_u32(rb.job.width);
+                    w.write_u32(rb.job.height);
+                    w.write_u32(out_mask);
+                    w.write_u32(out_fmt);
+                    w.write_f32(rb.job.started_at.elapsed().as_secs_f32() * 1000.0);
+
+                    // 1. Stream RGB directly from GPU staging buffer into wire buffer
+                    if let Some((ref mapped, bpr)) = rgb_view {
+                        if want_rgba {
+                            w.write_bytes_with(rw * rh * 4, |out| {
+                                for y in 0..rh {
+                                    let src = &mapped[y * bpr..y * bpr + rw * 4];
+                                    let dst = &mut out[y * rw * 4..(y + 1) * rw * 4];
+                                    dst.copy_from_slice(src);
+                                    for px in dst.chunks_exact_mut(4) {
+                                        px[3] = 255;
+                                    }
                                 }
-                            }
+                            });
+                        } else if want_l8 {
+                            w.write_bytes_with(rw * rh, |out| {
+                                for y in 0..rh {
+                                    let src = &mapped[y * bpr..y * bpr + rw * 4];
+                                    let dst = &mut out[y * rw..(y + 1) * rw];
+                                    for x in 0..rw {
+                                        let lum = 0.299 * src[x * 4] as f32
+                                            + 0.587 * src[x * 4 + 1] as f32
+                                            + 0.114 * src[x * 4 + 2] as f32;
+                                        dst[x] = lum.round().clamp(0.0, 255.0) as u8;
+                                    }
+                                }
+                            });
+                        } else if want_bgr {
+                            w.write_bytes_with(rw * rh * 3, |out| {
+                                for y in 0..rh {
+                                    let src = &mapped[y * bpr..y * bpr + rw * 4];
+                                    let dst = &mut out[y * rw * 3..(y + 1) * rw * 3];
+                                    for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(3)) {
+                                        d[0] = s[2];
+                                        d[1] = s[1];
+                                        d[2] = s[0];
+                                    }
+                                }
+                            });
+                        } else {
+                            // 4-pixel unrolled RGBA8 -> RGB8 (auto-vectorizes to ARM64 NEON ld4/st3!)
+                            w.write_bytes_with(rw * rh * 3, |out| {
+                                for y in 0..rh {
+                                    let src = &mapped[y * bpr..y * bpr + rw * 4];
+                                    let dst = &mut out[y * rw * 3..(y + 1) * rw * 3];
+                                    let s4 = src.chunks_exact(16);
+                                    let d4 = dst.chunks_exact_mut(12);
+                                    let s_rem = s4.remainder();
+                                    for (s, d) in s4.zip(d4) {
+                                        d[0] = s[0];
+                                        d[1] = s[1];
+                                        d[2] = s[2];
+                                        d[3] = s[4];
+                                        d[4] = s[5];
+                                        d[5] = s[6];
+                                        d[6] = s[8];
+                                        d[7] = s[9];
+                                        d[8] = s[10];
+                                        d[9] = s[12];
+                                        d[10] = s[13];
+                                        d[11] = s[14];
+                                    }
+                                    let rem_px = s_rem.len() / 4;
+                                    if rem_px > 0 {
+                                        let dst_len = dst.len();
+                                        let d_rem = &mut dst[dst_len - rem_px * 3..];
+                                        for (s, d) in
+                                            s_rem.chunks_exact(4).zip(d_rem.chunks_exact_mut(3))
+                                        {
+                                            d[0] = s[0];
+                                            d[1] = s[1];
+                                            d[2] = s[2];
+                                        }
+                                    }
+                                }
+                            });
                         }
-                        item.rgb_data = out;
-                        item.pixel_format = if want_bgr { PF_B8G8R8 } else { PF_R8G8B8 };
-                        item.output_mask |= SENSOR_OUT_RGB;
+                    } else {
+                        w.write_u32(0);
                     }
-                }
-                buf.unmap();
-            }
 
-            if let Some(ref buf) = rb.depth_buf {
-                if let Ok(mapped) = buf.slice(..).get_mapped_range() {
-                    let count = (w as usize) * (h as usize);
-                    let mut depth = vec![f32::INFINITY; count];
-                    let bytes = count * 4;
-                    if mapped.len() >= bytes {
-                        bytemuck::cast_slice_mut::<f32, u8>(&mut depth)
-                            .copy_from_slice(&mapped[..bytes]);
+                    // 2. Stream linear f32 depth directly from GPU staging buffer (ZERO Vec<f32> alloc!)
+                    if let Some(ref mapped) = depth_view {
+                        let count = rw * rh;
+                        let bytes = count * 4;
+                        if mapped.len() >= bytes {
+                            w.write_f32_raw_bytes(count as u32, &mapped[..bytes]);
+                        } else {
+                            w.write_u32(0);
+                        }
+                    } else {
+                        w.write_u32(0);
                     }
-                    item.depth_data = depth;
-                    item.output_mask |= SENSOR_OUT_DEPTH;
-                }
-                buf.unmap();
-            }
 
-            merged.push((rb.job.item_index, item));
+                    // Empty intensity, return_index, semantic_id, thermal vectors
+                    w.write_u32(0);
+                    w.write_u32(0);
+                    w.write_u32(0);
+                    w.write_u32(0);
+
+                    drop(rgb_view);
+                    drop(depth_view);
+                }
+            }
         }
 
-        merged.sort_by_key(|(idx, _)| *idx);
-        let batch_res = SensorBatchResult {
-            world_epoch: sb.world_epoch,
-            batch_seq: sb.batch_seq,
-            sim_time: sb.sim_time,
-            results: merged.into_iter().map(|(_, r)| r).collect(),
-        };
-        let _ = sb.reply_tx.send(vec![encode_sensor_batch_result(&batch_res)]);
+        for rb in &readbacks {
+            if let Some((ref buf, _)) = rb.rgb_buf {
+                buf.unmap();
+            }
+            if let Some(ref buf) = rb.depth_buf {
+                buf.unmap();
+            }
+        }
+
+        let encoded = w.finish_msg();
+        let cpu_unpack_us = t_unpack.elapsed().as_micros() as u64;
+        if let Some(mut p) = sb.prof.clone() {
+            p.sync_overrides_us = LAST_SYNC_OVERRIDES_US.load(Ordering::Relaxed);
+            p.render_graph_us = render_graph_us;
+            p.gpu_submit_us = gpu_submit_us;
+            p.gpu_wait_us = gpu_wait_us;
+            p.cpu_unpack_us = cpu_unpack_us;
+            p.proto_encode_us = 0; // fused into streaming unpack!
+            p.payload_bytes = encoded.len();
+            sensor_prof_record_stage(p);
+        }
+        let _ = sb.reply_tx.send(vec![encoded]);
     }
 
     // 3. Viewport readbacks into Tier 1 CPU SHM rings
@@ -9038,6 +10178,9 @@ fn v2_render_finish_system(
             });
         }
     }
+    if let Ok(mut fin) = ext.last_render_finish.lock() {
+        *fin = Some(Instant::now());
+    }
 }
 
 // ============================================================================
@@ -9056,6 +10199,7 @@ impl Plugin for RemoteV2Plugin {
             sensor_batch: None,
             total_viewport_frames: server.total_viewport_frames.clone(),
             screenshot_saved: server.screenshot_saved.clone(),
+            last_render_finish: server.last_render_finish.clone(),
         };
         let shared_gpu = V2SharedGpuHandles::default();
 
@@ -9073,6 +10217,9 @@ impl Plugin for RemoteV2Plugin {
                 )
                     .chain(),
             );
+        if sensor_prof_enabled() {
+            app.add_systems(Last, prof_mark_main_last_system);
+        }
 
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
             render_app
@@ -9083,6 +10230,23 @@ impl Plugin for RemoteV2Plugin {
                     RenderGraph,
                     v2_render_finish_system.in_set(RenderGraphSystems::Finish),
                 );
+            if sensor_prof_enabled() {
+                render_app
+                    .add_systems(
+                        Render,
+                        (
+                            prof_mark_prepare_start_system.before(RenderSystems::Prepare),
+                            prof_mark_queue_start_system.before(RenderSystems::Queue),
+                        ),
+                    )
+                    .add_systems(
+                        RenderGraph,
+                        (
+                            prof_mark_graph_begin_system.in_set(RenderGraphSystems::Begin),
+                            prof_mark_graph_submit_system.in_set(RenderGraphSystems::Submit),
+                        ),
+                    );
+            }
         }
     }
 }
@@ -9304,8 +10468,9 @@ mod tests {
             tex_cache: HashMap::new(),
             mesh_uri_cache: HashMap::new(),
             inline_mesh_cache: HashMap::new(),
+            mesh_aabb_cache: HashMap::new(),
             bvh: V2BvhCache::default(),
-            rt_gpu: V2RaytraceGpuState::default(),
+            rt_gpu: Arc::new(Mutex::new(V2RaytraceGpuState::default())),
             deferred_sensor_batches: VecDeque::new(),
             consecutive_flush_ticks: 0,
             env_warmup_ticks: 0,
@@ -9313,6 +10478,8 @@ mod tests {
             initial_defaults: None,
             scene_default_ibl_intensity: None,
             next_viewport_tick: Instant::now(),
+            last_sensor_batch_at: None,
+            last_render_finish: Arc::new(Mutex::new(None)),
             last_gc_check: Instant::now(),
             total_viewport_frames: Arc::new(AtomicU64::new(0)),
             screenshot_saved: Arc::new(AtomicBool::new(false)),
@@ -9594,8 +10761,9 @@ mod tests {
             tex_cache: HashMap::new(),
             mesh_uri_cache: HashMap::new(),
             inline_mesh_cache: HashMap::new(),
+            mesh_aabb_cache: HashMap::new(),
             bvh: V2BvhCache::default(),
-            rt_gpu: V2RaytraceGpuState::default(),
+            rt_gpu: Arc::new(Mutex::new(V2RaytraceGpuState::default())),
             deferred_sensor_batches: VecDeque::new(),
             consecutive_flush_ticks: 0,
             env_warmup_ticks: 0,
@@ -9611,6 +10779,8 @@ mod tests {
             }),
             scene_default_ibl_intensity: Some(1000.0),
             next_viewport_tick: Instant::now(),
+            last_sensor_batch_at: None,
+            last_render_finish: Arc::new(Mutex::new(None)),
             last_gc_check: Instant::now(),
             total_viewport_frames: Arc::new(AtomicU64::new(0)),
             screenshot_saved: Arc::new(AtomicBool::new(false)),
@@ -9793,5 +10963,357 @@ mod tests {
         assert!(taa_needs_reset_for_frame(Some(10), 12));
         assert!(taa_needs_reset_for_frame(Some(10), 10));
         assert!(taa_needs_reset_for_frame(Some(10), 14));
+    }
+
+    fn make_test_v2_state() -> V2ServerState {
+        V2ServerState {
+            cfg: V2ServerConfig::default(),
+            transport: None,
+            next_client_id: 1,
+            next_instance_id: 1,
+            next_cam_order: -10,
+            authoritative_present: false,
+            authoritative_client_id: 0,
+            world_epoch: 1,
+            world_latest_seq: 0,
+            has_world_scene_config: false,
+            last_world_scene_config: SceneConfigDelta::default(),
+            clients: HashMap::new(),
+            namespaces: HashMap::new(),
+            viewports: HashMap::new(),
+            tex_cache: HashMap::new(),
+            mesh_uri_cache: HashMap::new(),
+            inline_mesh_cache: HashMap::new(),
+            mesh_aabb_cache: HashMap::new(),
+            bvh: V2BvhCache::default(),
+            rt_gpu: Arc::new(Mutex::new(V2RaytraceGpuState::default())),
+            deferred_sensor_batches: VecDeque::new(),
+            consecutive_flush_ticks: 0,
+            env_warmup_ticks: 0,
+            quality_sync_ver: 1,
+            initial_defaults: None,
+            scene_default_ibl_intensity: None,
+            next_viewport_tick: Instant::now(),
+            last_sensor_batch_at: None,
+            last_render_finish: Arc::new(Mutex::new(None)),
+            last_gc_check: Instant::now(),
+            total_viewport_frames: Arc::new(AtomicU64::new(0)),
+            screenshot_saved: Arc::new(AtomicBool::new(false)),
+            screenshot_requested: false,
+            screenshot_start_frame: None,
+            default_viewport_created: false,
+            unit_box: None,
+            unit_sphere: None,
+            unit_cylinder: None,
+            unit_cone: None,
+            unit_plane: None,
+        }
+    }
+
+    #[test]
+    fn test_scene_meta_tight_local_and_world_aabb_and_unloaded_mesh_uri() {
+        let mut world = World::new();
+        let mut meshes = Assets::<Mesh>::default();
+        // Custom asymmetric mesh in Bevy Y-up: X in [-0.2, 0.8], Y (Gazebo Z) in [0.0, 1.4], Z (-Gazebo Y) in [-0.5, 0.1]
+        // In Gazebo Z-up (x = bx, y = -bz, z = by): X in [-0.2, 0.8], Y in [-0.1, 0.5], Z in [0.0, 1.4]
+        let mut custom_mesh = Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
+        );
+        custom_mesh.insert_attribute(
+            Mesh::ATTRIBUTE_POSITION,
+            vec![
+                [-0.2f32, 0.0, -0.5],
+                [0.8, 0.0, 0.1],
+                [0.0, 1.4, 0.0],
+            ],
+        );
+        let custom_handle = meshes.add(custom_mesh);
+
+        // Spawn ECS mesh entity for the loaded MeshUri visual (id=21) scaled 2x at Gazebo (10, 0, 0) -> Bevy (10, 0, 0)
+        world.spawn((
+            GlobalTransform::from(
+                Transform::from_translation(Vec3::new(10.0, 0.0, 0.0))
+                    .with_scale(Vec3::splat(2.0)),
+            ),
+            Mesh3d(custom_handle),
+            V2VisualMeta {
+                namespace: "world".into(),
+                node_id: 21,
+                entity_id: 200,
+                name: "loaded_gltf_vis".into(),
+                visibility_mask: GZ_VISIBILITY_ALL,
+                label: 0,
+                instance_id: 0,
+                has_temperature: false,
+                temperature: 0.0,
+                reflectivity: 0.5,
+                wireframe: false,
+                depth_check_enabled: true,
+                transparency: 0.0,
+                cast_shadows: true,
+                lin_vel_bevy: Vec3::ZERO,
+                ang_vel_bevy: Vec3::ZERO,
+                flags_version: 0,
+            },
+            InheritedVisibility::VISIBLE,
+        ));
+
+        let mut state = make_test_v2_state();
+        state.authoritative_present = true;
+
+        // 45° Z rotation around Gazebo world (3, 4, 5)
+        let rot45 = Quat::from_rotation_z(std::f32::consts::FRAC_PI_4);
+        let pose_rot45 = Pose3d {
+            px: 3.0,
+            py: 4.0,
+            pz: 5.0,
+            qx: rot45.x as f64,
+            qy: rot45.y as f64,
+            qz: rot45.z as f64,
+            qw: rot45.w as f64,
+        };
+        let dummy_ent = Entity::from_bits(1);
+        let make_rec = |spec: NodeUpsert, is_gltf: bool| NodeRecord {
+            spec,
+            entity: dummy_ent,
+            mesh_child: None,
+            is_gltf,
+            geom_scale: Vec3::ONE,
+            base_mat_handle: None,
+            lin_vel_gz: Vec3::ZERO,
+            ang_vel_gz: Vec3::ZERO,
+            instance_id: 1,
+            flags_version: 0,
+        };
+
+        let mut wns = NamespaceState {
+            prefix: "world".into(),
+            ..Default::default()
+        };
+        // Model (id=10) -> Link (id=11) -> Rotated Box Visual (id=12, size 2x1x0.5)
+        wns.nodes.insert(
+            10,
+            make_rec(
+                NodeUpsert {
+                    node_id: 10,
+                    parent_id: 0,
+                    entity_id: 100,
+                    is_visual: false,
+                    name: "box_model".into(),
+                    local_pose: pose_rot45,
+                    local_scale: Vec3d { x: 1.0, y: 1.0, z: 1.0 },
+                    ..Default::default()
+                },
+                false,
+            ),
+        );
+        wns.nodes.insert(
+            11,
+            make_rec(
+                NodeUpsert {
+                    node_id: 11,
+                    parent_id: 10,
+                    entity_id: 101,
+                    is_visual: false,
+                    name: "box_link".into(),
+                    local_pose: Pose3d::default(),
+                    local_scale: Vec3d { x: 1.0, y: 1.0, z: 1.0 },
+                    ..Default::default()
+                },
+                false,
+            ),
+        );
+        wns.nodes.insert(
+            12,
+            make_rec(
+                NodeUpsert {
+                    node_id: 12,
+                    parent_id: 11,
+                    entity_id: 102,
+                    is_visual: true,
+                    name: "box_vis".into(),
+                    local_pose: Pose3d::default(),
+                    local_scale: Vec3d { x: 2.0, y: 1.0, z: 0.5 },
+                    geom_kind: GeometryKind::Box,
+                    geom_params: [1.0, 1.0, 1.0, 0.0],
+                    ..Default::default()
+                },
+                false,
+            ),
+        );
+        // Loaded MeshUri Visual (id=21)
+        wns.nodes.insert(
+            21,
+            make_rec(
+                NodeUpsert {
+                    node_id: 21,
+                    parent_id: 0,
+                    entity_id: 200,
+                    is_visual: true,
+                    name: "loaded_gltf_vis".into(),
+                    local_pose: Pose3d {
+                        px: 10.0,
+                        py: 0.0,
+                        pz: 0.0,
+                        qx: 0.0,
+                        qy: 0.0,
+                        qz: 0.0,
+                        qw: 1.0,
+                    },
+                    local_scale: Vec3d { x: 2.0, y: 2.0, z: 2.0 },
+                    geom_kind: GeometryKind::MeshUri,
+                    ..Default::default()
+                },
+                true,
+            ),
+        );
+        // Unloaded async MeshUri Visual (id=22, no ECS Mesh3d spawned yet)
+        wns.nodes.insert(
+            22,
+            make_rec(
+                NodeUpsert {
+                    node_id: 22,
+                    parent_id: 0,
+                    entity_id: 201,
+                    is_visual: true,
+                    name: "unloaded_gltf_vis".into(),
+                    local_pose: Pose3d::default(),
+                    local_scale: Vec3d { x: 1.0, y: 1.0, z: 1.0 },
+                    geom_kind: GeometryKind::MeshUri,
+                    ..Default::default()
+                },
+                true,
+            ),
+        );
+        state.namespaces.insert("world".into(), wns);
+
+        let mut qs = world.query::<(
+            &GlobalTransform,
+            &Mesh3d,
+            Option<&V2VisualMeta>,
+            Option<&InheritedVisibility>,
+        )>();
+        let q = qs.query(&world);
+        let req = encode_scene_meta_request(&SceneMetaRequest {
+            client_id: 2,
+            ..Default::default()
+        });
+        let rep_bytes = state.handle_scene_meta(&req, &meshes, &q, &HashMap::new());
+        let rep = decode_scene_meta_reply(&rep_bytes).expect("decode SceneMetaReply");
+
+        let find = |nid: u64| rep.entries.iter().find(|e| e.visual_id == nid).unwrap();
+
+        // 1. Rotated box visual (2x1x0.5): tight unscaled local AABB is invariant under 45° rotation!
+        let vis = find(12);
+        assert!(vis.has_local_aabb);
+        assert!((vis.local_aabb_min.x - (-1.0)).abs() < 1e-4);
+        assert!((vis.local_aabb_max.x - 1.0).abs() < 1e-4);
+        assert!((vis.local_aabb_min.y - (-0.5)).abs() < 1e-4);
+        assert!((vis.local_aabb_max.y - 0.5).abs() < 1e-4);
+        assert!((vis.local_aabb_min.z - (-0.25)).abs() < 1e-4);
+        assert!((vis.local_aabb_max.z - 0.25).abs() < 1e-4);
+        // World AABB expands by (1.0 + 0.5) * cos(45°) = 1.06066 in X and Y around (3, 4, 5)
+        let exp_xy = 1.5 * std::f64::consts::FRAC_1_SQRT_2;
+        assert!((vis.aabb_min.x - (3.0 - exp_xy)).abs() < 1e-3);
+        assert!((vis.aabb_max.x - (3.0 + exp_xy)).abs() < 1e-3);
+
+        // 2. Parent model & link aggregate descendant tight local AABB cleanly
+        let model = find(10);
+        assert!(model.has_local_aabb);
+        assert!((model.local_aabb_min.x - (-1.0)).abs() < 1e-4);
+        assert!((model.local_aabb_max.x - 1.0).abs() < 1e-4);
+        assert!((model.local_aabb_min.y - (-0.5)).abs() < 1e-4);
+        assert!((model.local_aabb_max.y - 0.5).abs() < 1e-4);
+
+        // 3. Loaded MeshUri visual uses real scaled ECS vertex bounds (NOT [-0.5..+0.5]!)
+        let loaded = find(21);
+        assert!(loaded.has_local_aabb);
+        assert!((loaded.local_aabb_min.x - (-0.4)).abs() < 1e-4);
+        assert!((loaded.local_aabb_max.x - 1.6).abs() < 1e-4);
+        assert!((loaded.local_aabb_min.y - (-0.2)).abs() < 1e-4);
+        assert!((loaded.local_aabb_max.y - 1.0).abs() < 1e-4);
+        assert!((loaded.local_aabb_min.z - 0.0).abs() < 1e-4);
+        assert!((loaded.local_aabb_max.z - 2.8).abs() < 1e-4);
+
+        // 4. Unloaded async MeshUri visual reports has_local_aabb == false so RenderUtil retries
+        let unloaded = find(22);
+        assert!(!unloaded.has_local_aabb);
+    }
+
+    #[test]
+    fn test_noop_transform_suppression_and_inline_world_mat() {
+        let mut state = make_test_v2_state();
+        let mut wns = NamespaceState {
+            prefix: "world".into(),
+            ..Default::default()
+        };
+        let dummy_ent = Entity::from_bits(7);
+        wns.nodes.insert(
+            5,
+            NodeRecord {
+                spec: NodeUpsert {
+                    node_id: 5,
+                    parent_id: 0,
+                    entity_id: 50,
+                    is_visual: true,
+                    name: "moving_box".into(),
+                    local_pose: Pose3d {
+                        px: 1.0,
+                        py: 2.0,
+                        pz: 3.0,
+                        qx: 0.0,
+                        qy: 0.0,
+                        qz: 0.0,
+                        qw: 1.0,
+                    },
+                    local_scale: Vec3d { x: 1.0, y: 1.0, z: 1.0 },
+                    geom_kind: GeometryKind::Box,
+                    ..Default::default()
+                },
+                entity: dummy_ent,
+                mesh_child: None,
+                is_gltf: false,
+                geom_scale: Vec3::ONE,
+                base_mat_handle: None,
+                lin_vel_gz: Vec3::ZERO,
+                ang_vel_gz: Vec3::ZERO,
+                instance_id: 1,
+                flags_version: 0,
+            },
+        );
+        state.namespaces.insert("world".into(), wns);
+
+        // Verify pose3d_approx_eq and compute_world_mat_bevy (Gazebo (1,2,3) -> Bevy (1,3,-2))
+        let p0 = Pose3d {
+            px: 1.0,
+            py: 2.0,
+            pz: 3.0,
+            qx: 0.0,
+            qy: 0.0,
+            qz: 0.0,
+            qw: 1.0,
+        };
+        let p_same = Pose3d {
+            px: 1.0 + 1e-9,
+            py: 2.0,
+            pz: 3.0,
+            qx: 0.0,
+            qy: 0.0,
+            qz: 0.0,
+            qw: -1.0, // opposite sign quaternion represents the same rotation!
+        };
+        assert!(pose3d_approx_eq(&p0, &p_same));
+        let p_moved = Pose3d {
+            px: 4.5,
+            ..p0
+        };
+        assert!(!pose3d_approx_eq(&p0, &p_moved));
+
+        let m = state.compute_world_mat_bevy("world", 5);
+        let t = m.w_axis.truncate();
+        assert!((t.x - 1.0).abs() < 1e-5);
+        assert!((t.y - 3.0).abs() < 1e-5);
+        assert!((t.z - (-2.0)).abs() < 1e-5);
     }
 }
