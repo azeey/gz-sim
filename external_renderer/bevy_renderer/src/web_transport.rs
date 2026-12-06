@@ -421,6 +421,7 @@ mod wasm_impl {
                                 payload: payload.to_vec(),
                                 reply_tx: rtx,
                                 rx_at: Instant::now(),
+                                is_inproc: false,
                             };
                             let target_tx = if kind == RpcKind::SensorBatch {
                                 &self.sensor_tx
@@ -541,6 +542,7 @@ mod wasm_impl {
                                 payload: payload.to_vec(),
                                 reply_tx: rtx,
                                 rx_at: Instant::now(),
+                                is_inproc: false,
                             };
                             if kind == RpcKind::SensorBatch {
                                 let _ = sensor_tx_c.send(rpc);

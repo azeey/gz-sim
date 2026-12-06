@@ -181,6 +181,7 @@ impl ClientRole {
 pub const TRANSPORT_SHM: u32 = 1 << 0;
 pub const TRANSPORT_VIDEO: u32 = 1 << 1;
 pub const TRANSPORT_GPU_ZEROCOPY: u32 = 1 << 2;
+pub const TRANSPORT_INPROC: u32 = 1 << 3;
 
 pub const CAP_RAY_TRACING: u64 = 1 << 0;
 pub const CAP_RAY_TABLE: u64 = 1 << 1;
@@ -1143,6 +1144,7 @@ pub enum BufferKind {
     DmaBufRing = 3,
     CudaIpcRing = 4,
     SharedArrayBuffer = 5,
+    InProcHeap = 6,
 }
 
 impl BufferKind {
@@ -1153,6 +1155,7 @@ impl BufferKind {
             3 => Self::DmaBufRing,
             4 => Self::CudaIpcRing,
             5 => Self::SharedArrayBuffer,
+            6 => Self::InProcHeap,
             _ => Self::InlineCpu,
         }
     }
@@ -3804,5 +3807,52 @@ mod tests {
         assert_eq!(dec, batch);
         assert_eq!(dec.results[0].rgb_buf.kind, BufferKind::SharedArrayBuffer);
         assert_eq!(dec.results[0].rgb_buf.pool_name, "sab:65536:524288");
+    }
+
+    #[test]
+    fn test_inproc_heap_descriptor_wire_parity() {
+        assert_eq!(BufferKind::InProcHeap as u8, 6);
+        assert_eq!(BufferKind::from_u8(6), BufferKind::InProcHeap);
+
+        let desc = ExternalBufferDescriptor {
+            kind: BufferKind::InProcHeap,
+            pool_id: 12,
+            generation: 1,
+            slot_index: 2,
+            frame_seq: 99,
+            byte_offset: 16384 + 2 * 65536,
+            byte_length: 320 * 240 * 4,
+            width: 320,
+            height: 240,
+            stride_bytes: 1280,
+            pixel_format: PF_R8G8B8A8,
+            iosurface_id: 0,
+            dma_buf_fd: -1,
+            sync_timeline_val: 99,
+            pool_name: "inproc:12:278528".into(),
+        };
+        assert!(desc.is_external());
+
+        let batch = SensorBatchResult {
+            world_epoch: 1,
+            batch_seq: 7,
+            sim_time: 0.5,
+            results: vec![SensorResultItem {
+                sensor_id: 42,
+                kind: SensorKind::Camera,
+                width: 320,
+                height: 240,
+                output_mask: SENSOR_OUT_RGBA,
+                pixel_format: PF_R8G8B8A8,
+                render_ms: 1.1,
+                rgb_buf: desc,
+                ..Default::default()
+            }],
+        };
+        let wire = encode_sensor_batch_result(&batch);
+        let dec = decode_sensor_batch_result(&wire).expect("decode InProcHeap SensorBatchResult");
+        assert_eq!(dec, batch);
+        assert_eq!(dec.results[0].rgb_buf.kind, BufferKind::InProcHeap);
+        assert_eq!(dec.results[0].rgb_buf.pool_name, "inproc:12:278528");
     }
 }

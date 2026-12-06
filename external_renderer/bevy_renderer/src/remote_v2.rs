@@ -92,6 +92,8 @@ use crossbeam_channel::Sender;
 use crossbeam_channel::{Receiver, bounded, unbounded};
 
 use crate::camera_control::{MainViewportCamera, ViewportEnabled};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::embedded_ffi::{InProcApiHandle, InProcQueryable, InProcSubscription, parse_v2_endpoint};
 use crate::env_map::{bevy_to_gz_dir, gz_to_bevy_dir};
 use crate::gi_bake::GiBakeState;
 use crate::protocol::{QUALITY_AGX, QUALITY_BLOOM, QUALITY_IBL, QUALITY_MSAA, QUALITY_SHADOWS};
@@ -104,7 +106,8 @@ use crate::quality::SSAO_RADIUS;
 use crate::scene_sync::{SceneSyncState, SdfLightMeta};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::sensor_ring::{
-    SENSOR_RING_SLOTS, SensorPoolManager, align_sensor_bytes, align_sensor_plane_offset,
+    GpuMappedBacking, InProcPoolAllocator, SENSOR_RING_SLOTS, SensorPoolManager,
+    align_sensor_bytes, align_sensor_plane_offset,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use crate::shm_ring::{
@@ -604,7 +607,7 @@ pub struct V2RectLightSpec {
     pub range: f32,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct V2ServerConfig {
     pub session: String,
     pub endpoint: String,
@@ -621,6 +624,12 @@ pub struct V2ServerConfig {
     pub max_frames: u64,
     pub verbose: bool,
     pub rect_lights: Vec<V2RectLightSpec>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) preopened_transport: Option<Arc<Mutex<Option<V2Transport>>>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) inproc_pool_allocator: Option<Arc<dyn InProcPoolAllocator>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) external_stop: Option<Arc<AtomicBool>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -641,9 +650,9 @@ pub(crate) struct PendingRpc {
     pub(crate) reply_tx: Sender<Vec<Vec<u8>>>,
     #[allow(dead_code)]
     pub(crate) rx_at: Instant,
+    #[allow(dead_code)]
+    pub(crate) is_inproc: bool,
 }
-
-static VISUAL_FLAGS_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 #[cfg(not(target_arch = "wasm32"))]
 static SENSOR_PROF_ENABLED: OnceLock<bool> = OnceLock::new();
@@ -866,14 +875,14 @@ fn sensor_prof_finish_reply(rx_at: Instant, zshim_reply_us: u64) {
 /// Condvar wake signal triggered whenever ANY Zenoh subscriber or queryable receives work.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
-struct WakeSignal {
+pub(crate) struct WakeSignal {
     mtx: Mutex<bool>,
     cv: Condvar,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl WakeSignal {
-    fn notify(&self) {
+    pub(crate) fn notify(&self) {
         if let Ok(mut guard) = self.mtx.lock() {
             *guard = true;
             self.cv.notify_one();
@@ -892,16 +901,40 @@ impl WakeSignal {
     }
 }
 
+/// Dual-homed publisher supporting `InProcBus`, `Zenoh`, or BOTH simultaneously.
 #[cfg(not(target_arch = "wasm32"))]
-struct V2Transport {
-    session: ZenohSession,
+pub(crate) struct V2Publisher {
+    zenoh: Option<ZenohPublisher>,
+    inproc: Option<(InProcApiHandle, String, String)>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl V2Publisher {
+    pub(crate) fn publish(&self, data: &[u8], prefer_shm: bool) {
+        if let Some((ref api, ref bus, ref topic)) = self.inproc {
+            let _ = api.publish(bus, topic, data);
+        }
+        if let Some(ref z) = self.zenoh {
+            z.publish(data, prefer_shm);
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct V2Transport {
+    session: Option<ZenohSession>,
+    inproc: Option<(InProcApiHandle, String)>,
     wake: Arc<WakeSignal>,
     stopping: Arc<AtomicBool>,
     reply_buf_pool: Arc<Mutex<Vec<Vec<u8>>>>,
+    _inproc_queryables: Vec<InProcQueryable>,
+    _inproc_delta_sub: Option<InProcSubscription>,
+    _inproc_disconnect_sub: Option<InProcSubscription>,
     _queryables: Vec<ZenohQueryable>,
-    _delta_sub: ZenohWakeSubscriber,
-    _disconnect_sub: ZenohWakeSubscriber,
+    _delta_sub: Option<ZenohWakeSubscriber>,
+    _disconnect_sub: Option<ZenohWakeSubscriber>,
     sensor_batch_rx: Receiver<PendingRpc>,
+    handshake_rx: Receiver<PendingRpc>,
     ctrl_rpc_rx: Receiver<PendingRpc>,
     delta_rx: Receiver<ReceivedSample>,
     disconnect_rx: Receiver<ReceivedSample>,
@@ -937,161 +970,333 @@ fn return_pooled_reply_buf(pool: &Arc<Mutex<Vec<Vec<u8>>>>, mut buf: Vec<u8>) {
 #[cfg(not(target_arch = "wasm32"))]
 impl V2Transport {
     fn open(session_name: &str, endpoint: &str) -> Option<Self> {
-        let session = ZenohSession::open(endpoint, true, 64 * 1024 * 1024)?;
-        let wake = Arc::new(WakeSignal::default());
-        let stopping = Arc::new(AtomicBool::new(false));
-        let reply_buf_pool: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+        Self::open_with_inproc(session_name, endpoint, None, None, None)
+    }
 
-        let (sensor_tx, sensor_batch_rx) = unbounded::<PendingRpc>();
-        let (ctrl_tx, ctrl_rpc_rx) = unbounded::<PendingRpc>();
-
-        let mut queryables = Vec::new();
-
-        let register_rpc = |qlist: &mut Vec<ZenohQueryable>,
-                            key: String,
-                            kind: RpcKind,
-                            tx: Sender<PendingRpc>|
-         -> bool {
-            let wake_c = wake.clone();
-            let stop_c = stopping.clone();
-            let pool_c = reply_buf_pool.clone();
-            let q = session.declare_queryable(&key, move |req_data, send_reply| {
-                if stop_c.load(Ordering::Acquire) {
-                    return;
-                }
-                let rx_at = Instant::now();
-                let (rtx, rrx) = bounded::<Vec<Vec<u8>>>(1);
-                let rpc = PendingRpc {
-                    kind,
-                    payload: req_data.to_vec(),
-                    reply_tx: rtx,
-                    rx_at,
-                };
-                if tx.send(rpc).is_err() {
-                    return;
-                }
-                wake_c.notify();
-                // Wait cleanly in short increments so shutdown never hangs Zenoh workers.
-                let deadline = Instant::now() + Duration::from_secs(30);
-                while Instant::now() < deadline {
-                    if stop_c.load(Ordering::Acquire) {
-                        return;
-                    }
-                    match rrx.recv_timeout(Duration::from_millis(50)) {
-                        Ok(chunks) => {
-                            let t_rep = Instant::now();
-                            for chunk in chunks {
-                                send_reply(&chunk, chunk.len() >= 4096);
-                                if kind == RpcKind::SensorBatch {
-                                    return_pooled_reply_buf(&pool_c, chunk);
-                                }
-                            }
-                            if kind == RpcKind::SensorBatch {
-                                sensor_prof_finish_reply(rx_at, t_rep.elapsed().as_micros() as u64);
-                            }
-                            return;
-                        }
-                        Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
-                        Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return,
-                    }
-                }
-            });
-            if let Some(q) = q {
-                qlist.push(q);
-                true
-            } else {
-                false
-            }
-        };
-
-        let mut ok = true;
-        ok &= register_rpc(
-            &mut queryables,
-            topics::handshake_query(session_name),
-            RpcKind::Handshake,
-            ctrl_tx.clone(),
-        );
-        ok &= register_rpc(
-            &mut queryables,
-            topics::snapshot_query(session_name),
-            RpcKind::Snapshot,
-            ctrl_tx.clone(),
-        );
-        ok &= register_rpc(
-            &mut queryables,
-            topics::scene_meta_query(session_name),
-            RpcKind::SceneMeta,
-            ctrl_tx.clone(),
-        );
-        ok &= register_rpc(
-            &mut queryables,
-            topics::ray_pick_query(session_name),
-            RpcKind::RayPick,
-            ctrl_tx.clone(),
-        );
-        ok &= register_rpc(
-            &mut queryables,
-            topics::sensor_batch_query(session_name),
-            RpcKind::SensorBatch,
-            sensor_tx,
-        );
-        ok &= register_rpc(
-            &mut queryables,
-            topics::viewport_config_query(session_name),
-            RpcKind::ViewportConfig,
-            ctrl_tx.clone(),
-        );
-        ok &= register_rpc(
-            &mut queryables,
-            topics::asset_blob_query(session_name),
-            RpcKind::AssetBlob,
-            ctrl_tx.clone(),
-        );
-        ok &= register_rpc(
-            &mut queryables,
-            topics::renderer_settings_query(session_name),
-            RpcKind::RendererSettings,
-            ctrl_tx,
-        );
-        if !ok {
-            error!("[bevy-v2] Failed to register one or more Zenoh v2 queryables");
+    pub(crate) fn open_with_inproc(
+        session_name: &str,
+        endpoint: &str,
+        inproc_api: Option<InProcApiHandle>,
+        external_stop: Option<Arc<AtomicBool>>,
+        external_wake: Option<Arc<WakeSignal>>,
+    ) -> Option<Self> {
+        let (inproc_bus_opt, zenoh_ep_opt) = parse_v2_endpoint(endpoint);
+        if inproc_bus_opt.is_some() && inproc_api.is_none() {
+            error!(
+                "[bevy-v2] Endpoint '{}' requires gz_inproc_api_t (embedded mode)",
+                endpoint
+            );
             return None;
         }
 
-        let wake_d = wake.clone();
-        let (_delta_sub, delta_rx) = session.declare_subscriber_with_wake(
-            &topics::scene_delta_pub(session_name),
-            move || wake_d.notify(),
-        )?;
+        let session = if let Some(ref z_ep) = zenoh_ep_opt {
+            Some(ZenohSession::open(z_ep, true, 64 * 1024 * 1024)?)
+        } else {
+            None
+        };
 
-        let wake_dc = wake.clone();
-        let (_disconnect_sub, disconnect_rx) = session.declare_subscriber_with_wake(
-            &topics::client_disconnect_pub(session_name),
-            move || wake_dc.notify(),
-        )?;
+        let wake = external_wake.unwrap_or_else(|| Arc::new(WakeSignal::default()));
+        let stopping = external_stop.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+        let reply_buf_pool: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let (sensor_tx, sensor_batch_rx) = unbounded::<PendingRpc>();
+        let (handshake_tx, handshake_rx) = unbounded::<PendingRpc>();
+        let (ctrl_tx, ctrl_rpc_rx) = unbounded::<PendingRpc>();
+        let (delta_tx, delta_rx) = unbounded::<ReceivedSample>();
+        let (disconnect_tx, disconnect_rx) = unbounded::<ReceivedSample>();
+
+        let rpc_specs: [(String, RpcKind, Sender<PendingRpc>); 8] = [
+            (topics::handshake_query(session_name), RpcKind::Handshake, handshake_tx),
+            (topics::snapshot_query(session_name), RpcKind::Snapshot, ctrl_tx.clone()),
+            (topics::scene_meta_query(session_name), RpcKind::SceneMeta, ctrl_tx.clone()),
+            (topics::ray_pick_query(session_name), RpcKind::RayPick, ctrl_tx.clone()),
+            (topics::sensor_batch_query(session_name), RpcKind::SensorBatch, sensor_tx),
+            (topics::viewport_config_query(session_name), RpcKind::ViewportConfig, ctrl_tx.clone()),
+            (topics::asset_blob_query(session_name), RpcKind::AssetBlob, ctrl_tx.clone()),
+            (topics::renderer_settings_query(session_name), RpcKind::RendererSettings, ctrl_tx),
+        ];
+
+        // 1. Register InProcBus queryables & subscribers if `inproc://<bus>` is enabled
+        let mut inproc_queryables = Vec::new();
+        let mut inproc_delta_sub = None;
+        let mut inproc_disconnect_sub = None;
+        let inproc_state = if let (Some(api), Some(bus)) = (inproc_api, inproc_bus_opt) {
+            for (key, kind, tx) in &rpc_specs {
+                let wake_c = wake.clone();
+                let stop_c = stopping.clone();
+                let pool_c = reply_buf_pool.clone();
+                let tx_c = tx.clone();
+                let kind_c = *kind;
+                let Some(q) = api.declare_queryable(&bus, key, move |req_data, timeout_ms, send_reply| {
+                    if stop_c.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let rx_at = Instant::now();
+                    let (rtx, rrx) = bounded::<Vec<Vec<u8>>>(1);
+                    let rpc = PendingRpc {
+                        kind: kind_c,
+                        payload: req_data.to_vec(),
+                        reply_tx: rtx,
+                        rx_at,
+                        is_inproc: true,
+                    };
+                    if tx_c.send(rpc).is_err() {
+                        return;
+                    }
+                    wake_c.notify();
+                    let wait_ms = if timeout_ms == 0 {
+                        30_000
+                    } else {
+                        timeout_ms.clamp(50, 60_000)
+                    };
+                    let deadline = Instant::now() + Duration::from_millis(wait_ms);
+                    while Instant::now() < deadline {
+                        if stop_c.load(Ordering::Acquire) {
+                            return;
+                        }
+                        let rem = deadline
+                            .saturating_duration_since(Instant::now())
+                            .min(Duration::from_millis(20));
+                        match rrx.recv_timeout(rem) {
+                            Ok(chunks) => {
+                                let t_rep = Instant::now();
+                                for chunk in chunks {
+                                    let _ = send_reply(&chunk);
+                                    if kind_c == RpcKind::SensorBatch {
+                                        return_pooled_reply_buf(&pool_c, chunk);
+                                    }
+                                }
+                                if kind_c == RpcKind::SensorBatch {
+                                    sensor_prof_finish_reply(rx_at, t_rep.elapsed().as_micros() as u64);
+                                }
+                                return;
+                            }
+                            Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+                            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return,
+                        }
+                    }
+                }) else {
+                    error!("[bevy-v2] Failed to register InProcBus queryable '{key}' on bus '{bus}'");
+                    return None;
+                };
+                inproc_queryables.push(q);
+            }
+
+            let d_tx = delta_tx.clone();
+            let wake_d = wake.clone();
+            inproc_delta_sub = api.subscribe(&bus, &topics::scene_delta_pub(session_name), move |data| {
+                let _ = d_tx.send(ReceivedSample {
+                    data: data.to_vec(),
+                    is_shm: false,
+                });
+                wake_d.notify();
+            });
+            if inproc_delta_sub.is_none() {
+                error!("[bevy-v2] Failed to subscribe to InProcBus scene_delta on bus '{bus}'");
+                return None;
+            }
+
+            let dc_tx = disconnect_tx.clone();
+            let wake_dc = wake.clone();
+            inproc_disconnect_sub =
+                api.subscribe(&bus, &topics::client_disconnect_pub(session_name), move |data| {
+                    let _ = dc_tx.send(ReceivedSample {
+                        data: data.to_vec(),
+                        is_shm: false,
+                    });
+                    wake_dc.notify();
+                });
+            if inproc_disconnect_sub.is_none() {
+                error!("[bevy-v2] Failed to subscribe to InProcBus client_disconnect on bus '{bus}'");
+                return None;
+            }
+
+            Some((api, bus))
+        } else {
+            None
+        };
+
+        // 2. Register Zenoh queryables & subscribers if external Zenoh endpoint is enabled
+        let mut queryables = Vec::new();
+        let mut delta_sub = None;
+        let mut disconnect_sub = None;
+        if let Some(ref z_sess) = session {
+            for (key, kind, tx) in &rpc_specs {
+                let wake_c = wake.clone();
+                let stop_c = stopping.clone();
+                let pool_c = reply_buf_pool.clone();
+                let tx_c = tx.clone();
+                let kind_c = *kind;
+                let Some(q) = z_sess.declare_queryable(key, move |req_data, send_reply| {
+                    if stop_c.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let rx_at = Instant::now();
+                    let (rtx, rrx) = bounded::<Vec<Vec<u8>>>(1);
+                    let rpc = PendingRpc {
+                        kind: kind_c,
+                        payload: req_data.to_vec(),
+                        reply_tx: rtx,
+                        rx_at,
+                        is_inproc: false,
+                    };
+                    if tx_c.send(rpc).is_err() {
+                        return;
+                    }
+                    wake_c.notify();
+                    let deadline = Instant::now() + Duration::from_secs(30);
+                    while Instant::now() < deadline {
+                        if stop_c.load(Ordering::Acquire) {
+                            return;
+                        }
+                        match rrx.recv_timeout(Duration::from_millis(50)) {
+                            Ok(chunks) => {
+                                let t_rep = Instant::now();
+                                for chunk in chunks {
+                                    send_reply(&chunk, chunk.len() >= 4096);
+                                    if kind_c == RpcKind::SensorBatch {
+                                        return_pooled_reply_buf(&pool_c, chunk);
+                                    }
+                                }
+                                if kind_c == RpcKind::SensorBatch {
+                                    sensor_prof_finish_reply(rx_at, t_rep.elapsed().as_micros() as u64);
+                                }
+                                return;
+                            }
+                            Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+                            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return,
+                        }
+                    }
+                }) else {
+                    error!("[bevy-v2] Failed to register Zenoh v2 queryable '{key}'");
+                    return None;
+                };
+                queryables.push(q);
+            }
+
+            let wake_d = wake.clone();
+            let (z_dsub, z_drx) = z_sess.declare_subscriber_with_wake(
+                &topics::scene_delta_pub(session_name),
+                move || wake_d.notify(),
+            )?;
+            // Forward Zenoh subscriber samples into the unified delta channel cleanly via a tiny
+            // helper only when dual-homed; in pure Zenoh mode we avoid any extra thread!
+            if inproc_state.is_some() {
+                let d_tx = delta_tx;
+                let wake_f = wake.clone();
+                std::thread::Builder::new()
+                    .name(format!("gz-bevy-zdelta-{session_name}"))
+                    .spawn(move || {
+                        while let Ok(s) = z_drx.recv() {
+                            if d_tx.send(s).is_err() {
+                                break;
+                            }
+                            wake_f.notify();
+                        }
+                    })
+                    .ok()?;
+                let wake_dc = wake.clone();
+                let (z_dcsub, z_dcrx) = z_sess.declare_subscriber_with_wake(
+                    &topics::client_disconnect_pub(session_name),
+                    move || wake_dc.notify(),
+                )?;
+                let dc_tx = disconnect_tx;
+                let wake_dcf = wake.clone();
+                std::thread::Builder::new()
+                    .name(format!("gz-bevy-zdc-{session_name}"))
+                    .spawn(move || {
+                        while let Ok(s) = z_dcrx.recv() {
+                            if dc_tx.send(s).is_err() {
+                                break;
+                            }
+                            wake_dcf.notify();
+                        }
+                    })
+                    .ok()?;
+                delta_sub = Some(z_dsub);
+                disconnect_sub = Some(z_dcsub);
+            } else {
+                let wake_dc = wake.clone();
+                let (z_dcsub, z_dcrx) = z_sess.declare_subscriber_with_wake(
+                    &topics::client_disconnect_pub(session_name),
+                    move || wake_dc.notify(),
+                )?;
+                info!(
+                    "[bevy-v2] Ready: session='{}' endpoint='{}' (Wire Protocol v2 + Tier 1 CPU SHM Ring)",
+                    session_name, endpoint
+                );
+                return Some(Self {
+                    session,
+                    inproc: None,
+                    wake,
+                    stopping,
+                    reply_buf_pool,
+                    _inproc_queryables: Vec::new(),
+                    _inproc_delta_sub: None,
+                    _inproc_disconnect_sub: None,
+                    _queryables: queryables,
+                    _delta_sub: Some(z_dsub),
+                    _disconnect_sub: Some(z_dcsub),
+                    sensor_batch_rx,
+                    handshake_rx,
+                    ctrl_rpc_rx,
+                    delta_rx: z_drx,
+                    disconnect_rx: z_dcrx,
+                });
+            }
+        }
 
         info!(
-            "[bevy-v2] Ready: session='{}' endpoint='{}' (Wire Protocol v2 + Tier 1 CPU SHM Ring)",
-            session_name, endpoint
+            "[bevy-v2] Ready: session='{}' endpoint='{}' (inproc={}, zenoh={})",
+            session_name,
+            endpoint,
+            inproc_state.is_some(),
+            session.is_some(),
         );
 
         Some(Self {
             session,
+            inproc: inproc_state,
             wake,
             stopping,
             reply_buf_pool,
+            _inproc_queryables: inproc_queryables,
+            _inproc_delta_sub: inproc_delta_sub,
+            _inproc_disconnect_sub: inproc_disconnect_sub,
             _queryables: queryables,
-            _delta_sub,
-            _disconnect_sub,
+            _delta_sub: delta_sub,
+            _disconnect_sub: disconnect_sub,
             sensor_batch_rx,
+            handshake_rx,
             ctrl_rpc_rx,
             delta_rx,
             disconnect_rx,
         })
     }
 
+    fn has_inproc(&self) -> bool {
+        self.inproc.is_some()
+    }
+
+    fn declare_publisher_ex(&self, key_expr: &str, block_on_congestion: bool) -> Option<V2Publisher> {
+        let zenoh = self
+            .session
+            .as_ref()
+            .and_then(|s| s.declare_publisher_ex(key_expr, block_on_congestion));
+        let inproc = self
+            .inproc
+            .as_ref()
+            .map(|(api, bus)| (*api, bus.clone(), key_expr.to_string()));
+        if zenoh.is_none() && inproc.is_none() {
+            None
+        } else {
+            Some(V2Publisher { zenoh, inproc })
+        }
+    }
+
     fn has_pending_work(&self) -> bool {
         !self.sensor_batch_rx.is_empty()
+            || !self.handshake_rx.is_empty()
             || !self.ctrl_rpc_rx.is_empty()
             || !self.delta_rx.is_empty()
             || !self.disconnect_rx.is_empty()
@@ -1104,6 +1309,7 @@ impl V2Transport {
     /// disrupt Bevy's TAA history ping-pong.
     fn has_urgent_work(&self) -> bool {
         !self.sensor_batch_rx.is_empty()
+            || !self.handshake_rx.is_empty()
             || !self.ctrl_rpc_rx.is_empty()
             || !self.disconnect_rx.is_empty()
     }
@@ -3746,6 +3952,7 @@ struct ClientSession {
     namespace_prefix: String,
     client_name: String,
     asset_root_uris: Vec<String>,
+    supported_transports: u32,
     last_activity: Instant,
     last_seq: u64,
     last_epoch: u64,
@@ -3821,7 +4028,7 @@ struct ViewportState {
     cam_entity: Entity,
     color_image: Handle<Image>,
     shm_writer: Arc<Mutex<ShmViewportWriter>>,
-    notify_pub: Option<Arc<ZenohPublisher>>,
+    notify_pub: Option<Arc<V2Publisher>>,
     generation: u32,
     frame_id: Arc<AtomicU64>,
     width: u32,
@@ -3873,7 +4080,7 @@ pub struct V2ViewportRenderJob {
     pub pixel_format: ShmPixelFormat,
     pub color_image_id: AssetId<Image>,
     pub shm_writer: Arc<Mutex<ShmViewportWriter>>,
-    pub notify_pub: Option<Arc<ZenohPublisher>>,
+    pub(crate) notify_pub: Option<Arc<V2Publisher>>,
     pub frame_id_counter: Arc<AtomicU64>,
     pub fps_state: Arc<Mutex<ViewportFpsState>>,
     pub sync_reply: Option<(Sender<Vec<Vec<u8>>>, ViewportConfigReply)>,
@@ -3956,6 +4163,8 @@ struct DeferredSensorBatch {
     reply_tx: Sender<Vec<Vec<u8>>>,
     #[allow(dead_code)]
     rx_at: Instant,
+    #[allow(dead_code)]
+    is_inproc: bool,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -4065,6 +4274,11 @@ pub struct V2ServerState {
     rt_gpu: Arc<Mutex<V2RaytraceGpuState>>,
     #[cfg(not(target_arch = "wasm32"))]
     sensor_pools: Arc<Mutex<SensorPoolManager>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    sensor_pools_inproc: Option<Arc<Mutex<SensorPoolManager>>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    external_stop: Option<Arc<AtomicBool>>,
+    visual_flags_epoch: u64,
     deferred_sensor_batches: VecDeque<DeferredSensorBatch>,
     #[cfg(target_arch = "wasm32")]
     sensor_frames_rendered: Arc<AtomicU64>,
@@ -4103,10 +4317,27 @@ pub struct V2ServerState {
 }
 
 impl V2ServerState {
-    pub fn new(cfg: V2ServerConfig) -> Self {
+    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+    pub fn new(mut cfg: V2ServerConfig) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        let transport = cfg
+            .preopened_transport
+            .take()
+            .and_then(|m| m.lock().ok().and_then(|mut g| g.take()))
+            .or_else(|| V2Transport::open(&cfg.session, &cfg.endpoint));
+        #[cfg(target_arch = "wasm32")]
         let transport = V2Transport::open(&cfg.session, &cfg.endpoint);
         #[cfg(not(target_arch = "wasm32"))]
         let sensor_pools = Arc::new(Mutex::new(SensorPoolManager::new(cfg.session.clone())));
+        #[cfg(not(target_arch = "wasm32"))]
+        let sensor_pools_inproc = cfg.inproc_pool_allocator.as_ref().map(|alloc| {
+            Arc::new(Mutex::new(SensorPoolManager::new_inproc(
+                cfg.session.clone(),
+                alloc.clone(),
+            )))
+        });
+        #[cfg(not(target_arch = "wasm32"))]
+        let external_stop = cfg.external_stop.clone();
         Self {
             cfg,
             transport,
@@ -4140,6 +4371,11 @@ impl V2ServerState {
             rt_gpu: Arc::new(Mutex::new(V2RaytraceGpuState::default())),
             #[cfg(not(target_arch = "wasm32"))]
             sensor_pools,
+            #[cfg(not(target_arch = "wasm32"))]
+            sensor_pools_inproc,
+            #[cfg(not(target_arch = "wasm32"))]
+            external_stop,
+            visual_flags_epoch: 1,
             deferred_sensor_batches: VecDeque::new(),
             #[cfg(target_arch = "wasm32")]
             sensor_frames_rendered: Arc::new(AtomicU64::new(0)),
@@ -4199,6 +4435,41 @@ impl V2ServerState {
             | CAP_HDRI_SKY
             | CAP_SEGMENTATION
             | CAP_THERMAL
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    fn is_stopping(&self) -> bool {
+        self.external_stop
+            .as_ref()
+            .is_some_and(|s| s.load(Ordering::Acquire))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn sensor_pools_for(&self, is_inproc_rpc: bool, client_id: u64) -> Arc<Mutex<SensorPoolManager>> {
+        let client_inproc = is_inproc_rpc
+            || self
+                .clients
+                .get(&client_id)
+                .is_some_and(|c| (c.supported_transports & TRANSPORT_INPROC) != 0);
+        if client_inproc {
+            if let Some(ref p) = self.sensor_pools_inproc {
+                return p.clone();
+            }
+        }
+        self.sensor_pools.clone()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn remove_sensor_pools(&self, sensor_id: u64) {
+        if let Ok(mut pools) = self.sensor_pools.lock() {
+            pools.remove_sensor(sensor_id);
+        }
+        if let Some(ref p) = self.sensor_pools_inproc {
+            if let Ok(mut pools) = p.lock() {
+                pools.remove_sensor(sensor_id);
+            }
+        }
     }
 
     fn touch_client(&mut self, client_id: u64) {
@@ -4269,9 +4540,7 @@ impl V2ServerState {
         }
         for (sid, s) in ns.sensors.drain() {
             #[cfg(not(target_arch = "wasm32"))]
-            if let Ok(mut pools) = self.sensor_pools.lock() {
-                pools.remove_sensor(sid);
-            }
+            self.remove_sensor_pools(sid);
             #[cfg(target_arch = "wasm32")]
             crate::sab_ring::sab_sensor_remove(sid);
             if let Some(ent) = s.cam_entity {
@@ -4869,9 +5138,7 @@ impl V2ServerState {
             if let Some(ns) = self.namespaces.get_mut(&ns_prefix) {
                 if let Some(s) = ns.sensors.remove(&sid) {
                     #[cfg(not(target_arch = "wasm32"))]
-                    if let Ok(mut pools) = self.sensor_pools.lock() {
-                        pools.remove_sensor(sid);
-                    }
+                    self.remove_sensor_pools(sid);
                     #[cfg(target_arch = "wasm32")]
                     crate::sab_ring::sab_sensor_remove(sid);
                     if let Some(ent) = s.cam_entity {
@@ -4973,7 +5240,7 @@ impl V2ServerState {
         };
         if batch.nodes.iter().any(&allow_node) {
             sync.geometry_version = sync.geometry_version.wrapping_add(1);
-            VISUAL_FLAGS_EPOCH.fetch_add(1, Ordering::Release);
+            self.visual_flags_epoch = self.visual_flags_epoch.wrapping_add(1);
             structural_change = true;
         }
         for node in batch.nodes.iter().filter(|n| allow_node(n)) {
@@ -5074,7 +5341,7 @@ impl V2ServerState {
                 meta_q,
             );
             sync.geometry_version = sync.geometry_version.wrapping_add(1);
-            VISUAL_FLAGS_EPOCH.fetch_add(1, Ordering::Release);
+            self.visual_flags_epoch = self.visual_flags_epoch.wrapping_add(1);
         }
 
         (structural_change, mesh_transform_changed)
@@ -6501,11 +6768,21 @@ impl V2ServerState {
     // ========================================================================
 
     fn handle_handshake(&mut self, data: &[u8], commands: &mut Commands) -> Vec<u8> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let supported_transports = TRANSPORT_SHM
+            | if self.transport.as_ref().is_some_and(|t| t.has_inproc()) {
+                TRANSPORT_INPROC
+            } else {
+                0
+            };
+        #[cfg(target_arch = "wasm32")]
+        let supported_transports = TRANSPORT_SHM;
+
         let mut rep = HandshakeReply {
             protocol_version: PROTOCOL_VERSION_V2,
             accepted: 0,
             capabilities_mask: self.capabilities_mask(),
-            supported_transports: TRANSPORT_SHM,
+            supported_transports,
             backend_name: "gz_bevy_renderer(v2)".to_string(),
             ..Default::default()
         };
@@ -6653,6 +6930,7 @@ impl V2ServerState {
                 namespace_prefix: ns_prefix.clone(),
                 client_name: req.client_name,
                 asset_root_uris: req.asset_root_uris,
+                supported_transports: req.supported_transports,
                 last_activity: Instant::now(),
                 last_seq: 0,
                 last_epoch: self.world_epoch,
@@ -7414,12 +7692,11 @@ impl V2ServerState {
             quality.dirty = true;
 
             let notify_pub = self.transport.as_ref().and_then(|tr| {
-                tr.session
-                    .declare_publisher_ex(
-                        &topics::viewport_notify_pub(&self.cfg.session, cfg.camera_id),
-                        false,
-                    )
-                    .map(Arc::new)
+                tr.declare_publisher_ex(
+                    &topics::viewport_notify_pub(&self.cfg.session, cfg.camera_id),
+                    false,
+                )
+                .map(Arc::new)
             });
 
             if self.cfg.verbose {
@@ -8156,6 +8433,7 @@ impl V2ServerState {
         &mut self,
         job: &V2ComputeSensorJob,
         gpu_handles: &V2SharedGpuHandles,
+        pools: &Arc<Mutex<SensorPoolManager>>,
     ) -> SensorResultItem {
         let hits = if let Some((dev, queue)) = gpu_handles.0.get() {
             if let Ok(mut rt) = self.rt_gpu.lock() {
@@ -8166,7 +8444,7 @@ impl V2ServerState {
         } else {
             self.bvh.trace_rays_cpu(&job.params, &job.ray_table)
         };
-        hits_to_sensor_result_item(job, &hits, Some(&self.sensor_pools))
+        hits_to_sensor_result_item(job, &hits, Some(pools))
     }
 }
 
@@ -8688,16 +8966,22 @@ fn spawn_v2_anchor_camera_system(
     }
 }
 
+#[derive(SystemParam)]
+pub struct SyncV2Resources<'w> {
+    v2_state: Res<'w, V2ServerState>,
+    meshes: Res<'w, Assets<Mesh>>,
+    materials: ResMut<'w, Assets<StandardMaterial>>,
+    quality: Res<'w, QualityState>,
+    gi: Res<'w, GiBakeState>,
+}
+
 /// Propagates `V2VisualMeta` + `RenderLayers` + `VisualFlags` (transparency, depth_check,
 /// wireframe, cast_shadows) onto newly spawned glTF descendant `Mesh3d` entities AND updates
 /// existing meshes whenever `flags_version` increments, preserving original PBR base colors & textures!
 #[allow(clippy::type_complexity)]
 pub fn sync_v2_visual_overrides_system(
     mut commands: Commands,
-    meshes: Res<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
-    quality: Res<QualityState>,
-    gi: Res<GiBakeState>,
+    res: SyncV2Resources,
     parent_q: Query<&ChildOf>,
     meta_q: Query<&V2VisualMeta>,
     mut mesh_q: Query<(
@@ -8735,6 +9019,13 @@ pub fn sync_v2_visual_overrides_system(
     local_lights_q: Query<(), Or<(With<PointLight>, With<SpotLight>, With<RectLight>)>>,
     mut last_flags_epoch: Local<u64>,
 ) {
+    let SyncV2Resources {
+        v2_state,
+        meshes,
+        mut materials,
+        quality,
+        gi,
+    } = res;
     // Strip AtmosphereEnvironmentMapLight from the inactive v2 anchor camera so Bevy 0.20's
     // atmosphere probe pass cannot unwrap on an empty AtmosphereTransforms buffer during idle ticks.
     #[cfg(not(target_arch = "wasm32"))]
@@ -8917,7 +9208,7 @@ pub fn sync_v2_visual_overrides_system(
         }
     }
 
-    let cur_flags_epoch = VISUAL_FLAGS_EPOCH.load(Ordering::Acquire);
+    let cur_flags_epoch = v2_state.visual_flags_epoch;
     let flags_dirty = *last_flags_epoch != cur_flags_epoch;
     *last_flags_epoch = cur_flags_epoch;
 
@@ -9083,6 +9374,9 @@ pub fn sync_v2_visual_overrides_system(
 /// ticks that advance `FrameCount` and corrupt Bevy's TAA history ping-pong.
 #[cfg(not(target_arch = "wasm32"))]
 fn v2_pace_and_wake_system(state: Res<V2ServerState>) {
+    if state.is_stopping() {
+        return;
+    }
     let Some(ref tr) = state.transport else {
         return;
     };
@@ -9127,7 +9421,7 @@ fn v2_pace_and_wake_system(state: Res<V2ServerState>) {
             }
         }
         loop {
-            if tr.has_urgent_work() {
+            if state.is_stopping() || tr.has_urgent_work() {
                 return;
             }
             let now = Instant::now();
@@ -9292,6 +9586,10 @@ pub fn v2_server_update_system(
     } = queries;
     extracted.viewport_jobs.clear();
     extracted.sensor_batch = None;
+    if state.is_stopping() {
+        exit_writer.write(AppExit::Success);
+        return;
+    }
     let tick_start = Instant::now();
 
     let Some(world_root) = sync.world_root else {
@@ -9384,6 +9682,29 @@ pub fn v2_server_update_system(
     if state.last_gc_check.elapsed() >= Duration::from_millis(500) {
         state.gc_timed_out_clients(&mut commands);
         state.last_gc_check = Instant::now();
+    }
+
+    // 1.5. Answer Handshake RPCs immediately without waiting for env_warmup_ticks or
+    // structural flush ticks (Handshake mutates only client session metadata, never GPU state).
+    let handshakes: Vec<PendingRpc> = state
+        .transport
+        .as_ref()
+        .map(|tr| {
+            let mut out = Vec::new();
+            while let Ok(rpc) = tr.handshake_rx.try_recv() {
+                out.push(rpc);
+            }
+            out
+        })
+        .unwrap_or_default();
+    for rpc in handshakes {
+        let prev_epoch = state.world_epoch;
+        let rep = state.handle_handshake(&rpc.payload, &mut commands);
+        if state.world_epoch != prev_epoch {
+            sync.geometry_version = sync.geometry_version.wrapping_add(1);
+            quality.dirty = true;
+        }
+        let _ = rpc.reply_tx.send(vec![rep]);
     }
 
     // 2. Drain ALL pending SceneDeltaBatch updates before any RPC or sensor execution
@@ -9595,6 +9916,7 @@ pub fn v2_server_update_system(
                     trig,
                     reply_tx: rpc.reply_tx,
                     rx_at: rpc.rx_at,
+                    is_inproc: rpc.is_inproc,
                 });
             } else {
                 let empty = SensorBatchResult {
@@ -9841,13 +10163,14 @@ pub fn v2_server_update_system(
                 }
             }
 
+            let batch_pools = state.sensor_pools_for(sb.is_inproc, sb.trig.client_id);
             let wake_us = tick_start.saturating_duration_since(sb.rx_at).as_micros() as u64;
             if raster_jobs.is_empty() {
                 // Pure compute sensor batch (GpuRays / Thermal / Segmentation) -> run & reply IMMEDIATELY!
                 let n_compute = prepared_compute.len();
                 let tc = Instant::now();
                 for job in &prepared_compute {
-                    let r = state.execute_compute_job(job, &gpu_handles);
+                    let r = state.execute_compute_job(job, &gpu_handles, &batch_pools);
                     precomputed.push((job.item_index, r));
                 }
                 compute_us += tc.elapsed().as_micros() as u64;
@@ -9906,7 +10229,7 @@ pub fn v2_server_update_system(
                         if !prepared_compute.is_empty() {
                             let tc = Instant::now();
                             for extra in &prepared_compute {
-                                let r = state.execute_compute_job(extra, &gpu_handles);
+                                let r = state.execute_compute_job(extra, &gpu_handles, &batch_pools);
                                 precomputed.push((extra.item_index, r));
                             }
                             compute_us += tc.elapsed().as_micros() as u64;
@@ -9915,7 +10238,7 @@ pub fn v2_server_update_system(
                     } else {
                         let tc = Instant::now();
                         for job in &prepared_compute {
-                            let r = state.execute_compute_job(job, &gpu_handles);
+                            let r = state.execute_compute_job(job, &gpu_handles, &batch_pools);
                             precomputed.push((job.item_index, r));
                         }
                         compute_us += tc.elapsed().as_micros() as u64;
@@ -9957,7 +10280,7 @@ pub fn v2_server_update_system(
                     precomputed,
                     compute_jobs: pipelined_compute,
                     rt_gpu: state.rt_gpu.clone(),
-                    sensor_pools: state.sensor_pools.clone(),
+                    sensor_pools: batch_pools,
                     raster_jobs,
                     reply_tx: sb.reply_tx,
                     reply_buf_pool,
@@ -10509,6 +10832,7 @@ pub fn v2_server_update_system(
                     trig,
                     reply_tx: rpc.reply_tx,
                     rx_at: rpc.rx_at,
+                    is_inproc: rpc.is_inproc,
                 });
             } else {
                 let empty = SensorBatchResult {
@@ -10959,7 +11283,7 @@ pub(crate) fn drain_web_assets_system(
                     }
                     if spawned_any {
                         sync.geometry_version = sync.geometry_version.wrapping_add(1);
-                        VISUAL_FLAGS_EPOCH.fetch_add(1, Ordering::Release);
+                        state.visual_flags_epoch = state.visual_flags_epoch.wrapping_add(1);
                         info!("[bevy-v2-web] Loaded glTF '{uri}' -> '{canonical_url}'");
                     }
                 }
@@ -11063,7 +11387,7 @@ pub(crate) fn drain_web_assets_system(
                 }
                 if spawned_any {
                     sync.geometry_version = sync.geometry_version.wrapping_add(1);
-                    VISUAL_FLAGS_EPOCH.fetch_add(1, Ordering::Release);
+                    state.visual_flags_epoch = state.visual_flags_epoch.wrapping_add(1);
                 }
             }
             WebAssetEvent::TextureBytes {
@@ -11170,7 +11494,7 @@ struct InFlightViewportCopy {
     padded_bpr: u32,
     pixel_format: ShmPixelFormat,
     shm_writer: Arc<Mutex<ShmViewportWriter>>,
-    notify_pub: Option<Arc<ZenohPublisher>>,
+    notify_pub: Option<Arc<V2Publisher>>,
     frame_id_counter: Arc<AtomicU64>,
     fps_state: Arc<Mutex<ViewportFpsState>>,
     render_ms: f32,
@@ -11204,9 +11528,9 @@ struct MetalSensorSlotPool {
     generation: u32,
     slot_size: u64,
     // IMPORTANT: `buffers` MUST be declared before `_backing` so Rust drops all
-    // Metal `MTLBuffer` handles BEFORE `IosurfaceBacking::drop` calls `CFRelease`.
+    // Metal `MTLBuffer` handles BEFORE `GpuMappedBacking::drop` releases IOSurface/InProcHeap.
     buffers: [wgpu::Buffer; SENSOR_RING_SLOTS],
-    _backing: Arc<crate::sensor_ring::IosurfaceBacking>,
+    _backing: Arc<GpuMappedBacking>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -11217,7 +11541,7 @@ struct V2RenderPipelines {
     sensor_bufs: HashMap<u64, SensorRgbdGpuBufs>,
     sensor_depth_params: HashMap<u64, wgpu::Buffer>,
     #[cfg(target_os = "macos")]
-    metal_sensor_pools: HashMap<u64, MetalSensorSlotPool>,
+    metal_sensor_pools: HashMap<(u64, u32), MetalSensorSlotPool>,
     viewport_rings: HashMap<(u64, u64), ViewportStagingRing>,
 }
 
@@ -11357,15 +11681,16 @@ impl V2RenderPipelines {
         &mut self,
         dev: &wgpu::Device,
         sensor_id: u64,
-        backing: Arc<crate::sensor_ring::IosurfaceBacking>,
+        backing: Arc<GpuMappedBacking>,
         pool_id: u32,
         generation: u32,
         slot_size: u64,
         slot_offsets: [u64; SENSOR_RING_SLOTS],
     ) -> Option<&MetalSensorSlotPool> {
+        let key = (sensor_id, pool_id);
         let up_to_date = self
             .metal_sensor_pools
-            .get(&sensor_id)
+            .get(&key)
             .is_some_and(|p| {
                 p.pool_id == pool_id && p.generation == generation && p.slot_size == slot_size
             });
@@ -11429,7 +11754,7 @@ impl V2RenderPipelines {
             }
             let buffers: [wgpu::Buffer; SENSOR_RING_SLOTS] = wgpu_bufs.try_into().ok()?;
             self.metal_sensor_pools.insert(
-                sensor_id,
+                key,
                 MetalSensorSlotPool {
                     pool_id,
                     generation,
@@ -11439,7 +11764,7 @@ impl V2RenderPipelines {
                 },
             );
         }
-        self.metal_sensor_pools.get(&sensor_id)
+        self.metal_sensor_pools.get(&key)
     }
 
     fn get_or_create_viewport_ring(
@@ -11505,7 +11830,7 @@ fn publish_shm_frame_from_mapped(
     camera_id: u64,
     generation: u32,
     shm_writer: &Arc<Mutex<ShmViewportWriter>>,
-    notify_pub: &Option<Arc<ZenohPublisher>>,
+    notify_pub: &Option<Arc<V2Publisher>>,
     frame_id_counter: &Arc<AtomicU64>,
     fps_state: &Arc<Mutex<ViewportFpsState>>,
     raw_render_ms: f32,
@@ -14367,6 +14692,9 @@ mod tests {
             bvh: V2BvhCache::default(),
             rt_gpu: Arc::new(Mutex::new(V2RaytraceGpuState::default())),
             sensor_pools: Arc::new(Mutex::new(SensorPoolManager::new("test".into()))),
+            sensor_pools_inproc: None,
+            external_stop: None,
+            visual_flags_epoch: 1,
             deferred_sensor_batches: VecDeque::new(),
             consecutive_flush_ticks: 0,
             env_warmup_ticks: 0,
@@ -14662,6 +14990,9 @@ mod tests {
             bvh: V2BvhCache::default(),
             rt_gpu: Arc::new(Mutex::new(V2RaytraceGpuState::default())),
             sensor_pools: Arc::new(Mutex::new(SensorPoolManager::new("test".into()))),
+            sensor_pools_inproc: None,
+            external_stop: None,
+            visual_flags_epoch: 1,
             deferred_sensor_batches: VecDeque::new(),
             consecutive_flush_ticks: 0,
             env_warmup_ticks: 0,
@@ -14887,6 +15218,9 @@ mod tests {
             bvh: V2BvhCache::default(),
             rt_gpu: Arc::new(Mutex::new(V2RaytraceGpuState::default())),
             sensor_pools: Arc::new(Mutex::new(SensorPoolManager::new("test".into()))),
+            sensor_pools_inproc: None,
+            external_stop: None,
+            visual_flags_epoch: 1,
             deferred_sensor_batches: VecDeque::new(),
             consecutive_flush_ticks: 0,
             env_warmup_ticks: 0,

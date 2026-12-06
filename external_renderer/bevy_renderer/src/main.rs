@@ -612,23 +612,22 @@ fn run_protocol_v2(args: CliArgs) {
         .disable::<bevy::state::app::StatesPlugin>()
         .disable::<bevy::diagnostic::DiagnosticsPlugin>();
 
-    let v2_cfg = remote_v2::V2ServerConfig {
-        session: args.session.clone(),
-        endpoint: args.endpoint.clone(),
-        width: args.width,
-        height: args.height,
-        target_fps: args.fps,
-        client_timeout_sec: args.client_timeout_sec,
-        enable_default_viewport: args.enable_default_viewport,
-        screenshot_out: args.screenshot_out.clone(),
-        screenshot_after_frames: args.screenshot_after_frames,
-        exit_after_screenshot: args.exit_after_screenshot,
-        camera_pose_override: args.camera_pose_override,
-        camera_hfov: args.camera_hfov,
-        max_frames: args.max_frames,
-        verbose: args.verbose,
-        rect_lights: args.rect_lights.clone(),
-    };
+    let mut v2_cfg = remote_v2::V2ServerConfig::default();
+    v2_cfg.session = args.session.clone();
+    v2_cfg.endpoint = args.endpoint.clone();
+    v2_cfg.width = args.width;
+    v2_cfg.height = args.height;
+    v2_cfg.target_fps = args.fps;
+    v2_cfg.client_timeout_sec = args.client_timeout_sec;
+    v2_cfg.enable_default_viewport = args.enable_default_viewport;
+    v2_cfg.screenshot_out = args.screenshot_out.clone();
+    v2_cfg.screenshot_after_frames = args.screenshot_after_frames;
+    v2_cfg.exit_after_screenshot = args.exit_after_screenshot;
+    v2_cfg.camera_pose_override = args.camera_pose_override;
+    v2_cfg.camera_hfov = args.camera_hfov;
+    v2_cfg.max_frames = args.max_frames;
+    v2_cfg.verbose = args.verbose;
+    v2_cfg.rect_lights = args.rect_lights.clone();
 
     let mut app = App::new();
     app.add_plugins(default_plugins)

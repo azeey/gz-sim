@@ -138,6 +138,8 @@ pub mod camera_control {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod embedded_ffi;
 pub mod env_map;
 pub mod gi_bake;
 pub mod mipmap;

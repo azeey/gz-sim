@@ -7,9 +7,8 @@
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
-#[cfg(target_os = "macos")]
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 
 use crate::protocol_v2::{BufferKind, ExternalBufferDescriptor};
 
@@ -95,6 +94,98 @@ pub fn make_shm_sensor_name(session: &str, sensor_id: u64, generation: u32) -> S
         sensor_id % 100_000,
         generation % 10_000
     )
+}
+
+/// Format `ExternalBufferDescriptor::pool_name` for `BufferKind::InProcHeap` (6):
+/// `"inproc:<pool_id>:<byte_size>"`.
+pub fn format_inproc_pool_name(pool_id: u64, total_bytes: u64) -> String {
+    format!("inproc:{pool_id}:{total_bytes}")
+}
+
+/// Parse `"inproc:<pool_id>:<byte_size>"` back into `(pool_id, byte_size)`.
+pub fn parse_inproc_pool_name(name: &str) -> Option<(u64, u64)> {
+    let rest = name.strip_prefix("inproc:")?;
+    let (id_s, sz_s) = rest.split_once(':')?;
+    Some((id_s.parse::<u64>().ok()?, sz_s.parse::<u64>().ok()?))
+}
+
+/// Process-wide ref-counted 16 KiB-aligned in-process heap pool allocator
+/// (backed by `gz_inproc_api_t` when embedded inside `gz-sim`, or by a pure-Rust
+/// allocator in unit tests).
+pub trait InProcPoolAllocator: Send + Sync {
+    /// Allocate a 16 KiB-aligned pool of `bytes`, returning `(pool_id, ptr)` with refcount=1.
+    fn alloc_pool(&self, bytes: usize) -> Option<(u64, NonNull<u8>)>;
+    /// Retain an existing pool by `pool_id` (refcount++), returning `(ptr, bytes)`.
+    fn retain_pool(&self, pool_id: u64) -> Option<(NonNull<u8>, usize)>;
+    /// Release a reference to `pool_id` (frees underlying memory when refcount hits 0).
+    fn release_pool(&self, pool_id: u64);
+}
+
+/// Ref-counted ownership of a 16 KiB-aligned `InProcHeap` pool so both the
+/// producer `SensorBufferPoolWriter` and macOS Metal `newBufferWithBytesNoCopy`
+/// wrappers keep the heap allocation alive until every GPU command & buffer finishes.
+pub struct InProcHeapBacking {
+    allocator: Arc<dyn InProcPoolAllocator>,
+    pool_id: u64,
+    base: NonNull<u8>,
+    alloc_bytes: usize,
+}
+
+unsafe impl Send for InProcHeapBacking {}
+unsafe impl Sync for InProcHeapBacking {}
+
+impl InProcHeapBacking {
+    #[inline]
+    pub fn base_ptr(&self) -> *mut u8 {
+        self.base.as_ptr()
+    }
+
+    #[inline]
+    pub fn alloc_bytes(&self) -> usize {
+        self.alloc_bytes
+    }
+
+    #[inline]
+    pub fn pool_id(&self) -> u64 {
+        self.pool_id
+    }
+}
+
+impl Drop for InProcHeapBacking {
+    fn drop(&mut self) {
+        self.allocator.release_pool(self.pool_id);
+    }
+}
+
+/// Unified ref-counted GPU-mappable backing supporting BOTH macOS global `IOSurface`
+/// pools and 16 KiB page-aligned `InProcHeap` pools for zero-copy Metal `newBufferWithBytesNoCopy`.
+pub enum GpuMappedBacking {
+    #[cfg(target_os = "macos")]
+    Iosurface(IosurfaceBacking),
+    InProcHeap(InProcHeapBacking),
+}
+
+unsafe impl Send for GpuMappedBacking {}
+unsafe impl Sync for GpuMappedBacking {}
+
+impl GpuMappedBacking {
+    #[inline]
+    pub fn base_ptr(&self) -> *mut u8 {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::Iosurface(b) => b.base_ptr(),
+            Self::InProcHeap(b) => b.base_ptr(),
+        }
+    }
+
+    #[inline]
+    pub fn alloc_bytes(&self) -> usize {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::Iosurface(b) => b.alloc_bytes(),
+            Self::InProcHeap(b) => b.alloc_bytes(),
+        }
+    }
 }
 
 /// Resolve preferred external sensor buffer kind from
@@ -281,8 +372,7 @@ pub struct SensorBufferPoolWriter {
     pool_name: String,
     last_written_slot: u32,
     next_frame_seq: u64,
-    #[cfg(target_os = "macos")]
-    iosurface: Option<Arc<IosurfaceBacking>>,
+    gpu_backing: Option<Arc<GpuMappedBacking>>,
     #[cfg(target_os = "macos")]
     surface_locked: bool,
     #[cfg(unix)]
@@ -311,13 +401,53 @@ impl SensorBufferPoolWriter {
             pool_name: String::new(),
             last_written_slot: SENSOR_RING_SLOT_NONE,
             next_frame_seq: 0,
-            #[cfg(target_os = "macos")]
-            iosurface: None,
+            gpu_backing: None,
             #[cfg(target_os = "macos")]
             surface_locked: false,
             #[cfg(unix)]
             fd: -1,
         }
+    }
+
+    /// Create a zero-syscall 4-slot `BufferKind::InProcHeap` (6) sensor pool
+    /// backed by a ref-counted 16 KiB-aligned allocation from `InProcPoolAllocator`.
+    pub fn create_inproc(
+        &mut self,
+        min_slot_bytes: u64,
+        generation: u32,
+        allocator: Arc<dyn InProcPoolAllocator>,
+    ) -> bool {
+        self.close(true);
+        if min_slot_bytes == 0 {
+            return false;
+        }
+        let header_region = SENSOR_RING_SLOT_ALIGN;
+        let slot_bytes = align_sensor_bytes(min_slot_bytes, SENSOR_RING_SLOT_ALIGN);
+        let total_bytes = header_region + slot_bytes * (SENSOR_RING_SLOTS as u64);
+        let Some((pool_id, nn)) = allocator.alloc_pool(total_bytes as usize) else {
+            return false;
+        };
+        let backing = Arc::new(GpuMappedBacking::InProcHeap(InProcHeapBacking {
+            allocator,
+            pool_id,
+            base: nn,
+            alloc_bytes: total_bytes as usize,
+        }));
+        self.gpu_backing = Some(backing);
+        self.iosurface_id = 0;
+        self.base = Some(nn);
+        self.mapped_bytes = total_bytes as usize;
+        self.kind = BufferKind::InProcHeap;
+        self.pool_name = format_inproc_pool_name(pool_id, total_bytes);
+        self.init_header(
+            pool_id as u32,
+            generation,
+            BufferKind::InProcHeap,
+            slot_bytes,
+            total_bytes,
+            0,
+        );
+        true
     }
 
     pub fn create(
@@ -355,11 +485,13 @@ impl SensorBufferPoolWriter {
                     mac_iosurface::IOSurfaceUnlock(surf, 0, std::ptr::null_mut());
                     if let Some(nn) = NonNull::new(base_ptr) {
                         if sid != 0 {
-                            self.iosurface = Some(Arc::new(IosurfaceBacking {
-                                surf,
-                                base: nn,
-                                alloc_bytes,
-                            }));
+                            self.gpu_backing = Some(Arc::new(GpuMappedBacking::Iosurface(
+                                IosurfaceBacking {
+                                    surf,
+                                    base: nn,
+                                    alloc_bytes,
+                                },
+                            )));
                             self.iosurface_id = sid;
                             self.base = Some(nn);
                             self.mapped_bytes = alloc_bytes;
@@ -459,22 +591,32 @@ impl SensorBufferPoolWriter {
     }
 
     pub fn close(&mut self, unlink: bool) {
-        #[cfg(target_os = "macos")]
-        if let Some(backing) = self.iosurface.take() {
-            unsafe {
-                if self.surface_locked {
-                    mac_iosurface::IOSurfaceUnlock(
-                        backing.surf,
-                        mac_iosurface::K_IOSURFACE_LOCK_AVOID_SYNC,
-                        std::ptr::null_mut(),
-                    );
-                    self.surface_locked = false;
+        if let Some(backing) = self.gpu_backing.take() {
+            #[cfg(target_os = "macos")]
+            if let GpuMappedBacking::Iosurface(ref ios) = *backing {
+                unsafe {
+                    if self.surface_locked {
+                        mac_iosurface::IOSurfaceUnlock(
+                            ios.surf,
+                            mac_iosurface::K_IOSURFACE_LOCK_AVOID_SYNC,
+                            std::ptr::null_mut(),
+                        );
+                        self.surface_locked = false;
+                    }
                 }
             }
             drop(backing);
             self.iosurface_id = 0;
             self.base = None;
             self.mapped_bytes = 0;
+            self.pool_name.clear();
+            self.kind = BufferKind::InlineCpu;
+            self.pool_id = 0;
+            self.generation = 0;
+            self.slot_size_bytes = 0;
+            self.last_written_slot = SENSOR_RING_SLOT_NONE;
+            self.next_frame_seq = 0;
+            return;
         }
 
         #[cfg(unix)]
@@ -597,16 +739,16 @@ impl SensorBufferPoolWriter {
         }
     }
 
-    /// Returns the macOS `IOSurface` backing + 16 KiB-aligned slot offsets for
-    /// zero-copy GPU-direct Metal `newBufferWithBytesNoCopy` writes.
+    /// Returns a ref-counted GPU-mappable backing (`IOSurface` OR 16 KiB-aligned `InProcHeap`)
+    /// + 16 KiB-aligned slot offsets for zero-copy Metal `newBufferWithBytesNoCopy` writes.
     #[cfg(target_os = "macos")]
     pub fn iosurface_gpu_mapping(
         &self,
-    ) -> Option<(Arc<IosurfaceBacking>, u32, u32, u64, [u64; SENSOR_RING_SLOTS])> {
-        if self.kind != BufferKind::IosurfaceRing {
+    ) -> Option<(Arc<GpuMappedBacking>, u32, u32, u64, [u64; SENSOR_RING_SLOTS])> {
+        if !matches!(self.kind, BufferKind::IosurfaceRing | BufferKind::InProcHeap) {
             return None;
         }
-        let backing = self.iosurface.as_ref()?.clone();
+        let backing = self.gpu_backing.as_ref()?.clone();
         let hdr = self.header()?;
         Some((
             backing,
@@ -682,15 +824,17 @@ impl SensorBufferPoolWriter {
 
         #[cfg(target_os = "macos")]
         if self.kind == BufferKind::IosurfaceRing {
-            if let Some(ref backing) = self.iosurface {
-                unsafe {
-                    mac_iosurface::IOSurfaceLock(
-                        backing.surf,
-                        mac_iosurface::K_IOSURFACE_LOCK_AVOID_SYNC,
-                        std::ptr::null_mut(),
-                    );
+            if let Some(ref backing) = self.gpu_backing {
+                if let GpuMappedBacking::Iosurface(ref ios) = **backing {
+                    unsafe {
+                        mac_iosurface::IOSurfaceLock(
+                            ios.surf,
+                            mac_iosurface::K_IOSURFACE_LOCK_AVOID_SYNC,
+                            std::ptr::null_mut(),
+                        );
+                    }
+                    self.surface_locked = true;
                 }
-                self.surface_locked = true;
             }
         }
 
@@ -720,13 +864,15 @@ impl SensorBufferPoolWriter {
 
         #[cfg(target_os = "macos")]
         if self.kind == BufferKind::IosurfaceRing && self.surface_locked {
-            if let Some(ref backing) = self.iosurface {
-                unsafe {
-                    mac_iosurface::IOSurfaceUnlock(
-                        backing.surf,
-                        mac_iosurface::K_IOSURFACE_LOCK_AVOID_SYNC,
-                        std::ptr::null_mut(),
-                    );
+            if let Some(ref backing) = self.gpu_backing {
+                if let GpuMappedBacking::Iosurface(ref ios) = **backing {
+                    unsafe {
+                        mac_iosurface::IOSurfaceUnlock(
+                            ios.surf,
+                            mac_iosurface::K_IOSURFACE_LOCK_AVOID_SYNC,
+                            std::ptr::null_mut(),
+                        );
+                    }
                 }
             }
             self.surface_locked = false;
@@ -784,6 +930,8 @@ impl Drop for SensorBufferPoolWriter {
     }
 }
 
+static NEXT_POOL_MGR_INSTANCE: AtomicU32 = AtomicU32::new(1);
+
 /// Persistent per-sensor pool manager shared between MainWorld (compute-only fast path)
 /// and RenderWorld (`v2_render_finish_system`).
 pub struct SensorPoolManager {
@@ -791,6 +939,7 @@ pub struct SensorPoolManager {
     pid_tag: String,
     pool_id_prefix: u32,
     preferred_kind: BufferKind,
+    inproc_alloc: Option<Arc<dyn InProcPoolAllocator>>,
     next_pool_seq: u32,
     pools: HashMap<u64, SensorBufferPoolWriter>,
 }
@@ -798,19 +947,33 @@ pub struct SensorPoolManager {
 impl SensorPoolManager {
     pub fn new(session: String) -> Self {
         let pid = std::process::id();
-        let pid_tag = format!("{session}_p{pid}");
-        // Embed a 16-bit per-process tag in the upper half of pool_id so multiple
-        // concurrent worker processes sharing the same `--session` never emit the
-        // same `pool_id` or POSIX SHM segment name.
+        let inst = NEXT_POOL_MGR_INSTANCE.fetch_add(1, Ordering::Relaxed);
+        let pid_tag = format!("{session}_p{pid}_i{inst}");
+        // Embed a 16-bit per-process/per-instance tag in the upper half of pool_id so
+        // multiple concurrent worker processes OR intra-process embedded Bevy Apps sharing
+        // the same `--session` never collide on `pool_id` or POSIX SHM segment names.
         let prefix_hi = (sensor_ring_hash32(&pid_tag) & 0xFFFF).max(1) << 16;
         Self {
             session,
             pid_tag,
             pool_id_prefix: prefix_hi,
             preferred_kind: preferred_sensor_buffer_kind(),
+            inproc_alloc: None,
             next_pool_seq: 1,
             pools: HashMap::new(),
         }
+    }
+
+    /// Create a pool manager backed by `BufferKind::InProcHeap` (6) using the host's
+    /// process-wide 16 KiB-aligned ref-counted `InProcPoolAllocator`.
+    /// Respects `GZ_RENDERING_REMOTE_SENSOR_BUFFER=inline` if explicitly forced off.
+    pub fn new_inproc(session: String, allocator: Arc<dyn InProcPoolAllocator>) -> Self {
+        let mut mgr = Self::new(session);
+        if mgr.preferred_kind != BufferKind::InlineCpu {
+            mgr.preferred_kind = BufferKind::InProcHeap;
+        }
+        mgr.inproc_alloc = Some(allocator);
+        mgr
     }
 
     #[inline]
@@ -856,15 +1019,24 @@ impl SensorPoolManager {
                     (pid, 1)
                 }
             };
-            let shm_name = make_shm_sensor_name(&self.pid_tag, sensor_id, next_gen);
             let mut writer = SensorBufferPoolWriter::new();
-            if !writer.create(
-                pool_id,
-                min_slot_bytes,
-                &shm_name,
-                next_gen,
-                self.preferred_kind,
-            ) {
+            let ok = if self.preferred_kind == BufferKind::InProcHeap {
+                if let Some(ref alloc) = self.inproc_alloc {
+                    writer.create_inproc(min_slot_bytes, next_gen, alloc.clone())
+                } else {
+                    false
+                }
+            } else {
+                let shm_name = make_shm_sensor_name(&self.pid_tag, sensor_id, next_gen);
+                writer.create(
+                    pool_id,
+                    min_slot_bytes,
+                    &shm_name,
+                    next_gen,
+                    self.preferred_kind,
+                )
+            };
+            if !ok {
                 return None;
             }
             self.pools.insert(sensor_id, writer);
@@ -1293,5 +1465,127 @@ mod tests {
         drop(writer);
         assert!(!backing.base_ptr().is_null());
         drop(backing);
+    }
+
+    struct TestInProcAllocator {
+        next_id: AtomicU64,
+        pools: std::sync::Mutex<HashMap<u64, (*mut u8, usize, u32)>>,
+    }
+
+    unsafe impl Send for TestInProcAllocator {}
+    unsafe impl Sync for TestInProcAllocator {}
+
+    impl TestInProcAllocator {
+        fn new() -> Self {
+            Self {
+                next_id: AtomicU64::new(1),
+                pools: std::sync::Mutex::new(HashMap::new()),
+            }
+        }
+        fn live_count(&self) -> usize {
+            self.pools.lock().unwrap().len()
+        }
+    }
+
+    impl InProcPoolAllocator for TestInProcAllocator {
+        fn alloc_pool(&self, bytes: usize) -> Option<(u64, NonNull<u8>)> {
+            let layout = std::alloc::Layout::from_size_align(bytes, SENSOR_RING_SLOT_ALIGN as usize).ok()?;
+            let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+            let nn = NonNull::new(ptr)?;
+            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            self.pools.lock().unwrap().insert(id, (ptr, bytes, 1));
+            Some((id, nn))
+        }
+        fn retain_pool(&self, pool_id: u64) -> Option<(NonNull<u8>, usize)> {
+            let mut g = self.pools.lock().unwrap();
+            let entry = g.get_mut(&pool_id)?;
+            entry.2 += 1;
+            Some((NonNull::new(entry.0)?, entry.1))
+        }
+        fn release_pool(&self, pool_id: u64) {
+            let mut g = self.pools.lock().unwrap();
+            let remove = if let Some(entry) = g.get_mut(&pool_id) {
+                entry.2 = entry.2.saturating_sub(1);
+                entry.2 == 0
+            } else {
+                false
+            };
+            if remove {
+                if let Some((ptr, bytes, _)) = g.remove(&pool_id) {
+                    let layout =
+                        std::alloc::Layout::from_size_align(bytes, SENSOR_RING_SLOT_ALIGN as usize)
+                            .unwrap();
+                    unsafe { std::alloc::dealloc(ptr, layout) };
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_inproc_heap_sensor_ring_roundtrip_refcount_and_alignment() {
+        let alloc = Arc::new(TestInProcAllocator::new());
+        let mut mgr = SensorPoolManager::new_inproc("inproc_ut".into(), alloc.clone());
+        let rgb_bytes = 64 * 48 * 4;
+        let writer = mgr.get_or_create(77, rgb_bytes as u64).expect("inproc writer");
+        assert_eq!(writer.kind(), BufferKind::InProcHeap);
+        assert_eq!(alloc.live_count(), 1);
+        let (parsed_id, parsed_sz) =
+            parse_inproc_pool_name(writer.pool_name()).expect("parse inproc pool_name");
+        assert_eq!(parsed_id, writer.pool_id() as u64);
+        assert!(parsed_sz >= SENSOR_RING_SLOT_ALIGN * 5);
+
+        let (slot0, buf0) = writer.begin_write().expect("begin_write");
+        for i in 0..rgb_bytes {
+            buf0[i] = ((i * 13) & 0xFF) as u8;
+        }
+        let seq0 = writer.end_write(slot0, 0);
+        let desc = writer.make_descriptor(
+            slot0,
+            seq0,
+            0,
+            rgb_bytes as u64,
+            64,
+            48,
+            64 * 4,
+            PF_R8G8B8,
+        );
+        assert_eq!(desc.kind, BufferKind::InProcHeap);
+        assert_eq!(desc.pool_name, format_inproc_pool_name(parsed_id, parsed_sz));
+
+        // Verify reader retains pool, validates header, and reads exact bytes via Dekker pin
+        let (rptr, rlen) = alloc.retain_pool(parsed_id).expect("retain pool");
+        assert!(SensorBufferPoolReader::validate_header(rptr.as_ptr(), rlen));
+        let hdr = unsafe { &*(rptr.as_ptr() as *const SensorBufferPoolHeader) };
+        assert_eq!(hdr.buffer_kind, BufferKind::InProcHeap as u32);
+        let byte_123 = unsafe { *rptr.as_ptr().add(desc.byte_offset as usize + 123) };
+        assert_eq!(byte_123, ((123 * 13) & 0xFF) as u8);
+
+        #[cfg(target_os = "macos")]
+        {
+            let (backing, pid, _, slot_sz, offsets) = writer
+                .iosurface_gpu_mapping()
+                .expect("InProcHeap macOS GPU noCopy mapping");
+            assert_eq!(pid as u64, parsed_id);
+            let page_sz = unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize };
+            assert_eq!((slot_sz as usize) % page_sz, 0);
+            for &off in &offsets {
+                let p = unsafe { backing.base_ptr().add(off as usize) } as usize;
+                assert_eq!(p % page_sz, 0);
+            }
+            // Even after manager drops writer, Metal backing + reader keep pool alive safely!
+            drop(mgr);
+            assert_eq!(alloc.live_count(), 1);
+            drop(backing);
+            assert_eq!(alloc.live_count(), 1);
+            alloc.release_pool(parsed_id);
+            assert_eq!(alloc.live_count(), 0);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            drop(mgr);
+            assert_eq!(alloc.live_count(), 1);
+            alloc.release_pool(parsed_id);
+            assert_eq!(alloc.live_count(), 0);
+        }
     }
 }
