@@ -149,6 +149,8 @@ TEST(RenderUtilTest, EngineParamsAndOverlayAccessors)
 
   std::map<std::string, std::string> params{
       {"endpoint", "tcp/127.0.0.1:17447"},
+      {"sensor_endpoints",
+       "tcp/127.0.0.1:17448,tcp/127.0.0.1:17449,tcp/127.0.0.1:17450"},
       {"session", "unit_test_sess"},
       {"role", "authoritative"}};
   renderUtil.SetEngineParams(params);

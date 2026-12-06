@@ -992,6 +992,8 @@ void Sensors::Configure(const Entity &/*_id*/,
 
     readRemoteParam("GZ_RENDERING_REMOTE_ENDPOINT",
         "remote_endpoint", "endpoint", "endpoint");
+    readRemoteParam("GZ_RENDERING_REMOTE_SENSOR_ENDPOINTS",
+        "remote_sensor_endpoints", "sensor_endpoints", "sensor_endpoints");
     readRemoteParam("GZ_RENDERING_REMOTE_SESSION",
         "remote_session", "session", "session");
     readRemoteParam("GZ_RENDERING_REMOTE_ROLE",

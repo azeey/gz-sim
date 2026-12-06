@@ -3046,6 +3046,8 @@ void RenderUtil::Init()
       }
     };
     addEnvIfSet("GZ_RENDERING_REMOTE_ENDPOINT", "endpoint");
+    if (this->dataPtr->enableSensors)
+      addEnvIfSet("GZ_RENDERING_REMOTE_SENSOR_ENDPOINTS", "sensor_endpoints");
     addEnvIfSet("GZ_RENDERING_REMOTE_SESSION", "session");
     addEnvIfSet("GZ_RENDERING_REMOTE_ROLE", "role");
     addEnvIfSet("GZ_RENDERING_REMOTE_TRANSPORT", "frame_transport");

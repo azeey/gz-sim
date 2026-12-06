@@ -25,12 +25,15 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
 import math
+import mmap
 import os
 import re
 import signal
 import statistics
+import struct
 import subprocess
 import sys
 import tempfile
@@ -58,20 +61,79 @@ GZ_BIN = WS_ROOT / "install" / "bin" / "gz"
 TOPIC_BIN = WS_ROOT / "install" / "libexec" / "gz" / "transport" / "gz-transport-topic"
 
 ALL_WORKLOADS = ["A_unthrottled", "A_headless", "A_gui", "B_gui"]
-ALL_ENGINES = [
+DEFAULT_ENGINES = [
     "inproc_ogre2",
     "remote_ogre2",
     "remote_bevy_medium",
     "remote_bevy_high",
     "remote_bevy_ultra",
 ]
+ALL_ENGINES = [
+    "inproc_ogre2",
+    "remote_ogre2",
+    "remote_ogre2_mw",
+    "remote_bevy_low",
+    "remote_bevy_low_mw",
+    "remote_bevy_medium",
+    "remote_bevy_medium_mw",
+    "remote_bevy_high",
+    "remote_bevy_ultra",
+    "remote_bevy_hybrid_med_low",
+    "remote_bevy_hybrid_ultra_low",
+]
+
+MULTI_WORKER_MATRIX: dict[str, list[str]] = {
+    "A_unthrottled": [
+        "inproc_ogre2",
+        "remote_ogre2",
+        "remote_ogre2_mw",
+        "remote_bevy_low",
+        "remote_bevy_low_mw",
+        "remote_bevy_medium",
+        "remote_bevy_medium_mw",
+    ],
+    "A_headless": [
+        "inproc_ogre2",
+        "remote_ogre2",
+        "remote_ogre2_mw",
+        "remote_bevy_low",
+        "remote_bevy_low_mw",
+        "remote_bevy_medium",
+        "remote_bevy_medium_mw",
+    ],
+    "A_gui": [
+        "inproc_ogre2",
+        "remote_ogre2",
+        "remote_ogre2_mw",
+        "remote_bevy_low",
+        "remote_bevy_low_mw",
+        "remote_bevy_medium",
+        "remote_bevy_medium_mw",
+        "remote_bevy_hybrid_med_low",
+        "remote_bevy_hybrid_ultra_low",
+    ],
+    "B_gui": [
+        "inproc_ogre2",
+        "remote_ogre2",
+        "remote_bevy_medium",
+        "remote_bevy_hybrid_med_low",
+        "remote_bevy_ultra",
+        "remote_bevy_hybrid_ultra_low",
+    ],
+}
 
 ENGINE_LABELS = {
     "inproc_ogre2": "In-Process Ogre2",
-    "remote_ogre2": "Remote Ogre2",
-    "remote_bevy_medium": "Remote Bevy (medium)",
-    "remote_bevy_high": "Remote Bevy (high)",
-    "remote_bevy_ultra": "Remote Bevy (ultra)",
+    "remote_ogre2": "Remote Ogre2 (1w)",
+    "remote_ogre2_mw": "Remote Ogre2 (1w/sensor)",
+    "remote_bevy_low": "Remote Bevy low (1w)",
+    "remote_bevy_low_mw": "Remote Bevy low (1w/sensor)",
+    "remote_bevy_medium": "Remote Bevy med (1w)",
+    "remote_bevy_medium_mw": "Remote Bevy med (1w/sensor)",
+    "remote_bevy_high": "Remote Bevy high (1w)",
+    "remote_bevy_ultra": "Remote Bevy ultra (1w)",
+    "remote_bevy_hybrid_med_low": "Hybrid Bevy GUI(med)+Low/s",
+    "remote_bevy_hybrid_ultra_low": "Hybrid Bevy GUI(ultra)+Low/s",
 }
 
 
@@ -103,6 +165,7 @@ def build_base_env(partition: str, resource_paths: list[Path]) -> dict[str, str]
     # Ensure GZ_RENDERING_REMOTE_ROLE is NEVER exported globally so gz-sim
     # Sensors defaults to authoritative and MinimalScene uses <remote_role>auto</remote_role>.
     env.pop("GZ_RENDERING_REMOTE_ROLE", None)
+    env.pop("GZ_RENDERING_REMOTE_SENSOR_ENDPOINTS", None)
     existing_res = env.get("GZ_SIM_RESOURCE_PATH", "")
     res_entries = [str(p) for p in resource_paths if p.exists()]
     if existing_res:
@@ -661,6 +724,214 @@ class WorldStatsMonitor:
             self.thread.join(timeout=1.0)
 
 
+def _fnv1a_32(s: str) -> int:
+    h = 2166136261
+    for b in s.encode("utf-8"):
+        h ^= b
+        h = (h * 16777619) & 0xFFFFFFFF
+    return h
+
+
+def make_shm_viewport_name(session: str, client_id: int, camera_id: int, generation: int) -> str:
+    """Exact Python mirror of ShmViewportRing.hh::MakeShmViewportName."""
+    session_key = f"{session}_c{client_id}" if client_id > 0 else session
+    sanitized = "".join(c if (c.isalnum() or c == "_") else "_" for c in session_key) or "default"
+    full = f"/gz_ext_vp_{sanitized}_{camera_id}_{generation}"
+    if len(full) <= 30:
+        return full
+    return f"/gz_vp_{_fnv1a_32(sanitized):08x}_{camera_id % 10000}_{generation % 10000}"
+
+
+class ShmViewportProbe:
+    """Zero-overhead read-only probe of the active remote GUI SHM viewport ring."""
+
+    _MAGIC = 0x475A5650
+    _FMT = "<IIIIIIQIIIIff"  # 56 bytes: magic..fps in ShmViewportHeader
+
+    def __init__(self, session: str) -> None:
+        self.session = session
+        self._libc = ctypes.CDLL(None)
+        self._libc.shm_open.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_uint]
+        self._libc.shm_open.restype = ctypes.c_int
+        self._fd: int = -1
+        self._mm: mmap.mmap | None = None
+        self._shm_name: str = ""
+        self._gen: int = 0
+        self.samples: list[tuple[float, int, float, float]] = []  # (t, frame_id, fps, render_ms)
+
+    def _try_open_name(self, name: str) -> bool:
+        fd = self._libc.shm_open(name.encode("utf-8"), os.O_RDONLY, 0)
+        if fd < 0:
+            return False
+        try:
+            mm = mmap.mmap(fd, 64, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ)
+        except Exception:
+            os.close(fd)
+            return False
+        try:
+            vals = struct.unpack(self._FMT, mm[:56])
+            if vals[0] != self._MAGIC or vals[7] == 0 or vals[8] == 0:
+                mm.close()
+                os.close(fd)
+                return False
+        except Exception:
+            mm.close()
+            os.close(fd)
+            return False
+        self.close()
+        self._fd = fd
+        self._mm = mm
+        self._shm_name = name
+        self._gen = vals[2]
+        return True
+
+    def discover(self) -> bool:
+        # Probe active generation (highest first so post-resize ring wins)
+        cam_ids = list(range(65535, 65470, -1)) + list(range(0, 16))
+        for gen in (6, 5, 4, 3, 2, 1):
+            for cid in (2, 1, 3, 4, 0):
+                for cam_id in cam_ids:
+                    name = make_shm_viewport_name(self.session, cid, cam_id, gen)
+                    if self._try_open_name(name):
+                        return True
+        return False
+
+    def sample(self) -> None:
+        if self._mm is None and not self.discover():
+            return
+        if self._mm is None:
+            return
+        try:
+            vals = struct.unpack(self._FMT, self._mm[:56])
+        except Exception:
+            return
+        if vals[0] != self._MAGIC:
+            return
+        now = time.monotonic()
+        frame_id = int(vals[6])
+        render_ms = float(vals[11])
+        fps = float(vals[12])
+        if frame_id > 0:
+            self.samples.append((now, frame_id, fps, render_ms))
+
+    def summary(self) -> tuple[float | None, float | None]:
+        """Return (measured_gui_fps, median_render_ms)."""
+        if not self.samples:
+            return None, None
+        valid_ms = [s[3] for s in self.samples if math.isfinite(s[3]) and s[3] > 0.0]
+        med_ms = round(statistics.median(valid_ms), 2) if valid_ms else None
+        if len(self.samples) >= 2:
+            t0, f0, _, _ = self.samples[0]
+            t1, f1, _, _ = self.samples[-1]
+            dt = t1 - t0
+            df = f1 - f0
+            if dt > 0.25 and df > 0:
+                return round(df / dt, 1), med_ms
+        valid_fps = [s[2] for s in self.samples if math.isfinite(s[2]) and s[2] > 0.0]
+        med_fps = round(statistics.median(valid_fps), 1) if valid_fps else None
+        return med_fps, med_ms
+
+    def close(self) -> None:
+        if self._mm is not None:
+            try:
+                self._mm.close()
+            except Exception:
+                pass
+            self._mm = None
+        if self._fd >= 0:
+            try:
+                os.close(self._fd)
+            except Exception:
+                pass
+            self._fd = -1
+
+
+def build_bevy_cmd(session: str, endpoint: str, quality: str, is_workload_a: bool) -> list[str]:
+    cmd = [
+        str(BEVY_BIN),
+        "--protocol", "v2",
+        "--session", session,
+        "--endpoint", endpoint,
+        "--quality", quality,
+        "--exposure-ev", "9.7",
+    ]
+    if is_workload_a:
+        if STUDIO_HDR.exists():
+            cmd += ["--env-map", str(STUDIO_HDR), "--ibl-intensity", "800.0"]
+    else:
+        if WAREHOUSE_HDR.exists():
+            cmd += ["--env-map", str(WAREHOUSE_HDR), "--ibl-intensity", "450.0"]
+    if AGX_LUT.exists():
+        cmd += ["--tonemap-lut", str(AGX_LUT)]
+    return cmd
+
+
+def build_ogre2_cmd(session: str, endpoint: str, headless: bool) -> list[str]:
+    cmd = [
+        str(REMOTE_OGRE2_BIN),
+        "--session", session,
+        "--endpoint", endpoint,
+    ]
+    if headless:
+        cmd.append("--headless")
+    return cmd
+
+
+def plan_renderer_workers(
+    engine: str,
+    session: str,
+    base_port: int,
+    is_workload_a: bool,
+    use_gui: bool,
+) -> tuple[str, list[str], list[tuple[str, list[str]]]]:
+    """Return (primary_endpoint, sensor_endpoints, [(worker_tag, cmd), ...])."""
+    primary_ep = f"tcp/127.0.0.1:{base_port}"
+    if engine == "inproc_ogre2":
+        return primary_ep, [], []
+
+    num_sensors = 3 if is_workload_a else 2
+
+    if engine == "remote_ogre2":
+        return primary_ep, [], [("primary", build_ogre2_cmd(session, primary_ep, not use_gui))]
+
+    if engine == "remote_ogre2_mw":
+        if not use_gui:
+            eps = [f"tcp/127.0.0.1:{base_port + i}" for i in range(num_sensors)]
+            workers = [(f"ogre2_w{i}", build_ogre2_cmd(session, ep, True)) for i, ep in enumerate(eps)]
+            return primary_ep, eps, workers
+        sensor_eps = [f"tcp/127.0.0.1:{base_port + 1 + i}" for i in range(num_sensors)]
+        workers = [("gui_primary", build_ogre2_cmd(session, primary_ep, False))] + [
+            (f"ogre2_s{i}", build_ogre2_cmd(session, ep, True)) for i, ep in enumerate(sensor_eps)
+        ]
+        return primary_ep, sensor_eps, workers
+
+    if engine in ("remote_bevy_low", "remote_bevy_medium", "remote_bevy_high", "remote_bevy_ultra"):
+        quality = engine.split("_")[-1]
+        return primary_ep, [], [("primary", build_bevy_cmd(session, primary_ep, quality, is_workload_a))]
+
+    if engine in ("remote_bevy_low_mw", "remote_bevy_medium_mw"):
+        quality = "low" if engine == "remote_bevy_low_mw" else "medium"
+        if not use_gui:
+            eps = [f"tcp/127.0.0.1:{base_port + i}" for i in range(num_sensors)]
+            workers = [(f"bevy_{quality}_w{i}", build_bevy_cmd(session, ep, quality, is_workload_a)) for i, ep in enumerate(eps)]
+            return primary_ep, eps, workers
+        sensor_eps = [f"tcp/127.0.0.1:{base_port + 1 + i}" for i in range(num_sensors)]
+        workers = [("gui_primary", build_bevy_cmd(session, primary_ep, quality, is_workload_a))] + [
+            (f"bevy_{quality}_s{i}", build_bevy_cmd(session, ep, quality, is_workload_a)) for i, ep in enumerate(sensor_eps)
+        ]
+        return primary_ep, sensor_eps, workers
+
+    if engine in ("remote_bevy_hybrid_med_low", "remote_bevy_hybrid_ultra_low"):
+        gui_q = "medium" if engine == "remote_bevy_hybrid_med_low" else "ultra"
+        sensor_eps = [f"tcp/127.0.0.1:{base_port + 1 + i}" for i in range(num_sensors)]
+        workers = [(f"gui_{gui_q}", build_bevy_cmd(session, primary_ep, gui_q, is_workload_a))] + [
+            (f"sensor_low_{i}", build_bevy_cmd(session, ep, "low", is_workload_a)) for i, ep in enumerate(sensor_eps)
+        ]
+        return primary_ep, sensor_eps, workers
+
+    raise ValueError(f"Unsupported engine: {engine}")
+
+
 def run_single_benchmark(
     workload: str,
     engine: str,
@@ -675,8 +946,10 @@ def run_single_benchmark(
     rtf_target = 0.0 if unthrottled else 1.0
 
     session = f"bench_{workload}_{engine}_{os.getpid()}_{run_idx}"
-    endpoint = f"tcp/127.0.0.1:{port}"
     partition = f"gz_bench_{os.getpid()}_{run_idx}"
+    endpoint, sensor_endpoints, worker_specs = plan_renderer_workers(
+        engine, session, port, is_workload_a, use_gui
+    )
 
     res_paths = [GLTF_DIR, CMP_DIR, UPGRADED_MODELS]
     env = build_base_env(partition, res_paths)
@@ -685,6 +958,8 @@ def run_single_benchmark(
         env["GZ_RENDERING_REMOTE_SESSION"] = session
         env["GZ_RENDERING_REMOTE_ENDPOINT"] = endpoint
         env["GZ_RENDERING_REMOTE_TRANSPORT"] = "shm"
+        if sensor_endpoints:
+            env["GZ_RENDERING_REMOTE_SENSOR_ENDPOINTS"] = ",".join(sensor_endpoints)
 
     with tempfile.TemporaryDirectory(prefix=f"gz_bench_{workload}_{engine}_") as td:
         tmp_dir = Path(td)
@@ -730,12 +1005,14 @@ def run_single_benchmark(
             m.start()
         time.sleep(0.35)
 
-        ext_proc: subprocess.Popen | None = None
+        ext_procs: list[tuple[str, subprocess.Popen, Path]] = []
         gz_proc: subprocess.Popen | None = None
-        ext_log = tmp_dir / "ext_renderer.log"
         gz_log = tmp_dir / "gz_sim.log"
+        vp_probe: ShmViewportProbe | None = (
+            ShmViewportProbe(session) if (use_gui and engine != "inproc_ogre2") else None
+        )
 
-        def wait_for_ready(log_path: Path, proc: subprocess.Popen, timeout_s: float = 6.0) -> None:
+        def wait_for_ready(log_path: Path, proc: subprocess.Popen, timeout_s: float = 8.0) -> None:
             deadline = time.monotonic() + timeout_s
             while time.monotonic() < deadline:
                 if proc.poll() is not None:
@@ -749,48 +1026,21 @@ def run_single_benchmark(
 
         t_launch = time.monotonic()
         try:
-            if engine == "remote_ogre2":
-                srv_cmd = [
-                    str(REMOTE_OGRE2_BIN),
-                    "--session", session,
-                    "--endpoint", endpoint,
-                ]
-                if not use_gui:
-                    srv_cmd.append("--headless")
-                ext_proc = subprocess.Popen(
+            # Launch all renderer worker processes in parallel, then wait for all to be Ready.
+            worker_env = dict(env)
+            worker_env.pop("GZ_RENDERING_REMOTE_SENSOR_ENDPOINTS", None)
+            for tag, srv_cmd in worker_specs:
+                wlog = tmp_dir / f"ext_{tag}.log"
+                proc = subprocess.Popen(
                     srv_cmd,
-                    stdout=open(ext_log, "w"),
+                    stdout=open(wlog, "w"),
                     stderr=subprocess.STDOUT,
-                    env=env,
+                    env=worker_env,
                     start_new_session=True,
                 )
-                wait_for_ready(ext_log, ext_proc)
-            elif engine.startswith("remote_bevy_"):
-                quality = engine.split("_")[-1]
-                srv_cmd = [
-                    str(BEVY_BIN),
-                    "--protocol", "v2",
-                    "--session", session,
-                    "--endpoint", endpoint,
-                    "--quality", quality,
-                    "--exposure-ev", "9.7",
-                ]
-                if is_workload_a:
-                    if STUDIO_HDR.exists():
-                        srv_cmd += ["--env-map", str(STUDIO_HDR), "--ibl-intensity", "800.0"]
-                else:
-                    if WAREHOUSE_HDR.exists():
-                        srv_cmd += ["--env-map", str(WAREHOUSE_HDR), "--ibl-intensity", "450.0"]
-                if AGX_LUT.exists():
-                    srv_cmd += ["--tonemap-lut", str(AGX_LUT)]
-                ext_proc = subprocess.Popen(
-                    srv_cmd,
-                    stdout=open(ext_log, "w"),
-                    stderr=subprocess.STDOUT,
-                    env=env,
-                    start_new_session=True,
-                )
-                wait_for_ready(ext_log, ext_proc)
+                ext_procs.append((tag, proc, wlog))
+            for _tag, proc, wlog in ext_procs:
+                wait_for_ready(wlog, proc)
 
             gz_cmd = [str(GZ_RUBY), str(GZ_BIN)] if GZ_RUBY.exists() and GZ_BIN.exists() else ["gz"]
             gz_cmd += ["sim", "-r", "--render-engine", gz_engine_name]
@@ -813,7 +1063,7 @@ def run_single_benchmark(
             while first_probe.first_ts is None and time.monotonic() < first_wait_deadline:
                 if gz_proc.poll() is not None:
                     break
-                if ext_proc is not None and ext_proc.poll() is not None:
+                if any(p.poll() is not None for _, p, _ in ext_procs):
                     break
                 time.sleep(0.05)
 
@@ -829,6 +1079,8 @@ def run_single_benchmark(
             # Steady-state measurement window
             t_meas_start = time.monotonic()
             t_meas_end_target = t_meas_start + measure_sec
+            if vp_probe is not None:
+                vp_probe.sample()
 
             cpu_samples_total: list[float] = []
             cpu_samples_gz: list[float] = []
@@ -844,7 +1096,11 @@ def run_single_benchmark(
             did_footprint = False
             while time.monotonic() < t_meas_end_target:
                 gz_pids = get_descendant_pids([gz_proc.pid]) if gz_proc else {}
-                ext_pids = get_descendant_pids([ext_proc.pid]) if ext_proc else {}
+                ext_pids = (
+                    get_descendant_pids([p.pid for _, p, _ in ext_procs])
+                    if ext_procs
+                    else {}
+                )
 
                 gz_cpu = sum(v[0] for v in gz_pids.values())
                 ext_cpu = sum(v[0] for v in ext_pids.values())
@@ -857,6 +1113,9 @@ def run_single_benchmark(
                 rss_samples_gz.append(gz_rss)
                 rss_samples_ext.append(ext_rss)
                 rss_samples_total.append(gz_rss + ext_rss)
+
+                if vp_probe is not None:
+                    vp_probe.sample()
 
                 # Capture macOS physical memory footprint halfway through steady-state window
                 if (not did_footprint) and (time.monotonic() >= t_meas_start + measure_sec * 0.5):
@@ -877,7 +1136,11 @@ def run_single_benchmark(
 
                 time.sleep(0.5)
 
+            if vp_probe is not None:
+                vp_probe.sample()
             t_meas_end = time.monotonic()
+
+            gui_fps, gui_render_ms = vp_probe.summary() if vp_probe is not None else (None, None)
 
             cum_rtf, mean_inst_rtf, delta_iters = stats_mon.rtf_in_window(t_meas_start, t_meas_end)
             rates = {}
@@ -897,12 +1160,13 @@ def run_single_benchmark(
             eff_ms_per_frame = (1000.0 / agg_sensor_hz) if agg_sensor_hz > 0.01 else float("nan")
 
             gz_alive = gz_proc.poll() is None if gz_proc else False
-            ext_alive = ext_proc.poll() is None if ext_proc else True
+            ext_alive = all(p.poll() is None for _, p, _ in ext_procs)
 
             result = {
                 "workload": workload,
                 "engine": engine,
                 "label": ENGINE_LABELS[engine],
+                "worker_count": len(ext_procs),
                 "startup_first_frame_s": None if math.isnan(startup_s) else round(startup_s, 2),
                 "rtf": round(cum_rtf, 3),
                 "rtf_inst_mean": round(mean_inst_rtf, 3),
@@ -914,6 +1178,8 @@ def run_single_benchmark(
                 "lidar_hz": lidar_hz,
                 "agg_sensor_fps": round(agg_sensor_hz, 2),
                 "eff_ms_per_sensor_frame": None if math.isnan(eff_ms_per_frame) else round(eff_ms_per_frame, 2),
+                "gui_fps": gui_fps,
+                "gui_render_ms": gui_render_ms,
                 "cpu_total_pct": round(statistics.mean(cpu_samples_total), 1) if cpu_samples_total else 0.0,
                 "cpu_gz_pct": round(statistics.mean(cpu_samples_gz), 1) if cpu_samples_gz else 0.0,
                 "cpu_ext_pct": round(statistics.mean(cpu_samples_ext), 1) if cpu_samples_ext else 0.0,
@@ -930,11 +1196,18 @@ def run_single_benchmark(
             }
             if not result["healthy"]:
                 result["gz_log_tail"] = gz_log.read_text(errors="replace")[-1500:] if gz_log.exists() else ""
-                result["ext_log_tail"] = ext_log.read_text(errors="replace")[-1500:] if ext_log.exists() else ""
+                ext_tails = []
+                for tag, _, wlog in ext_procs:
+                    if wlog.exists():
+                        ext_tails.append(f"[{tag}] " + wlog.read_text(errors="replace")[-600:])
+                result["ext_log_tail"] = "\n".join(ext_tails)[-1800:]
             return result
         finally:
+            if vp_probe is not None:
+                vp_probe.close()
             kill_process_group(gz_proc)
-            kill_process_group(ext_proc)
+            for _, p, _ in ext_procs:
+                kill_process_group(p)
             first_probe.stop()
             stats_mon.stop()
             for m in rate_mons.values():
@@ -971,6 +1244,17 @@ def format_markdown(results: list[dict], meta: dict) -> str:
     def fmt_s(val: float | None) -> str:
         return "—" if val is None else f"{val:.2f}s"
 
+    def fmt_gui(r: dict) -> str:
+        fps = r.get("gui_fps")
+        ms = r.get("gui_render_ms")
+        if fps is None and ms is None:
+            return "—"
+        if fps is not None and ms is not None:
+            return f"{fps:.1f} ({ms:.1f} ms)"
+        if fps is not None:
+            return f"{fps:.1f}"
+        return f"— ({ms:.1f} ms)"
+
     titles = {
         "A_unthrottled": "Workload A — Unthrottled Headless Max Throughput (`RTF=0.0`, shapes + `DamagedHelmet.glb`: Cam 640×480 @ 30Hz, RGB-D 640×480 @ 30Hz RGB+Depth+Pts, 3D Lidar 640×16 @ 10Hz)",
         "A_headless": "Workload A — Real-Time Headless Server-Only (`RTF=1.0`, same multi-sensor rig)",
@@ -997,7 +1281,7 @@ def format_markdown(results: list[dict], meta: dict) -> str:
                     f"{r['lidar_hz']:.1f} | **{r['agg_sensor_fps']:.1f}** | {fmt(r['eff_ms_per_sensor_frame'], ' ms')} | "
                     f"{cpu_s} | {rss_s} | {fmt_fp(r)} | {fmt_s(r['startup_first_frame_s'])} |"
                 )
-        elif wl in ("A_headless", "A_gui"):
+        elif wl == "A_headless":
             lines.append(
                 "| Engine | RTF | Cam Hz (30) | RGB-D (RGB/Depth/Pts, 30) Hz | Lidar Hz (10) | CPU % (gz+ext) | RSS MB (gz+ext) | Phys Footprint MB (gz+ext) | 1st Frame |"
             )
@@ -1010,17 +1294,30 @@ def format_markdown(results: list[dict], meta: dict) -> str:
                     f"| {r['label']} | {r['rtf']*100:.1f}% | {r['camera_hz']:.1f} | {rgbd_s} | "
                     f"{r['lidar_hz']:.1f} | {cpu_s} | {rss_s} | {fmt_fp(r)} | {fmt_s(r['startup_first_frame_s'])} |"
                 )
-        else:
+        elif wl == "A_gui":
             lines.append(
-                "| Engine | RTF | RGB-D (RGB/Depth/Pts, 30) Hz | Lidar Hz (10) | CPU % (gz+ext) | RSS MB (gz+ext) | Phys Footprint MB (gz+ext) | 1st Frame |"
+                "| Engine | RTF | GUI FPS (ms) | Cam Hz (30) | RGB-D (RGB/Depth/Pts, 30) Hz | Lidar Hz (10) | CPU % (gz+ext) | RSS MB (gz+ext) | Phys Footprint MB (gz+ext) | 1st Frame |"
             )
-            lines.append("|---|---:|---:|---:|---:|---:|---:|---:|")
+            lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
             for r in rows:
                 rgbd_s = f"{r['rgbd_rgb_hz']:.1f} / {r['rgbd_depth_hz']:.1f} / {r['rgbd_points_hz']:.1f}"
                 cpu_s = f"{r['cpu_total_pct']:.0f}% ({r['cpu_gz_pct']:.0f}+{r['cpu_ext_pct']:.0f})"
                 rss_s = f"{r['rss_total_mb']:.0f} ({r['rss_gz_mb']:.0f}+{r['rss_ext_mb']:.0f})"
                 lines.append(
-                    f"| {r['label']} | {r['rtf']*100:.1f}% | {rgbd_s} | "
+                    f"| {r['label']} | {r['rtf']*100:.1f}% | {fmt_gui(r)} | {r['camera_hz']:.1f} | {rgbd_s} | "
+                    f"{r['lidar_hz']:.1f} | {cpu_s} | {rss_s} | {fmt_fp(r)} | {fmt_s(r['startup_first_frame_s'])} |"
+                )
+        else:
+            lines.append(
+                "| Engine | RTF | GUI FPS (ms) | RGB-D (RGB/Depth/Pts, 30) Hz | Lidar Hz (10) | CPU % (gz+ext) | RSS MB (gz+ext) | Phys Footprint MB (gz+ext) | 1st Frame |"
+            )
+            lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
+            for r in rows:
+                rgbd_s = f"{r['rgbd_rgb_hz']:.1f} / {r['rgbd_depth_hz']:.1f} / {r['rgbd_points_hz']:.1f}"
+                cpu_s = f"{r['cpu_total_pct']:.0f}% ({r['cpu_gz_pct']:.0f}+{r['cpu_ext_pct']:.0f})"
+                rss_s = f"{r['rss_total_mb']:.0f} ({r['rss_gz_mb']:.0f}+{r['rss_ext_mb']:.0f})"
+                lines.append(
+                    f"| {r['label']} | {r['rtf']*100:.1f}% | {fmt_gui(r)} | {rgbd_s} | "
                     f"{r['lidar_hz']:.1f} | {cpu_s} | {rss_s} | {fmt_fp(r)} | {fmt_s(r['startup_first_frame_s'])} |"
                 )
         lines.append("")
@@ -1040,8 +1337,13 @@ def main() -> None:
         "--engines",
         nargs="+",
         choices=ALL_ENGINES,
-        default=ALL_ENGINES,
-        help="Engines to benchmark (default: all 5)",
+        default=None,
+        help="Engines to benchmark (default: 5 single-worker engines, or multi-worker matrix with --multi-worker)",
+    )
+    ap.add_argument(
+        "--multi-worker",
+        action="store_true",
+        help="Run the multi-worker & hybrid GUI+sensor benchmark matrix across selected workloads",
     )
     ap.add_argument("--warmup", type=float, default=5.0, help="Warmup seconds after first frame (default: 5.0)")
     ap.add_argument("--warehouse-warmup", type=float, default=7.0, help="Warmup seconds for Workload B (default: 7.0)")
@@ -1061,6 +1363,17 @@ def main() -> None:
     ncpu = int(sysctl_str("hw.ncpu", "0") or "0")
     ram_gb = round(int(sysctl_str("hw.memsize", "0") or "0") / (1024**3))
 
+    run_plan: list[tuple[str, str]] = []
+    for wl in args.workloads:
+        if args.engines is not None:
+            wl_engines = args.engines
+        elif args.multi_worker:
+            wl_engines = MULTI_WORKER_MATRIX[wl]
+        else:
+            wl_engines = DEFAULT_ENGINES
+        for eng in wl_engines:
+            run_plan.append((wl, eng))
+
     meta = {
         "cpu": cpu_brand,
         "ncpu": ncpu,
@@ -1069,35 +1382,39 @@ def main() -> None:
         "warehouse_warmup_sec": args.warehouse_warmup,
         "measure_sec": args.duration,
         "workloads": args.workloads,
-        "engines": args.engines,
+        "engines": sorted({e for _, e in run_plan}),
+        "multi_worker": args.multi_worker,
     }
 
     results: list[dict] = []
-    run_idx = 0
-    for wl in args.workloads:
+    total_runs = len(run_plan)
+    for run_idx, (wl, eng) in enumerate(run_plan):
         w_sec = args.warehouse_warmup if wl == "B_gui" else args.warmup
-        for eng in args.engines:
-            port = args.base_port + run_idx
-            print(
-                f"[{run_idx + 1}/{len(args.workloads) * len(args.engines)}] "
-                f"Running {wl} | {ENGINE_LABELS[eng]} (port={port}, warmup={w_sec}s, measure={args.duration}s)...",
-                flush=True,
-            )
-            res = run_single_benchmark(wl, eng, port, w_sec, args.duration, run_idx)
-            results.append(res)
-            status = "OK" if res["healthy"] else "WARN/UNHEALTHY"
-            print(
-                f"  -> {status}: RTF={res['rtf']:.2f} | "
-                f"Cam={res['camera_hz']} | RGBD={res['rgbd_rgb_hz']}/{res['rgbd_depth_hz']}/{res['rgbd_points_hz']} | "
-                f"Lidar={res['lidar_hz']} | CPU={res['cpu_total_pct']}% | "
-                f"RSS={res['rss_total_mb']}MB | FP={res['footprint_total_mb']}MB | "
-                f"1st={res['startup_first_frame_s']}s",
-                flush=True,
-            )
-            if not res["healthy"]:
-                print("  [gz_log_tail]", res.get("gz_log_tail", "")[-400:], flush=True)
-                print("  [ext_log_tail]", res.get("ext_log_tail", "")[-400:], flush=True)
-            run_idx += 1
+        port = args.base_port + run_idx * 6
+        print(
+            f"[{run_idx + 1}/{total_runs}] "
+            f"Running {wl} | {ENGINE_LABELS[eng]} (base_port={port}, warmup={w_sec}s, measure={args.duration}s)...",
+            flush=True,
+        )
+        res = run_single_benchmark(wl, eng, port, w_sec, args.duration, run_idx)
+        results.append(res)
+        status = "OK" if res["healthy"] else "WARN/UNHEALTHY"
+        gui_str = (
+            f" | GUI={res['gui_fps']}fps({res['gui_render_ms']}ms)"
+            if res.get("gui_fps") is not None
+            else ""
+        )
+        print(
+            f"  -> {status}: RTF={res['rtf']:.2f}{gui_str} | "
+            f"Cam={res['camera_hz']} | RGBD={res['rgbd_rgb_hz']}/{res['rgbd_depth_hz']}/{res['rgbd_points_hz']} | "
+            f"Lidar={res['lidar_hz']} | CPU={res['cpu_total_pct']}% | "
+            f"RSS={res['rss_total_mb']}MB | FP={res['footprint_total_mb']}MB | "
+            f"1st={res['startup_first_frame_s']}s",
+            flush=True,
+        )
+        if not res["healthy"]:
+            print("  [gz_log_tail]", res.get("gz_log_tail", "")[-400:], flush=True)
+            print("  [ext_log_tail]", res.get("ext_log_tail", "")[-400:], flush=True)
 
     md = format_markdown(results, meta)
     print("\n" + md)

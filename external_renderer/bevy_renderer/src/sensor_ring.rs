@@ -699,17 +699,27 @@ impl Drop for SensorBufferPoolWriter {
 /// and RenderWorld (`v2_render_finish_system`).
 pub struct SensorPoolManager {
     session: String,
+    pid_tag: String,
+    pool_id_prefix: u32,
     preferred_kind: BufferKind,
-    next_pool_id: u32,
+    next_pool_seq: u32,
     pools: HashMap<u64, SensorBufferPoolWriter>,
 }
 
 impl SensorPoolManager {
     pub fn new(session: String) -> Self {
+        let pid = std::process::id();
+        let pid_tag = format!("{session}_p{pid}");
+        // Embed a 16-bit per-process tag in the upper half of pool_id so multiple
+        // concurrent worker processes sharing the same `--session` never emit the
+        // same `pool_id` or POSIX SHM segment name.
+        let prefix_hi = (sensor_ring_hash32(&pid_tag) & 0xFFFF).max(1) << 16;
         Self {
             session,
+            pid_tag,
+            pool_id_prefix: prefix_hi,
             preferred_kind: preferred_sensor_buffer_kind(),
-            next_pool_id: 1,
+            next_pool_seq: 1,
             pools: HashMap::new(),
         }
     }
@@ -747,12 +757,13 @@ impl SensorPoolManager {
                     (existing.pool_id(), existing.generation().saturating_add(1).max(1))
                 }
                 _ => {
-                    let pid = self.next_pool_id;
-                    self.next_pool_id = self.next_pool_id.wrapping_add(1).max(1);
+                    let seq = self.next_pool_seq & 0xFFFF;
+                    self.next_pool_seq = (self.next_pool_seq + 1).max(1);
+                    let pid = self.pool_id_prefix | seq.max(1);
                     (pid, 1)
                 }
             };
-            let shm_name = make_shm_sensor_name(&self.session, sensor_id, next_gen);
+            let shm_name = make_shm_sensor_name(&self.pid_tag, sensor_id, next_gen);
             let mut writer = SensorBufferPoolWriter::new();
             if !writer.create(
                 pool_id,
@@ -1139,5 +1150,25 @@ mod tests {
     #[test]
     fn test_macos_iosurface_sensor_ring_roundtrip_and_pinning() {
         verify_ring_roundtrip_and_pinning(BufferKind::IosurfaceRing);
+    }
+
+    #[test]
+    fn test_sensor_pool_manager_pid_disambiguation() {
+        let mut mgr = SensorPoolManager::new("shared_multi_worker_session".into());
+        let w1 = mgr.get_or_create(10, 4096).expect("pool 10");
+        let id1 = w1.pool_id();
+        let name1 = make_shm_sensor_name(&format!("shared_multi_worker_session_p{}", std::process::id()), 10, 1);
+        assert!(name1.len() <= 30, "SHM name exceeds macOS limit: {name1}");
+        assert_ne!(id1 >> 16, 0, "upper 16 bits must carry per-process tag");
+        let w2 = mgr.get_or_create(11, 4096).expect("pool 11");
+        assert_ne!(w2.pool_id(), id1);
+        // Different PID tags produce disjoint SHM names even for identical (session, sensor_id, gen)
+        let other_pid_name = make_shm_sensor_name(
+            &format!("shared_multi_worker_session_p{}", std::process::id().wrapping_add(1)),
+            10,
+            1,
+        );
+        assert_ne!(name1, other_pid_name);
+        assert!(other_pid_name.len() <= 30);
     }
 }

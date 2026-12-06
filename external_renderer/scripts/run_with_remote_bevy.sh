@@ -29,12 +29,17 @@ set -euo pipefail
 #   --target-fps <fps>
 #   --width <px>  --height <px>
 #   --session <name>  --endpoint <tcp/...>
+#   --sensor-workers <N>            # Spawn N dedicated headless sensor workers on consecutive ports
+#   --sensor-quality <low|medium|high|ultra>  # Quality tier for dedicated sensor workers (hybrid GUI+sensors)
 #   --no-settings-panel             # Do not dock the RemoteRenderSettings GUI panel
 #   --verbose
 #
 # Environment overrides:
 #   GZ_RENDERING_REMOTE_SESSION=default
 #   GZ_RENDERING_REMOTE_ENDPOINT=tcp/127.0.0.1:17447
+#   GZ_RENDERING_REMOTE_SENSOR_WORKERS=0
+#   GZ_RENDERING_REMOTE_SENSOR_QUALITY=""
+#   GZ_RENDERING_REMOTE_SENSOR_ENDPOINTS=""
 #   GZ_RENDERING_REMOTE_ROLE=auto
 #   GZ_RENDERING_REMOTE_TRANSPORT=shm
 #   GZ_RENDERING_REMOTE_MANUAL=1     # Do not auto-launch gz_bevy_renderer
@@ -63,12 +68,16 @@ REMOTE_GUI_ROLE="${GZ_RENDERING_REMOTE_ROLE:-auto}"
 export GZ_RENDERING_REMOTE_TRANSPORT="${GZ_RENDERING_REMOTE_TRANSPORT:-shm}"
 
 BEVY_EXTRA_ARGS=()
+SENSOR_BEVY_ARGS=()
 GZ_SIM_ARGS=()
 WORLD_IN=""
 HAS_CLI_ENV_MAP=0
 HAS_CLI_IBL_INTENSITY=0
 CLI_CAM_POSE=""
 CLI_HFOV=""
+PRIMARY_QUALITY=""
+SENSOR_WORKERS="${GZ_RENDERING_REMOTE_SENSOR_WORKERS:-0}"
+SENSOR_QUALITY="${GZ_RENDERING_REMOTE_SENSOR_QUALITY:-}"
 INCLUDE_SETTINGS_PANEL=1
 if [[ "${GZ_RENDERING_REMOTE_NO_SETTINGS_PANEL:-0}" == "1" ]]; then
   INCLUDE_SETTINGS_PANEL=0
@@ -83,6 +92,7 @@ while [[ $# -gt 0 ]]; do
       fi
       HAS_CLI_ENV_MAP=1
       BEVY_EXTRA_ARGS+=("$1" "$2")
+      SENSOR_BEVY_ARGS+=("$1" "$2")
       shift 2
       ;;
     --ibl-intensity)
@@ -92,6 +102,7 @@ while [[ $# -gt 0 ]]; do
       fi
       HAS_CLI_IBL_INTENSITY=1
       BEVY_EXTRA_ARGS+=("$1" "$2")
+      SENSOR_BEVY_ARGS+=("$1" "$2")
       shift 2
       ;;
     --camera-pose)
@@ -122,7 +133,41 @@ while [[ $# -gt 0 ]]; do
       BEVY_EXTRA_ARGS+=("--camera-hfov" "$2")
       shift 2
       ;;
-    --quality|--quality-preset|--preset|--gi|--bloom|--exposure-ev|--tonemap-lut|--sun-angular-diameter|--sun-shadow-samples|--rect-light|--target-fps|--fps|--width|--height|--client-timeout|--screenshot|--screenshot-after-frames|--max-frames)
+    --quality|--quality-preset|--preset)
+      if [[ $# -lt 2 ]]; then
+        echo "Error: $1 requires an argument" >&2
+        exit 1
+      fi
+      PRIMARY_QUALITY="$2"
+      BEVY_EXTRA_ARGS+=("$1" "$2")
+      shift 2
+      ;;
+    --sensor-workers)
+      if [[ $# -lt 2 ]]; then
+        echo "Error: --sensor-workers requires an integer argument" >&2
+        exit 1
+      fi
+      SENSOR_WORKERS="$2"
+      shift 2
+      ;;
+    --sensor-quality)
+      if [[ $# -lt 2 ]]; then
+        echo "Error: --sensor-quality requires a quality tier (low|medium|high|ultra)" >&2
+        exit 1
+      fi
+      SENSOR_QUALITY="$2"
+      shift 2
+      ;;
+    --exposure-ev|--tonemap-lut|--rect-light|--client-timeout)
+      if [[ $# -lt 2 ]]; then
+        echo "Error: $1 requires an argument" >&2
+        exit 1
+      fi
+      BEVY_EXTRA_ARGS+=("$1" "$2")
+      SENSOR_BEVY_ARGS+=("$1" "$2")
+      shift 2
+      ;;
+    --gi|--bloom|--sun-angular-diameter|--sun-shadow-samples|--target-fps|--fps|--width|--height|--screenshot|--screenshot-after-frames|--max-frames)
       if [[ $# -lt 2 ]]; then
         echo "Error: $1 requires an argument" >&2
         exit 1
@@ -149,13 +194,19 @@ while [[ $# -gt 0 ]]; do
     --no-default-ibl)
       HAS_CLI_ENV_MAP=1
       BEVY_EXTRA_ARGS+=("$1")
+      SENSOR_BEVY_ARGS+=("$1")
       shift
       ;;
     --no-settings-panel)
       INCLUDE_SETTINGS_PANEL=0
       shift
       ;;
-    --exit-after-screenshot|--enable-default-viewport|--default-viewport|--verbose)
+    --verbose)
+      BEVY_EXTRA_ARGS+=("$1")
+      SENSOR_BEVY_ARGS+=("$1")
+      shift
+      ;;
+    --exit-after-screenshot|--enable-default-viewport|--default-viewport)
       BEVY_EXTRA_ARGS+=("$1")
       shift
       ;;
@@ -235,9 +286,21 @@ fi
 TMP_WORLD=""
 TMP_GUI=""
 TMP_EXTRACTED=""
+TMP_SENSOR_EXTRACTED=""
 SERVER_PID=""
+WORKER_PIDS=()
 
 cleanup() {
+  if [[ ${#WORKER_PIDS[@]} -gt 0 ]]; then
+    for wpid in "${WORKER_PIDS[@]}"; do
+      if [[ -n "${wpid}" ]] && kill -0 "${wpid}" 2>/dev/null; then
+        kill "${wpid}" 2>/dev/null || true
+      fi
+    done
+    for wpid in "${WORKER_PIDS[@]}"; do
+      [[ -n "${wpid}" ]] && wait "${wpid}" 2>/dev/null || true
+    done
+  fi
   if [[ -n "${SERVER_PID}" ]] && kill -0 "${SERVER_PID}" 2>/dev/null; then
     kill "${SERVER_PID}" 2>/dev/null || true
     wait "${SERVER_PID}" 2>/dev/null || true
@@ -245,12 +308,48 @@ cleanup() {
   [[ -n "${TMP_WORLD}" && -f "${TMP_WORLD}" ]] && rm -f "${TMP_WORLD}"
   [[ -n "${TMP_GUI}" && -f "${TMP_GUI}" ]] && rm -f "${TMP_GUI}"
   [[ -n "${TMP_EXTRACTED}" && -f "${TMP_EXTRACTED}" ]] && rm -f "${TMP_EXTRACTED}"
+  [[ -n "${TMP_SENSOR_EXTRACTED}" && -f "${TMP_SENSOR_EXTRACTED}" ]] && rm -f "${TMP_SENSOR_EXTRACTED}"
 }
 trap cleanup EXIT INT TERM
+
+# Resolve multi-worker sensor endpoints (consecutive ports after primary endpoint)
+if ! [[ "${SENSOR_WORKERS}" =~ ^[0-9]+$ ]]; then
+  echo "Error: --sensor-workers must be a non-negative integer, got '${SENSOR_WORKERS}'" >&2
+  exit 1
+fi
+SENSOR_WORKER_ENDPOINTS=()
+SENSOR_ENDPOINTS_CSV="${GZ_RENDERING_REMOTE_SENSOR_ENDPOINTS:-}"
+if [[ "${SENSOR_WORKERS}" -gt 0 ]]; then
+  if [[ -z "${SENSOR_QUALITY}" ]]; then
+    SENSOR_QUALITY="${PRIMARY_QUALITY:-low}"
+  fi
+  if [[ "${GZ_RENDERING_REMOTE_ENDPOINT}" =~ ^(.*):([0-9]+)$ ]]; then
+    EP_PREFIX="${BASH_REMATCH[1]}"
+    EP_BASE_PORT="${BASH_REMATCH[2]}"
+  else
+    echo "Error: cannot derive worker ports from endpoint '${GZ_RENDERING_REMOTE_ENDPOINT}' (expected proto/host:port)" >&2
+    exit 1
+  fi
+  SENSOR_ENDPOINTS_CSV=""
+  idx=1
+  while [[ "${idx}" -le "${SENSOR_WORKERS}" ]]; do
+    wport=$((EP_BASE_PORT + idx))
+    wep="${EP_PREFIX}:${wport}"
+    SENSOR_WORKER_ENDPOINTS+=("${wep}")
+    if [[ -n "${SENSOR_ENDPOINTS_CSV}" ]]; then
+      SENSOR_ENDPOINTS_CSV="${SENSOR_ENDPOINTS_CSV},${wep}"
+    else
+      SENSOR_ENDPOINTS_CSV="${wep}"
+    fi
+    idx=$((idx + 1))
+  done
+  export GZ_RENDERING_REMOTE_SENSOR_ENDPOINTS="${SENSOR_ENDPOINTS_CSV}"
+fi
 
 GUI_ARGS=()
 WORLD_TO_RUN="${WORLD_PATH}"
 SDF_EXTRACTED_ARGS=()
+SDF_SENSOR_EXTRACTED_ARGS=()
 
 # Patch SDF & GUI config BEFORE starting gz_bevy_renderer so any legacy
 # ExternalRendererSystem metadata (<environment_map>, <environment_intensity>,
@@ -259,21 +358,24 @@ if [[ -n "${WORLD_ABS}" ]]; then
   TMP_WORLD="/tmp/gz_remote_bevy_world_$$.sdf"
   TMP_GUI="/tmp/gz_remote_bevy_gui_$$.config"
   TMP_EXTRACTED="/tmp/gz_remote_bevy_args_$$.txt"
+  TMP_SENSOR_EXTRACTED="/tmp/gz_remote_bevy_sensor_args_$$.txt"
 
   python3 - "${WORLD_ABS}" "${TMP_WORLD}" "${BASE_GUI_CFG}" "${TMP_GUI}" \
-    "${TMP_EXTRACTED}" \
+    "${TMP_EXTRACTED}" "${TMP_SENSOR_EXTRACTED}" \
     "${GZ_RENDERING_REMOTE_ENDPOINT}" "${GZ_RENDERING_REMOTE_SESSION}" \
     "${GZ_RENDERING_REMOTE_TRANSPORT}" "${REMOTE_GUI_ROLE}" \
     "${HAS_CLI_ENV_MAP}" "${HAS_CLI_IBL_INTENSITY}" \
-    "${CLI_CAM_POSE}" "${CLI_HFOV}" "${INCLUDE_SETTINGS_PANEL}" <<'PY'
+    "${CLI_CAM_POSE}" "${CLI_HFOV}" "${INCLUDE_SETTINGS_PANEL}" \
+    "${SENSOR_ENDPOINTS_CSV}" <<'PY'
 import math, os, re, sys
 
 (
-    src_sdf, dst_sdf, src_gui, dst_gui, dst_args,
+    src_sdf, dst_sdf, src_gui, dst_gui, dst_args, dst_sensor_args,
     endpoint, session, transport, role,
     has_cli_env_map, has_cli_ibl_intensity,
     cli_cam_pose, cli_hfov, include_settings_panel,
-) = sys.argv[1:15]
+    sensor_endpoints_csv,
+) = sys.argv[1:17]
 
 world_dir = os.path.dirname(os.path.abspath(src_sdf))
 text = open(src_sdf, "r", encoding="utf-8").read()
@@ -340,7 +442,7 @@ m_gui_hf = re.search(r"<horizontal_fov>\s*([^<]+?)\s*</horizontal_fov>", text)
 if m_gui_hf:
     gui_hfov = m_gui_hf.group(1).strip()
 
-# Switch any Sensors system render_engine to remote
+# Switch any Sensors system render_engine to remote (and inject <sensor_endpoints> when configured)
 def patch_sensors_plugin(match):
     blk = match.group(0)
     if "<render_engine>" in blk:
@@ -355,6 +457,19 @@ def patch_sensors_plugin(match):
             "  <render_engine>remote</render_engine>\n    </plugin>",
             1,
         )
+    if sensor_endpoints_csv:
+        if "<sensor_endpoints>" in blk:
+            blk = re.sub(
+                r"<sensor_endpoints>[^<]*</sensor_endpoints>",
+                f"<sensor_endpoints>{sensor_endpoints_csv}</sensor_endpoints>",
+                blk,
+            )
+        else:
+            blk = blk.replace(
+                "</plugin>",
+                f"  <sensor_endpoints>{sensor_endpoints_csv}</sensor_endpoints>\n    </plugin>",
+                1,
+            )
     return blk
 
 text = re.sub(
@@ -444,23 +559,33 @@ open(dst_gui, "w", encoding="utf-8").write(gui_text)
 
 # Write extracted Bevy CLI defaults (one token per line for safe Bash 3.2 reading)
 extracted_tokens = []
+sensor_extracted_tokens = []
 if ext_env_map and has_cli_env_map != "1":
     extracted_tokens += ["--env-map", ext_env_map]
+    sensor_extracted_tokens += ["--env-map", ext_env_map]
 if ext_env_intensity and has_cli_ibl_intensity != "1":
     extracted_tokens += ["--ibl-intensity", ext_env_intensity]
+    sensor_extracted_tokens += ["--ibl-intensity", ext_env_intensity]
 if eff_cam_pose and not cli_cam_pose.strip():
     extracted_tokens += ["--camera-pose", eff_cam_pose]
 if eff_hfov_deg is not None and not cli_hfov.strip():
     extracted_tokens += ["--camera-hfov", f"{math.radians(eff_hfov_deg):.5f}"]
 for rl in ext_rect_lights:
     extracted_tokens += ["--rect-light", rl]
+    sensor_extracted_tokens += ["--rect-light", rl]
 open(dst_args, "w", encoding="utf-8").write("\n".join(extracted_tokens) + ("\n" if extracted_tokens else ""))
+open(dst_sensor_args, "w", encoding="utf-8").write("\n".join(sensor_extracted_tokens) + ("\n" if sensor_extracted_tokens else ""))
 PY
 
   if [[ -f "${TMP_EXTRACTED}" ]]; then
     while IFS= read -r tok; do
       [[ -n "${tok}" ]] && SDF_EXTRACTED_ARGS+=("${tok}")
     done < "${TMP_EXTRACTED}"
+  fi
+  if [[ -f "${TMP_SENSOR_EXTRACTED}" ]]; then
+    while IFS= read -r tok; do
+      [[ -n "${tok}" ]] && SDF_SENSOR_EXTRACTED_ARGS+=("${tok}")
+    done < "${TMP_SENSOR_EXTRACTED}"
   fi
 
   WORLD_TO_RUN="${TMP_WORLD}"
@@ -482,10 +607,40 @@ if [[ "${GZ_RENDERING_REMOTE_MANUAL:-0}" != "1" ]]; then
     ${BEVY_EXTRA_ARGS[@]+"${BEVY_EXTRA_ARGS[@]}"} \
     ${GZ_RENDERING_REMOTE_ARGS:-} &
   SERVER_PID=$!
+
+  if [[ ${#SENSOR_WORKER_ENDPOINTS[@]} -gt 0 ]]; then
+    SENSOR_GI_ARGS=()
+    case "${SENSOR_QUALITY}" in
+      low|Low|LOW|0|fast|medium|Medium|MEDIUM|1|med)
+        SENSOR_GI_ARGS=(--gi off --bloom off)
+        ;;
+    esac
+    for wep in "${SENSOR_WORKER_ENDPOINTS[@]}"; do
+      # shellcheck disable=SC2086
+      "${BEVY_BIN}" \
+        --protocol v2 \
+        --session "${GZ_RENDERING_REMOTE_SESSION}" \
+        --endpoint "${wep}" \
+        --quality "${SENSOR_QUALITY}" \
+        ${SENSOR_GI_ARGS[@]+"${SENSOR_GI_ARGS[@]}"} \
+        ${SDF_SENSOR_EXTRACTED_ARGS[@]+"${SDF_SENSOR_EXTRACTED_ARGS[@]}"} \
+        ${SENSOR_BEVY_ARGS[@]+"${SENSOR_BEVY_ARGS[@]}"} &
+      WORKER_PIDS+=("$!")
+    done
+  fi
+
   sleep 0.6
   if ! kill -0 "${SERVER_PID}" 2>/dev/null; then
     echo "Error: gz_bevy_renderer --protocol v2 exited unexpectedly." >&2
     exit 1
+  fi
+  if [[ ${#WORKER_PIDS[@]} -gt 0 ]]; then
+    for wpid in "${WORKER_PIDS[@]}"; do
+      if ! kill -0 "${wpid}" 2>/dev/null; then
+        echo "Error: headless Bevy sensor worker (pid=${wpid}) exited unexpectedly." >&2
+        exit 1
+      fi
+    done
   fi
 fi
 

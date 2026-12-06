@@ -1684,12 +1684,26 @@ bool RemoteOgre2Server::EnsureSensorPool(
   {
     return true;
   }
+#ifdef _WIN32
+  const uint32_t pidTag = static_cast<uint32_t>(GetCurrentProcessId());
+#else
+  const uint32_t pidTag = static_cast<uint32_t>(::getpid());
+#endif
   if (_rec.poolId == 0)
-    _rec.poolId = this->nextSensorPoolId_++;
+  {
+    const uint32_t localSeq = this->nextSensorPoolId_++;
+    _rec.poolId = ((pidTag & 0xFFFFu) << 16) | (localSeq & 0xFFFFu);
+    if (_rec.poolId == 0)
+      _rec.poolId = 1u;
+  }
   _rec.poolGeneration += 1u;
 
+  // Disambiguate POSIX SHM pool names by PID + sensor_id so multiple
+  // gz_remote_ogre2_server workers sharing one session never collide.
+  const std::string shmSessionKey =
+      this->opts_.session + "_p" + std::to_string(pidTag);
   const std::string shmName = proto::MakeShmSensorName(
-      this->opts_.session, _rec.poolId, _rec.poolGeneration);
+      shmSessionKey, _rec.spec.sensor_id, _rec.poolGeneration);
   if (!_rec.bufferWriter.Create(
           _rec.poolId, _neededSlotBytes, shmName, _rec.poolGeneration,
           this->sensorBufferKind_))

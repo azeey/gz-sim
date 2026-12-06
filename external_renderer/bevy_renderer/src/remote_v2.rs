@@ -3790,6 +3790,7 @@ pub struct V2ServerState {
     scene_default_ibl_intensity: Option<f32>,
     next_viewport_tick: Instant,
     last_sensor_batch_at: Option<Instant>,
+    last_structural_delta_at: Instant,
     last_render_finish: Arc<Mutex<Option<Instant>>>,
     last_gc_check: Instant,
     total_viewport_frames: Arc<AtomicU64>,
@@ -3839,6 +3840,7 @@ impl V2ServerState {
             scene_default_ibl_intensity: None,
             next_viewport_tick: Instant::now(),
             last_sensor_batch_at: None,
+            last_structural_delta_at: Instant::now(),
             last_render_finish: Arc::new(Mutex::new(None)),
             last_gc_check: Instant::now(),
             total_viewport_frames: Arc::new(AtomicU64::new(0)),
@@ -8304,7 +8306,16 @@ fn v2_pace_and_wake_system(state: Res<V2ServerState>) {
         if tr.has_pending_work() {
             return;
         }
-        tr.wake.wait_timeout(Duration::from_millis(20));
+        // During initial scene/glTF loading (within 3s of a structural delta), poll at
+        // 20 ms so newly streamed glTF descendants receive `V2VisualMeta` promptly; once
+        // settled, sleep up to 200 ms between idle wakes (still waking in <10 µs on any
+        // Zenoh delta, SensorBatchTrigger, or RPC) to keep multi-worker idle CPU near 0%.
+        let idle_wait = if state.last_structural_delta_at.elapsed() < Duration::from_secs(3) {
+            Duration::from_millis(20)
+        } else {
+            Duration::from_millis(200)
+        };
+        tr.wake.wait_timeout(idle_wait);
     }
 }
 
@@ -8554,6 +8565,9 @@ pub(crate) fn v2_server_update_system(
         );
         any_structural_change |= sc;
         any_mesh_transform_changed |= mc;
+    }
+    if any_structural_change {
+        state.last_structural_delta_at = Instant::now();
     }
 
     let mut tick_bvh_deltas: HashMap<(String, u64), Mat4> = HashMap::new();
@@ -10815,6 +10829,7 @@ mod tests {
             scene_default_ibl_intensity: None,
             next_viewport_tick: Instant::now(),
             last_sensor_batch_at: None,
+            last_structural_delta_at: Instant::now(),
             last_render_finish: Arc::new(Mutex::new(None)),
             last_gc_check: Instant::now(),
             total_viewport_frames: Arc::new(AtomicU64::new(0)),
@@ -11117,6 +11132,7 @@ mod tests {
             scene_default_ibl_intensity: Some(1000.0),
             next_viewport_tick: Instant::now(),
             last_sensor_batch_at: None,
+            last_structural_delta_at: Instant::now(),
             last_render_finish: Arc::new(Mutex::new(None)),
             last_gc_check: Instant::now(),
             total_viewport_frames: Arc::new(AtomicU64::new(0)),
@@ -11333,6 +11349,7 @@ mod tests {
             scene_default_ibl_intensity: None,
             next_viewport_tick: Instant::now(),
             last_sensor_batch_at: None,
+            last_structural_delta_at: Instant::now(),
             last_render_finish: Arc::new(Mutex::new(None)),
             last_gc_check: Instant::now(),
             total_viewport_frames: Arc::new(AtomicU64::new(0)),
