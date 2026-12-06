@@ -31,6 +31,7 @@ import mmap
 import os
 import re
 import signal
+import socket
 import statistics
 import struct
 import subprocess
@@ -86,6 +87,15 @@ ALL_ENGINES = [
     "remote_filament_hybrid_med_low",
     "remote_filament_hybrid_high_low",
     "remote_filament_hybrid_ultra_low",
+    "embedded_filament_low",
+    "embedded_filament_low_mw",
+    "embedded_filament_medium",
+    "embedded_filament_medium_mw",
+    "embedded_filament_high",
+    "embedded_filament_ultra",
+    "embedded_filament_hybrid_ultra_low",
+    "embedded_filament_ultra_extgui",
+    "embedded_filament_hybrid_ultra_low_extgui",
     "remote_bevy_low",
     "remote_bevy_low_mw",
     "remote_bevy_medium",
@@ -96,7 +106,69 @@ ALL_ENGINES = [
     "remote_bevy_ultra_mw",
     "remote_bevy_hybrid_med_low",
     "remote_bevy_hybrid_ultra_low",
+    "embedded_bevy_low",
+    "embedded_bevy_low_mw",
+    "embedded_bevy_medium",
+    "embedded_bevy_medium_mw",
+    "embedded_bevy_high",
+    "embedded_bevy_ultra",
+    "embedded_bevy_hybrid_ultra_low",
+    "embedded_bevy_ultra_extgui",
+    "embedded_bevy_hybrid_ultra_low_extgui",
 ]
+
+COMPARE_EMBEDDED_MATRIX: dict[str, list[str]] = {
+    "A_unthrottled": [
+        "inproc_ogre2",
+        "remote_filament_low",
+        "embedded_filament_low",
+        "remote_filament_low_mw",
+        "embedded_filament_low_mw",
+        "remote_filament_ultra",
+        "embedded_filament_ultra",
+        "remote_bevy_low",
+        "embedded_bevy_low",
+        "remote_bevy_low_mw",
+        "embedded_bevy_low_mw",
+        "remote_bevy_ultra",
+        "embedded_bevy_ultra",
+    ],
+    "A_headless": [
+        "inproc_ogre2",
+        "remote_filament_medium",
+        "embedded_filament_medium",
+        "embedded_filament_low_mw",
+        "remote_bevy_medium",
+        "embedded_bevy_medium",
+        "embedded_bevy_low_mw",
+    ],
+    "A_gui": [
+        "inproc_ogre2",
+        "remote_filament_ultra",
+        "embedded_filament_ultra",
+        "embedded_filament_hybrid_ultra_low",
+        "embedded_filament_ultra_extgui",
+        "embedded_filament_hybrid_ultra_low_extgui",
+        "remote_bevy_ultra",
+        "embedded_bevy_ultra",
+        "embedded_bevy_hybrid_ultra_low",
+        "embedded_bevy_ultra_extgui",
+        "embedded_bevy_hybrid_ultra_low_extgui",
+    ],
+    "B_gui": [
+        "inproc_ogre2",
+        "remote_filament_medium",
+        "embedded_filament_medium",
+        "remote_filament_ultra",
+        "embedded_filament_ultra",
+        "embedded_filament_hybrid_ultra_low",
+        "embedded_filament_ultra_extgui",
+        "remote_bevy_ultra",
+        "embedded_bevy_ultra",
+        "embedded_bevy_hybrid_ultra_low",
+        "embedded_bevy_ultra_extgui",
+    ],
+}
 
 COMPARE_4_MATRIX: dict[str, list[str]] = {
     "A_unthrottled": [
@@ -225,6 +297,15 @@ ENGINE_LABELS = {
     "remote_filament_hybrid_med_low": "Hybrid Filament GUI(med)+Low/s",
     "remote_filament_hybrid_high_low": "Hybrid Filament GUI(high)+Low/s",
     "remote_filament_hybrid_ultra_low": "Hybrid Filament GUI(ultra)+Low/s",
+    "embedded_filament_low": "Embedded Filament low (1w)",
+    "embedded_filament_low_mw": "Embedded Filament low (1+sw)",
+    "embedded_filament_medium": "Embedded Filament med (1w)",
+    "embedded_filament_medium_mw": "Embedded Filament med (1+sw)",
+    "embedded_filament_high": "Embedded Filament high (1w)",
+    "embedded_filament_ultra": "Embedded Filament ultra (1w)",
+    "embedded_filament_hybrid_ultra_low": "Embedded Filament GUI(ultra)+Low/s",
+    "embedded_filament_ultra_extgui": "Embedded Filament ultra + ext GUI",
+    "embedded_filament_hybrid_ultra_low_extgui": "Embedded Filament GUI(ultra)+Low/s + ext GUI",
     "remote_bevy_low": "Remote Bevy low (1w)",
     "remote_bevy_low_mw": "Remote Bevy low (1w/sensor)",
     "remote_bevy_medium": "Remote Bevy med (1w)",
@@ -235,6 +316,15 @@ ENGINE_LABELS = {
     "remote_bevy_ultra_mw": "Remote Bevy ultra (1w/sensor)",
     "remote_bevy_hybrid_med_low": "Hybrid Bevy GUI(med)+Low/s",
     "remote_bevy_hybrid_ultra_low": "Hybrid Bevy GUI(ultra)+Low/s",
+    "embedded_bevy_low": "Embedded Bevy low (1w)",
+    "embedded_bevy_low_mw": "Embedded Bevy low (1+sw)",
+    "embedded_bevy_medium": "Embedded Bevy med (1w)",
+    "embedded_bevy_medium_mw": "Embedded Bevy med (1+sw)",
+    "embedded_bevy_high": "Embedded Bevy high (1w)",
+    "embedded_bevy_ultra": "Embedded Bevy ultra (1w)",
+    "embedded_bevy_hybrid_ultra_low": "Embedded Bevy GUI(ultra)+Low/s",
+    "embedded_bevy_ultra_extgui": "Embedded Bevy ultra + ext GUI",
+    "embedded_bevy_hybrid_ultra_low_extgui": "Embedded Bevy GUI(ultra)+Low/s + ext GUI",
 }
 
 
@@ -267,6 +357,9 @@ def build_base_env(partition: str, resource_paths: list[Path]) -> dict[str, str]
     # Sensors defaults to authoritative and MinimalScene uses <remote_role>auto</remote_role>.
     env.pop("GZ_RENDERING_REMOTE_ROLE", None)
     env.pop("GZ_RENDERING_REMOTE_SENSOR_ENDPOINTS", None)
+    for k in list(env.keys()):
+        if k.startswith("GZ_RENDERING_EMBEDDED_"):
+            env.pop(k, None)
     existing_res = env.get("GZ_SIM_RESOURCE_PATH", "")
     res_entries = [str(p) for p in resource_paths if p.exists()]
     if existing_res:
@@ -995,6 +1088,97 @@ def build_ogre2_cmd(session: str, endpoint: str, headless: bool) -> list[str]:
     return cmd
 
 
+def find_embedded_lib(backend: str) -> Path | None:
+    ext = "dylib" if os.uname().sysname == "Darwin" else "so"
+    if backend == "filament":
+        cands = (
+            WS_ROOT / "install" / "lib" / f"libgz_embedded_filament.{ext}",
+            EXT_DIR / "build" / f"libgz_embedded_filament.{ext}",
+        )
+    else:
+        cands = (
+            EXT_DIR / "bevy_renderer" / "target" / "release" / f"libgz_bevy_renderer.{ext}",
+            WS_ROOT / "install" / "lib" / f"libgz_bevy_renderer.{ext}",
+        )
+    for c in cands:
+        if c.exists():
+            return c
+    return None
+
+
+def is_embedded_engine(engine: str) -> bool:
+    return engine.startswith("embedded_")
+
+
+def plan_embedded_env(
+    engine: str,
+    session: str,
+    base_port: int,
+    is_workload_a: bool,
+    use_gui: bool,
+) -> tuple[dict[str, str], str, bool]:
+    """Return (embedded_env_vars, gui_endpoint, spawn_external_gui)."""
+    parts = engine.split("_")
+    backend = parts[1]  # filament | bevy
+    ext_gui = engine.endswith("_extgui") and use_gui
+    core = engine[:-7] if engine.endswith("_extgui") else engine
+    num_sensors = 3 if is_workload_a else 2
+
+    if core.endswith("_hybrid_ultra_low"):
+        primary_q = "ultra"
+        sensor_workers = num_sensors
+        sensor_q = "low"
+    elif core.endswith("_mw"):
+        primary_q = core.split("_")[2]
+        sensor_workers = num_sensors
+        sensor_q = primary_q
+    else:
+        primary_q = core.split("_")[2]
+        sensor_workers = 0
+        sensor_q = ""
+
+    inproc_ep = f"inproc://{session}"
+    ext_ep = f"tcp/127.0.0.1:{base_port}"
+    # Both Workload A and Workload B run gz-sim-sensors-system inside gz-sim-main,
+    # while `gz sim` spawns `gz-sim-gui-client` as a separate OS child process.
+    # Therefore ANY GUI workload (`use_gui=True`, both default `gz sim` and
+    # explicit `gz sim -s` + `gz sim -g`) exposes the dual-homed Zenoh leg on
+    # `ext_ep` so the GUI process attaches as OverlayClient to the single shared
+    # embedded renderer (zero duplicate scenes, zero external renderer daemon!).
+    gui_ep = ext_ep if use_gui else inproc_ep
+
+    emb_env: dict[str, str] = {
+        "GZ_RENDERING_REMOTE_SESSION": session,
+        "GZ_RENDERING_REMOTE_ENDPOINT": inproc_ep,
+        "GZ_RENDERING_REMOTE_TRANSPORT": "shm",
+        "GZ_RENDERING_EMBEDDED_BACKEND": backend,
+        "GZ_RENDERING_EMBEDDED_QUALITY": primary_q,
+        "GZ_RENDERING_EMBEDDED_SENSOR_WORKERS": str(sensor_workers),
+        "GZ_RENDERING_EMBEDDED_EXPOSURE_EV": "9.7",
+    }
+    lib_path = find_embedded_lib(backend)
+    if lib_path is not None:
+        emb_env["GZ_RENDERING_EMBEDDED_BACKEND_LIB"] = str(lib_path)
+    if sensor_q:
+        emb_env["GZ_RENDERING_EMBEDDED_SENSOR_QUALITY"] = sensor_q
+    if use_gui:
+        emb_env["GZ_RENDERING_EMBEDDED_EXTERNAL_ENDPOINT"] = ext_ep
+
+    if is_workload_a:
+        if STUDIO_HDR.exists():
+            emb_env["GZ_RENDERING_EMBEDDED_ENV_MAP"] = str(STUDIO_HDR)
+            emb_env["GZ_RENDERING_EMBEDDED_IBL_INTENSITY"] = "800.0"
+    else:
+        if WAREHOUSE_HDR.exists():
+            emb_env["GZ_RENDERING_EMBEDDED_ENV_MAP"] = str(WAREHOUSE_HDR)
+            emb_env["GZ_RENDERING_EMBEDDED_IBL_INTENSITY"] = "450.0"
+
+    if backend == "bevy" and AGX_LUT.exists():
+        emb_env["GZ_RENDERING_EMBEDDED_TONEMAP_LUT"] = str(AGX_LUT)
+
+    return emb_env, gui_ep, ext_gui
+
+
 def plan_renderer_workers(
     engine: str,
     session: str,
@@ -1004,8 +1188,8 @@ def plan_renderer_workers(
 ) -> tuple[str, list[str], list[tuple[str, list[str]]]]:
     """Return (primary_endpoint, sensor_endpoints, [(worker_tag, cmd), ...])."""
     primary_ep = f"tcp/127.0.0.1:{base_port}"
-    if engine == "inproc_ogre2":
-        return primary_ep, [], []
+    if engine == "inproc_ogre2" or is_embedded_engine(engine):
+        return (f"inproc://{session}" if is_embedded_engine(engine) else primary_ep), [], []
 
     num_sensors = 3 if is_workload_a else 2
 
@@ -1108,19 +1292,32 @@ def run_single_benchmark(
 
     session = f"bench_{workload}_{engine}_{os.getpid()}_{run_idx}"
     partition = f"gz_bench_{os.getpid()}_{run_idx}"
-    endpoint, sensor_endpoints, worker_specs = plan_renderer_workers(
-        engine, session, port, is_workload_a, use_gui
-    )
+    embedded = is_embedded_engine(engine)
+    spawn_external_gui = False
+    gui_endpoint = ""
 
     res_paths = [GLTF_DIR, CMP_DIR, UPGRADED_MODELS]
     env = build_base_env(partition, res_paths)
 
-    if engine != "inproc_ogre2":
-        env["GZ_RENDERING_REMOTE_SESSION"] = session
-        env["GZ_RENDERING_REMOTE_ENDPOINT"] = endpoint
-        env["GZ_RENDERING_REMOTE_TRANSPORT"] = "shm"
-        if sensor_endpoints:
-            env["GZ_RENDERING_REMOTE_SENSOR_ENDPOINTS"] = ",".join(sensor_endpoints)
+    if embedded:
+        emb_env, gui_endpoint, spawn_external_gui = plan_embedded_env(
+            engine, session, port, is_workload_a, use_gui
+        )
+        env.update(emb_env)
+        endpoint = emb_env["GZ_RENDERING_REMOTE_ENDPOINT"]
+        sensor_endpoints: list[str] = []
+        worker_specs: list[tuple[str, list[str]]] = []
+    else:
+        endpoint, sensor_endpoints, worker_specs = plan_renderer_workers(
+            engine, session, port, is_workload_a, use_gui
+        )
+        gui_endpoint = endpoint
+        if engine != "inproc_ogre2":
+            env["GZ_RENDERING_REMOTE_SESSION"] = session
+            env["GZ_RENDERING_REMOTE_ENDPOINT"] = endpoint
+            env["GZ_RENDERING_REMOTE_TRANSPORT"] = "shm"
+            if sensor_endpoints:
+                env["GZ_RENDERING_REMOTE_SENSOR_ENDPOINTS"] = ",".join(sensor_endpoints)
 
     with tempfile.TemporaryDirectory(prefix=f"gz_bench_{workload}_{engine}_") as td:
         tmp_dir = Path(td)
@@ -1151,7 +1348,7 @@ def run_single_benchmark(
         gui_cfg: Path | None = None
         if use_gui:
             gui_cfg = generate_gui_config(
-                engine, session, endpoint, cam_pose, hfov_deg, tmp_dir / "gui.config"
+                engine, session, gui_endpoint, cam_pose, hfov_deg, tmp_dir / "gui.config"
             )
 
         # Start subscribers BEFORE launch so Gazebo renders all outputs from frame 1
@@ -1187,6 +1384,23 @@ def run_single_benchmark(
                     pass
                 time.sleep(0.02)
 
+        def wait_for_tcp_port(ep: str, proc: subprocess.Popen, timeout_s: float = 12.0) -> None:
+            m = re.match(r"^(?:tcp/)?([^:]+):(\d+)$", ep)
+            host, tcp_port = (m.group(1), int(m.group(2))) if m else ("127.0.0.1", port)
+            deadline = time.monotonic() + timeout_s
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    return
+                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                s.settimeout(0.1)
+                try:
+                    s.connect((host, tcp_port))
+                    s.close()
+                    return
+                except OSError:
+                    s.close()
+                    time.sleep(0.05)
+
         t_launch = time.monotonic()
         try:
             # Launch all renderer worker processes in parallel, then wait for all to be Ready.
@@ -1207,7 +1421,7 @@ def run_single_benchmark(
 
             gz_cmd = [str(GZ_RUBY), str(GZ_BIN)] if GZ_RUBY.exists() and GZ_BIN.exists() else ["gz"]
             gz_cmd += ["sim", "-r", "--render-engine", gz_engine_name]
-            if not use_gui:
+            if (not use_gui) or spawn_external_gui:
                 gz_cmd.append("-s")
             elif gui_cfg is not None:
                 gz_cmd += ["--gui-config", str(gui_cfg)]
@@ -1220,6 +1434,27 @@ def run_single_benchmark(
                 env=env,
                 start_new_session=True,
             )
+
+            if spawn_external_gui and gui_cfg is not None:
+                wait_for_tcp_port(gui_endpoint, gz_proc)
+                gui_env = dict(env)
+                for k in list(gui_env.keys()):
+                    if k.startswith("GZ_RENDERING_EMBEDDED_"):
+                        gui_env.pop(k, None)
+                gui_env["GZ_RENDERING_REMOTE_ENDPOINT"] = gui_endpoint
+                gui_env["GZ_RENDERING_REMOTE_SESSION"] = session
+                gui_env["GZ_RENDERING_REMOTE_TRANSPORT"] = "shm"
+                gui_cmd = [str(GZ_RUBY), str(GZ_BIN)] if GZ_RUBY.exists() and GZ_BIN.exists() else ["gz"]
+                gui_cmd += ["sim", "-g", "--gui-config", str(gui_cfg)]
+                gui_log = tmp_dir / "ext_gui.log"
+                gui_proc = subprocess.Popen(
+                    gui_cmd,
+                    stdout=open(gui_log, "w"),
+                    stderr=subprocess.STDOUT,
+                    env=gui_env,
+                    start_new_session=True,
+                )
+                ext_procs.append(("ext_gui", gui_proc, gui_log))
 
             # Wait for first sensor frame (bounded) so warmup begins only once running
             first_wait_deadline = time.monotonic() + (35.0 if not is_workload_a else 25.0)
@@ -1513,6 +1748,11 @@ def main() -> None:
         action="store_true",
         help="Run the full 4-engine head-to-head comparison matrix (In-Process Ogre2, Remote Ogre2 1w/3w, Remote Filament 1w/3w/hybrid, Remote Bevy 1w/3w/hybrid)",
     )
+    ap.add_argument(
+        "--compare-embedded",
+        action="store_true",
+        help="Run the head-to-head Legacy In-Process Ogre2 vs Inter-Process vs Intra-Process Embedded (1w, 3w, hybrid, local 1-proc GUI & external gz sim -g) matrix",
+    )
     ap.add_argument("--warmup", type=float, default=5.0, help="Warmup seconds after first frame (default: 5.0)")
     ap.add_argument("--warehouse-warmup", type=float, default=7.0, help="Warmup seconds for Workload B (default: 7.0)")
     ap.add_argument("--duration", type=float, default=10.0, help="Measurement window seconds (default: 10.0)")
@@ -1535,6 +1775,8 @@ def main() -> None:
     for wl in args.workloads:
         if args.engines is not None:
             wl_engines = args.engines
+        elif args.compare_embedded:
+            wl_engines = COMPARE_EMBEDDED_MATRIX[wl]
         elif args.compare_4:
             wl_engines = COMPARE_4_MATRIX[wl]
         elif args.multi_worker:
@@ -1555,6 +1797,7 @@ def main() -> None:
         "engines": sorted({e for _, e in run_plan}),
         "multi_worker": args.multi_worker,
         "compare_4": args.compare_4,
+        "compare_embedded": args.compare_embedded,
     }
 
     results: list[dict] = []
