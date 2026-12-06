@@ -68,11 +68,14 @@ namespace gz::ext_render::filament_server
 
 struct FilamentEngineOptions
 {
-#ifdef __APPLE__
+#ifdef __EMSCRIPTEN__
+  std::string backend = "webgl2";
+#elif defined(__APPLE__)
   std::string backend = "metal";
 #else
   std::string backend = "vulkan";
 #endif
+  std::string canvasSelector = "#canvas";
   std::string materialsDir;
   gz::rendering::remote::QualityTier quality =
       gz::rendering::remote::QualityTier::High;
@@ -283,6 +286,8 @@ class FilamentSceneEngine
   void EndFrame();
   bool InFrame() const { return this->inFrame_; }
   void FlushAndWait();
+  void ExecuteCommands();
+  bool BindWebGlContext();
 
   // Quality tier & live RendererSettings
   const QualitySettingsState &QualityState() const { return this->quality_; }
@@ -298,6 +303,14 @@ class FilamentSceneEngine
   void SetBackgroundColor(float _r, float _g, float _b, float _a = 1.0f);
   void SetSkyEnabled(bool _enabled);
   bool LoadEnvironmentHdr(const std::string &_path, bool _forceReload = false);
+  bool LoadEnvironmentHdrFromMemory(
+      const std::string &_cacheKey,
+      const uint8_t *_bytes,
+      size_t _len,
+      bool _forceReload = false);
+  void ClearEnvironmentHdr();
+  const std::string &LoadedHdrPath() const { return this->loadedHdrPath_; }
+  bool HasHdrSource() const { return this->hasHdrSource_; }
   const float *BackgroundColor() const { return this->bgColor_; }
   bool SkyEnabled() const { return this->skyEnabled_; }
 
@@ -309,6 +322,13 @@ class FilamentSceneEngine
   // Material helpers
   filament::Material *GetMaterial(const std::string &_name);
   filament::Texture *LoadTexture2D(const std::string &_path, bool _srgb);
+  filament::Texture *LoadTexture2DFromMemory(
+      const std::string &_cacheKey,
+      const uint8_t *_bytes,
+      size_t _len,
+      bool _srgb);
+  bool HasCachedTexture(const std::string &_cacheKey, bool _srgb) const;
+  bool HasCachedGltf(const std::string &_cacheKey) const;
   filament::MaterialInstance *CreatePbrMaterialInstance(
       const MaterialParamsCache &_p,
       bool _forceTransparent = false,
@@ -334,6 +354,13 @@ class FilamentSceneEngine
       const std::string &_resolvedPath,
       const std::string &_submeshName,
       bool _centerSubmesh,
+      const MaterialParamsCache *_matOverride);
+  bool AttachMeshFromMemory(
+      FilamentVisualHandle &_vis,
+      const std::string &_cacheKey,
+      const uint8_t *_bytes,
+      size_t _len,
+      const std::unordered_map<std::string, std::vector<uint8_t>> &_externalFiles,
       const MaterialParamsCache *_matOverride);
   void SetVisualTransform(
       FilamentVisualHandle &_vis,
@@ -396,6 +423,7 @@ class FilamentSceneEngine
 
   // Rendering passes (call inside BeginFrame()/EndFrame() or standalone)
   void RenderColorView(FilamentCameraView &_cv);
+  void RenderColorViewToSwapChain(FilamentCameraView &_cv);
   void RenderDepthView(
       FilamentCameraView &_cv,
       double _nearClip,
@@ -428,6 +456,19 @@ class FilamentSceneEngine
   void DestroyGltfLoader();
   void RebuildColorGrading();
   void RebuildIblAndSkybox();
+  bool LoadEnvironmentFromEquirect(
+      const std::string &_cacheKey,
+      uint32_t _eqW,
+      uint32_t _eqH,
+      const std::vector<float> &_eqRgba);
+  bool AttachGltfFromBytes(
+      FilamentVisualHandle &_vis,
+      const std::string &_cacheKey,
+      const uint8_t *_bytes,
+      size_t _len,
+      const std::unordered_map<std::string, std::vector<uint8_t>> &_externalFiles,
+      const std::string &_gltfDir,
+      const MaterialParamsCache *_matOverride);
   void UpdateShadowSettingsForAllLights();
   void FitDirectionalShadowsForCamera(const filament::Camera &_cam);
   void ConfigureLightShadows(filament::LightManager::ShadowOptions &_opts,
@@ -446,6 +487,7 @@ class FilamentSceneEngine
   void EnsureVisualWireframe(FilamentVisualHandle &_vis);
   void ApplyExposureToCamera(filament::Camera *_cam, float _ev100) const;
   void UpdateXrayChannelCount(int _delta);
+  void UpdateHdrSkyboxIntensity();
 
   FilamentEngineOptions opts_;
   filament::Engine::Backend activeBackend_ = filament::Engine::Backend::METAL;
@@ -458,6 +500,9 @@ class FilamentSceneEngine
   filament::Scene *scene_ = nullptr;
   filament::SwapChain *headlessSwapChain_ = nullptr;
   bool inFrame_ = false;
+#ifdef __EMSCRIPTEN__
+  int webglCtx_ = 0;
+#endif
 
   // gltfio pipeline
   ::utils::NameComponentManager *gltfNames_ = nullptr;
@@ -488,8 +533,10 @@ class FilamentSceneEngine
   // Quality & ColorGrading
   QualitySettingsState quality_;
   QualitySettingsState defaultQuality_;
+  bool hasCliIblOverride_ = false;
   filament::ColorGrading *colorGrading_ = nullptr;
   std::vector<FilamentCameraView *> viewportViews_;
+  std::vector<FilamentCameraView *> sensorViews_;
   std::vector<FilamentDynamicGeomHandle *> activeDynGeoms_;
   std::vector<FilamentLightHandle *> allLights_;
   std::vector<std::unique_ptr<FilamentLightHandle>> cliLights_;

@@ -43,11 +43,17 @@
 #include <math/vec2.h>
 #include <utils/EntityManager.h>
 
+#ifdef __EMSCRIPTEN__
+#include <emscripten/emscripten.h>
+#include <emscripten/html5.h>
+#include "rf_wasm_materials.h"
+#else
 #include <gz/common/Image.hh>
 #include <gz/common/Material.hh>
 #include <gz/common/Mesh.hh>
 #include <gz/common/MeshManager.hh>
 #include <gz/common/SubMesh.hh>
+#endif
 
 namespace fs = std::filesystem;
 namespace proto = gz::rendering::remote;
@@ -73,30 +79,44 @@ constexpr float kPi = 3.14159265358979323846f;
 // matching Bevy Exposure::BLENDER and RemoteRenderSettings default).
 constexpr float kRefLux = 998.095f;
 
+#ifdef __EMSCRIPTEN__
+constexpr uint32_t kAllSupportedFeatures =
+    proto::kFeatureIbl | proto::kFeatureSsao | proto::kFeatureBloom |
+    proto::kFeatureAgx | proto::kFeatureShadows | proto::kFeatureMsaa |
+    proto::kFeatureExposure | proto::kFeatureIblIntensity |
+    proto::kFeatureQualityTiers;
+#else
 constexpr uint32_t kAllSupportedFeatures =
     proto::kFeatureIbl | proto::kFeatureSsao | proto::kFeatureBloom |
     proto::kFeatureAgx | proto::kFeatureShadows | proto::kFeatureMsaa |
     proto::kFeatureGi | proto::kFeatureExposure |
     proto::kFeatureIblIntensity | proto::kFeatureQualityTiers;
+#endif
 
 uint32_t FeaturesForTier(proto::QualityTier _tier)
 {
+  uint32_t flags = 0u;
   switch (_tier)
   {
     case proto::QualityTier::Low:
-      return proto::kFeatureIbl | proto::kFeatureShadows | proto::kFeatureAgx;
+      flags = proto::kFeatureIbl | proto::kFeatureShadows | proto::kFeatureAgx;
+      break;
     case proto::QualityTier::Medium:
-      return proto::kFeatureIbl | proto::kFeatureSsao | proto::kFeatureShadows |
-             proto::kFeatureAgx;
+      flags = proto::kFeatureIbl | proto::kFeatureSsao | proto::kFeatureShadows |
+              proto::kFeatureAgx;
+      break;
     case proto::QualityTier::High:
-      return proto::kFeatureIbl | proto::kFeatureSsao | proto::kFeatureBloom |
-             proto::kFeatureAgx | proto::kFeatureShadows | proto::kFeatureGi;
+      flags = proto::kFeatureIbl | proto::kFeatureSsao | proto::kFeatureBloom |
+              proto::kFeatureAgx | proto::kFeatureShadows | proto::kFeatureGi;
+      break;
     case proto::QualityTier::Ultra:
     default:
-      return proto::kFeatureIbl | proto::kFeatureSsao | proto::kFeatureBloom |
-             proto::kFeatureAgx | proto::kFeatureShadows | proto::kFeatureGi |
-             proto::kFeatureMsaa;
+      flags = proto::kFeatureIbl | proto::kFeatureSsao | proto::kFeatureBloom |
+              proto::kFeatureAgx | proto::kFeatureShadows | proto::kFeatureGi |
+              proto::kFeatureMsaa;
+      break;
   }
+  return flags & kAllSupportedFeatures;
 }
 
 template <typename T>
@@ -174,30 +194,51 @@ std::string DecodeUriPercent(const char *_uri)
   return out;
 }
 
-/// \brief Load Radiance RGBE (.hdr) file into linear float RGBA pixels.
-bool LoadRadianceHdr(
-    const std::string &_path,
+/// \brief Load Radiance RGBE (.hdr) buffer in memory into linear float RGBA pixels.
+bool LoadRadianceHdrFromMemory(
+    const uint8_t *_data,
+    size_t _len,
     uint32_t &_width,
     uint32_t &_height,
     std::vector<float> &_rgba)
 {
-  std::ifstream in(_path, std::ios::binary);
-  if (!in)
+  if (!_data || _len < 16u)
     return false;
+  size_t pos = 0;
+  auto readLine = [&](std::string &_out) -> bool {
+    if (pos >= _len)
+      return false;
+    const size_t start = pos;
+    while (pos < _len && _data[pos] != '\n')
+      ++pos;
+    size_t end = pos;
+    if (pos < _len && _data[pos] == '\n')
+      ++pos;
+    if (end > start && _data[end - 1] == '\r')
+      --end;
+    _out.assign(reinterpret_cast<const char *>(_data + start), end - start);
+    return true;
+  };
+  auto readBytes = [&](uint8_t *_dst, size_t _n) -> bool {
+    if (pos + _n > _len)
+      return false;
+    std::memcpy(_dst, _data + pos, _n);
+    pos += _n;
+    return true;
+  };
+
   std::string line;
-  if (!std::getline(in, line) ||
+  if (!readLine(line) ||
       (line.rfind("#?RADIANCE", 0) != 0 && line.rfind("#?RGBE", 0) != 0))
   {
     return false;
   }
-  while (std::getline(in, line))
+  while (readLine(line))
   {
-    if (!line.empty() && line.back() == '\r')
-      line.pop_back();
     if (line.empty())
       break;
   }
-  if (!std::getline(in, line))
+  if (!readLine(line))
     return false;
   int h = 0, w = 0;
   if (std::sscanf(line.c_str(), "-Y %d +X %d", &h, &w) != 2 || w <= 0 || h <= 0)
@@ -228,7 +269,7 @@ bool LoadRadianceHdr(
   for (uint32_t y = 0; y < _height; ++y)
   {
     uint8_t hdr[4];
-    if (!in.read(reinterpret_cast<char *>(hdr), 4))
+    if (!readBytes(hdr, 4))
       return false;
     const bool newRle =
         hdr[0] == 2u && hdr[1] == 2u &&
@@ -241,13 +282,13 @@ bool LoadRadianceHdr(
         while (x < _width)
         {
           uint8_t code = 0;
-          if (!in.read(reinterpret_cast<char *>(&code), 1))
+          if (!readBytes(&code, 1))
             return false;
           if (code > 128u)
           {
             const uint32_t count = code - 128u;
             uint8_t val = 0;
-            if (!in.read(reinterpret_cast<char *>(&val), 1) || x + count > _width)
+            if (!readBytes(&val, 1) || x + count > _width)
               return false;
             for (uint32_t k = 0; k < count; ++k)
               scanline[(x++) * 4u + c] = val;
@@ -260,7 +301,7 @@ bool LoadRadianceHdr(
             for (uint32_t k = 0; k < count; ++k)
             {
               uint8_t val = 0;
-              if (!in.read(reinterpret_cast<char *>(&val), 1))
+              if (!readBytes(&val, 1))
                 return false;
               scanline[(x++) * 4u + c] = val;
             }
@@ -280,7 +321,7 @@ bool LoadRadianceHdr(
                   _rgba.data() + (static_cast<size_t>(y) * _width) * 4u);
       for (uint32_t x = 1; x < _width; ++x)
       {
-        if (!in.read(reinterpret_cast<char *>(hdr), 4))
+        if (!readBytes(hdr, 4))
           return false;
         rgbeToFloat(hdr[0], hdr[1], hdr[2], hdr[3],
                     _rgba.data() + (static_cast<size_t>(y) * _width + x) * 4u);
@@ -288,6 +329,17 @@ bool LoadRadianceHdr(
     }
   }
   return true;
+}
+
+/// \brief Load Radiance RGBE (.hdr) file into linear float RGBA pixels.
+bool LoadRadianceHdr(
+    const std::string &_path,
+    uint32_t &_width,
+    uint32_t &_height,
+    std::vector<float> &_rgba)
+{
+  const auto bytes = ReadWholeFile(_path);
+  return LoadRadianceHdrFromMemory(bytes.data(), bytes.size(), _width, _height, _rgba);
 }
 
 /// \brief Resample equirectangular HDR image into 6 Gazebo Z-up cubemap faces.
@@ -541,6 +593,7 @@ FilamentSceneEngine::FilamentSceneEngine(FilamentEngineOptions _opts)
   this->quality_.exposureEv = this->opts_.exposureEv;
   this->quality_.iblIntensityLux = this->opts_.iblIntensityLux;
   this->defaultQuality_ = this->quality_;
+  this->hasCliIblOverride_ = this->opts_.hasIblIntensityOverride;
 }
 
 FilamentSceneEngine::~FilamentSceneEngine()
@@ -553,6 +606,77 @@ bool FilamentSceneEngine::Init()
   if (this->engine_)
     return true;
 
+#ifdef __EMSCRIPTEN__
+  const std::string selector =
+      this->opts_.canvasSelector.empty() ? "#canvas" : this->opts_.canvasSelector;
+  EmscriptenWebGLContextAttributes attrs;
+  emscripten_webgl_init_context_attributes(&attrs);
+  attrs.alpha = EM_FALSE;
+  attrs.depth = EM_TRUE;
+  attrs.stencil = EM_FALSE;
+  attrs.antialias = EM_FALSE;
+  attrs.premultipliedAlpha = EM_FALSE;
+  attrs.preserveDrawingBuffer = EM_TRUE;
+  attrs.powerPreference = EM_WEBGL_POWER_PREFERENCE_HIGH_PERFORMANCE;
+  attrs.majorVersion = 2;
+  attrs.minorVersion = 0;
+  attrs.enableExtensionsByDefault = EM_TRUE;
+
+  this->webglCtx_ = emscripten_webgl_create_context(selector.c_str(), &attrs);
+  if (this->webglCtx_ <= 0)
+  {
+    std::cerr << "[gz_filament_wasm] Failed to create WebGL2 context on '"
+              << selector << "' (err=" << this->webglCtx_ << ")" << std::endl;
+    return false;
+  }
+  emscripten_webgl_make_context_current(this->webglCtx_);
+  emscripten_webgl_enable_extension(this->webglCtx_, "EXT_color_buffer_float");
+  emscripten_webgl_enable_extension(this->webglCtx_, "EXT_color_buffer_half_float");
+  emscripten_webgl_enable_extension(this->webglCtx_, "OES_texture_float_linear");
+  emscripten_webgl_enable_extension(this->webglCtx_, "EXT_texture_filter_anisotropic");
+  emscripten_webgl_enable_extension(this->webglCtx_, "WEBGL_compressed_texture_s3tc");
+  emscripten_webgl_enable_extension(this->webglCtx_, "WEBGL_compressed_texture_s3tc_srgb");
+  emscripten_webgl_enable_extension(this->webglCtx_, "WEBGL_compressed_texture_astc");
+  emscripten_webgl_enable_extension(this->webglCtx_, "WEBGL_compressed_texture_etc");
+
+  this->activeBackend_ = filament::Engine::Backend::OPENGL;
+  filament::Engine::Config cfg;
+  cfg.driverHandleArenaSizeMB = 16;
+  cfg.perRenderPassArenaSizeMB = 8;
+  cfg.perFrameCommandsSizeMB = 6;
+  cfg.minCommandBufferSizeMB = 2;
+  cfg.commandBufferSizeMB = 8;
+  cfg.enableMultipleDirectionalLights = true;
+
+  this->engine_ = filament::Engine::Builder()
+                      .backend(this->activeBackend_)
+                      .config(&cfg)
+                      .build();
+  if (!this->engine_)
+  {
+    std::cerr << "[gz_filament_wasm] Failed to initialize Filament WebGL2 Engine"
+              << std::endl;
+    emscripten_webgl_destroy_context(this->webglCtx_);
+    this->webglCtx_ = 0;
+    return false;
+  }
+
+  const auto maxFl = this->engine_->getSupportedFeatureLevel();
+  if (maxFl > filament::Engine::FeatureLevel::FEATURE_LEVEL_1)
+    this->engine_->setActiveFeatureLevel(maxFl);
+
+  this->backendDisplayName_ = "Filament (WebGL2)";
+  this->backendShortName_ = "webgl2";
+  // Pack IEEE-754 float32 linear depth into RGBA8 so WebGL2 glReadPixels works
+  // universally without float-readback driver quirks.
+  this->packedFloatTargets_ = true;
+
+  this->renderer_ = this->engine_->createRenderer();
+  this->scene_ = this->engine_->createScene();
+  // In Filament's PlatformWebGL, createSwapChain(nullptr) binds directly to
+  // the canvas default framebuffer (zero viewport readback).
+  this->headlessSwapChain_ = this->engine_->createSwapChain(nullptr);
+#else
   const std::string reqBackend = ToLowerStr(this->opts_.backend);
 #ifdef __APPLE__
   if (reqBackend == "opengl")
@@ -639,6 +763,7 @@ bool FilamentSceneEngine::Init()
   this->renderer_ = this->engine_->createRenderer();
   this->scene_ = this->engine_->createScene();
   this->headlessSwapChain_ = this->engine_->createSwapChain(1, 1, 0);
+#endif
 
   if (!this->renderer_ || !this->scene_ || !this->headlessSwapChain_)
   {
@@ -714,6 +839,9 @@ bool FilamentSceneEngine::Init()
     this->Shutdown();
     return false;
   }
+  // Pre-create shared sensor depth material instance before any BeginFrame()
+  // so FEngine::prepare() allocates its descriptor set outside a render pass.
+  (void)this->GetDepthMaterialInstance();
 
   // Constant-color skybox fallback when sky_enabled == false
   this->colorSkybox_ = filament::Skybox::Builder()
@@ -768,6 +896,7 @@ void FilamentSceneEngine::Shutdown()
   this->cliLights_.clear();
   this->allLights_.clear();
   this->viewportViews_.clear();
+  this->sensorViews_.clear();
   this->activeDynGeoms_.clear();
 
   // Clear unit primitive and Assimp GPU buffers
@@ -842,6 +971,25 @@ void FilamentSceneEngine::Shutdown()
     filament::Engine::destroy(&this->engine_);
     this->engine_ = nullptr;
   }
+#ifdef __EMSCRIPTEN__
+  if (this->webglCtx_ > 0)
+  {
+    emscripten_webgl_destroy_context(this->webglCtx_);
+    this->webglCtx_ = 0;
+  }
+#endif
+}
+
+bool FilamentSceneEngine::BindWebGlContext()
+{
+#ifdef __EMSCRIPTEN__
+  if (this->webglCtx_ <= 0)
+    return false;
+  return emscripten_webgl_make_context_current(this->webglCtx_) ==
+         EMSCRIPTEN_RESULT_SUCCESS;
+#else
+  return true;
+#endif
 }
 
 bool FilamentSceneEngine::BeginFrame()
@@ -850,6 +998,9 @@ bool FilamentSceneEngine::BeginFrame()
     return true;
   if (!this->renderer_ || !this->headlessSwapChain_)
     return false;
+#ifdef __EMSCRIPTEN__
+  this->BindWebGlContext();
+#endif
   // Calling beginFrame() even if frame skipper returns false is allowed by
   // Filament when rendering offscreen targets; we always balance with EndFrame().
   this->renderer_->beginFrame(this->headlessSwapChain_);
@@ -864,12 +1015,32 @@ void FilamentSceneEngine::EndFrame()
   if (this->renderer_)
     this->renderer_->endFrame();
   this->inFrame_ = false;
+#ifdef __EMSCRIPTEN__
+  if (this->engine_)
+    this->engine_->execute();
+#endif
 }
 
 void FilamentSceneEngine::FlushAndWait()
 {
   if (this->engine_)
+  {
     this->engine_->flushAndWait();
+#ifdef __EMSCRIPTEN__
+    this->engine_->execute();
+#endif
+  }
+}
+
+void FilamentSceneEngine::ExecuteCommands()
+{
+#ifdef __EMSCRIPTEN__
+  if (this->engine_)
+  {
+    this->BindWebGlContext();
+    this->engine_->execute();
+  }
+#endif
 }
 
 // ===========================================================================
@@ -970,6 +1141,10 @@ public:
 private:
   static bool NeedsJit(const filament::gltfio::MaterialKey *_k) noexcept
   {
+#ifdef __EMSCRIPTEN__
+    (void)_k;
+    return false;
+#else
     if (!_k)
       return false;
     if (_k->hasClearCoat &&
@@ -981,16 +1156,21 @@ private:
     if (_k->hasSheen && (_k->hasVolume || _k->hasTransmission))
       return true;
     return false;
+#endif
   }
 
   filament::gltfio::MaterialProvider *EnsureJit()
   {
+#ifdef __EMSCRIPTEN__
+    return nullptr;
+#else
     if (!this->jit_ && this->engine_)
     {
       this->jit_ = filament::gltfio::createJitShaderProvider(
           this->engine_, /*optimizeShaders=*/false);
     }
     return this->jit_;
+#endif
   }
 
   filament::Engine *engine_{nullptr};
@@ -1678,6 +1858,11 @@ void FilamentSceneEngine::RebuildColorGrading()
     if (cv && cv->view)
       cv->view->setColorGrading(this->colorGrading_);
   }
+  for (auto *cv : this->sensorViews_)
+  {
+    if (cv && cv->view)
+      cv->view->setColorGrading(this->colorGrading_);
+  }
   if (old)
     this->engine_->destroy(old);
 }
@@ -1726,20 +1911,53 @@ void FilamentSceneEngine::SetExposureEv(float _ev100)
   }
 }
 
+void FilamentSceneEngine::UpdateHdrSkyboxIntensity()
+{
+  if (!this->engine_ || !this->envCubeTex_)
+    return;
+  filament::Skybox *oldSky = this->hdrSkybox_;
+  this->hdrSkybox_ = filament::Skybox::Builder()
+                         .environment(this->envCubeTex_)
+                         .intensity(this->quality_.iblIntensityLux)
+                         .build(*this->engine_);
+  this->hdrSkybox_->setLayerMask(0xff, kSkyLayer);
+  if (this->scene_)
+  {
+    const bool iblOn =
+        (this->quality_.enabledFeatures & proto::kFeatureIbl) != 0u;
+    if (this->skyEnabled_ && iblOn)
+      this->scene_->setSkybox(this->hdrSkybox_);
+    else if (oldSky && this->scene_->getSkybox() == oldSky)
+      this->scene_->setSkybox(this->colorSkybox_);
+  }
+  if (oldSky)
+    this->engine_->destroy(oldSky);
+}
+
 void FilamentSceneEngine::SetIblIntensityLux(float _lux)
 {
   this->quality_.iblIntensityLux = std::max(0.0f, _lux);
   this->opts_.hasIblIntensityOverride = true;
   if (this->iblLight_)
     this->iblLight_->setIntensity(this->quality_.iblIntensityLux);
+  this->UpdateHdrSkyboxIntensity();
 }
 
 void FilamentSceneEngine::ResetQualityDefaults()
 {
   this->quality_ = this->defaultQuality_;
+  // Match Bevy (remote_v2.rs): preserve the loaded HDRI default intensity
+  // (1000 lux) unless an explicit CLI override was provided at startup.
+  if (this->hasHdrSource_)
+  {
+    this->quality_.iblIntensityLux =
+        this->hasCliIblOverride_ ? this->opts_.iblIntensityLux : 1000.0f;
+  }
+  this->opts_.hasIblIntensityOverride = true;
   this->RebuildColorGrading();
   this->UpdateShadowSettingsForAllLights();
   this->RebuildIblAndSkybox();
+  this->UpdateHdrSkyboxIntensity();
   for (auto *cv : this->viewportViews_)
   {
     if (cv)
@@ -1748,6 +1966,11 @@ void FilamentSceneEngine::ResetQualityDefaults()
       if (cv->camera)
         this->ApplyExposureToCamera(cv->camera, this->quality_.exposureEv);
     }
+  }
+  for (auto *cv : this->sensorViews_)
+  {
+    if (cv && cv->camera)
+      this->ApplyExposureToCamera(cv->camera, this->quality_.exposureEv);
   }
 }
 
@@ -1772,9 +1995,13 @@ void FilamentSceneEngine::ApplyViewportQualityToView(FilamentCameraView &_cv)
   const uint32_t feat = this->quality_.enabledFeatures;
 
   View::RenderQuality rq;
+#ifdef __EMSCRIPTEN__
+  rq.hdrColorBuffer = View::QualityLevel::MEDIUM;
+#else
   rq.hdrColorBuffer = (tier >= proto::QualityTier::Medium)
                           ? View::QualityLevel::HIGH
                           : View::QualityLevel::MEDIUM;
+#endif
   _cv.view->setRenderQuality(rq);
   _cv.view->setColorGrading(this->colorGrading_);
   _cv.view->setPostProcessingEnabled(true);
@@ -1786,6 +2013,9 @@ void FilamentSceneEngine::ApplyViewportQualityToView(FilamentCameraView &_cv)
   {
     if (tier >= proto::QualityTier::High)
     {
+#ifdef __EMSCRIPTEN__
+      _cv.view->setShadowType(View::ShadowType::DPCF);
+#else
       _cv.view->setShadowType(View::ShadowType::PCSS);
       View::VsmShadowOptions vsm;
       vsm.highPrecision = (tier == proto::QualityTier::Ultra);
@@ -1794,6 +2024,7 @@ void FilamentSceneEngine::ApplyViewportQualityToView(FilamentCameraView &_cv)
       vsm.mipmapping = (tier == proto::QualityTier::Ultra);
       vsm.lightBleedReduction = 0.28f;
       _cv.view->setVsmShadowOptions(vsm);
+#endif
 
       View::SoftShadowOptions soft;
       soft.penumbraScale = 1.15f;
@@ -1904,7 +2135,11 @@ void FilamentSceneEngine::ApplyViewportQualityToView(FilamentCameraView &_cv)
   // MSAA + TAA + FXAA: when TAA is active (High/Ultra), cap hardware MSAA at
   // 2x without customResolve to avoid paying 4x MSAA bandwidth on top of Halton
   // TAA while still keeping the live MSAA toggle functional.
+#ifdef __EMSCRIPTEN__
+  const bool taaOn = false;
+#else
   const bool taaOn = ssaoOn && (tier >= proto::QualityTier::High);
+#endif
   const bool msaaOn = (feat & proto::kFeatureMsaa) != 0u;
   View::MultiSampleAntiAliasingOptions msaa;
   msaa.enabled = msaaOn;
@@ -1985,6 +2220,173 @@ void FilamentSceneEngine::SetSkyEnabled(bool _enabled)
   }
 }
 
+bool FilamentSceneEngine::LoadEnvironmentFromEquirect(
+    const std::string &_cacheKey,
+    uint32_t _eqW,
+    uint32_t _eqH,
+    const std::vector<float> &_eqRgba)
+{
+  if (!this->engine_ || _eqW == 0 || _eqH == 0 ||
+      _eqRgba.size() < static_cast<size_t>(_eqW) * _eqH * 4u)
+  {
+    return false;
+  }
+
+#ifdef __EMSCRIPTEN__
+  const uint32_t cubeSize = 256u;
+#else
+  const uint32_t cubeSize =
+      (this->quality_.tier >= proto::QualityTier::High) ? 512u : 256u;
+#endif
+  std::vector<float> faces;
+  EquirectToZUpCube(_eqRgba, _eqW, _eqH, cubeSize, faces);
+  ComputeIrradianceShFloat(faces, cubeSize, this->iblSh_);
+
+  if (this->scene_)
+  {
+    this->scene_->setIndirectLight(nullptr);
+    this->scene_->setSkybox(this->colorSkybox_);
+  }
+  if (this->iblLight_) { this->engine_->destroy(this->iblLight_); this->iblLight_ = nullptr; }
+  if (this->hdrSkybox_) { this->engine_->destroy(this->hdrSkybox_); this->hdrSkybox_ = nullptr; }
+  if (this->iblReflectionsTex_) { this->engine_->destroy(this->iblReflectionsTex_); this->iblReflectionsTex_ = nullptr; }
+  if (this->iblIrradianceTex_) { this->engine_->destroy(this->iblIrradianceTex_); this->iblIrradianceTex_ = nullptr; }
+  if (this->envCubeTex_) { this->engine_->destroy(this->envCubeTex_); this->envCubeTex_ = nullptr; }
+
+  const auto cubeFmt = filament::Texture::InternalFormat::RGBA16F;
+  const bool canMips =
+      filament::Texture::isTextureFormatMipmappable(*this->engine_, cubeFmt);
+  uint8_t levels = 1u;
+  if (canMips)
+  {
+    while ((cubeSize >> levels) > 0u)
+      ++levels;
+  }
+  this->envCubeTex_ = filament::Texture::Builder()
+                          .width(cubeSize)
+                          .height(cubeSize)
+                          .levels(levels)
+                          .sampler(filament::Texture::Sampler::SAMPLER_CUBEMAP)
+                          .format(cubeFmt)
+                          .usage(filament::Texture::Usage::DEFAULT |
+                                 (levels > 1u ? filament::Texture::Usage::GEN_MIPMAPPABLE
+                                              : filament::Texture::Usage::NONE))
+                          .build(*this->engine_);
+  auto *buf = new float[faces.size()];
+  std::memcpy(buf, faces.data(), faces.size() * sizeof(float));
+  this->envCubeTex_->setImage(
+      *this->engine_, 0, 0, 0, 0, cubeSize, cubeSize, 6,
+      filament::Texture::PixelBufferDescriptor(
+          buf, faces.size() * sizeof(float), filament::Texture::Format::RGBA,
+          filament::Texture::Type::FLOAT, &FreeArrayBuffer<float>));
+  if (levels > 1u)
+    this->envCubeTex_->generateMipmaps(*this->engine_);
+
+  const bool canPrefilter =
+      filament::Texture::isTextureFormatMipmappable(
+          *this->engine_, filament::Texture::InternalFormat::R11F_G11F_B10F);
+  if (canPrefilter)
+  {
+    std::lock_guard<std::mutex> lk(gFilamentLifecycleMtx);
+    IBLPrefilterContext ctx(*this->engine_);
+    IBLPrefilterContext::SpecularFilter::Config cfg;
+#ifdef __EMSCRIPTEN__
+    cfg.sampleCount = 256u;
+#else
+    cfg.sampleCount =
+        (this->quality_.tier >= proto::QualityTier::High) ? 1024u : 512u;
+#endif
+    cfg.levelCount = 6u;
+    IBLPrefilterContext::SpecularFilter filter(ctx, cfg);
+    IBLPrefilterContext::SpecularFilter::Options opt;
+    opt.generateMipmap = false;
+    this->iblReflectionsTex_ = filter(opt, this->envCubeTex_);
+
+    IBLPrefilterContext::IrradianceFilter::Config irrCfg;
+#ifdef __EMSCRIPTEN__
+    irrCfg.sampleCount = 256u;
+#else
+    irrCfg.sampleCount = 1024u;
+#endif
+    IBLPrefilterContext::IrradianceFilter irrFilter(ctx, irrCfg);
+    IBLPrefilterContext::IrradianceFilter::Options irrOpt;
+    irrOpt.generateMipmap = false;
+    this->iblIrradianceTex_ = irrFilter(irrOpt, this->envCubeTex_);
+  }
+  this->FlushAndWait();
+
+  this->loadedHdrPath_ = _cacheKey;
+  this->hasHdrSource_ = true;
+
+  this->hdrSkybox_ = filament::Skybox::Builder()
+                         .environment(this->envCubeTex_)
+                         .intensity(this->quality_.iblIntensityLux)
+                         .build(*this->engine_);
+  this->hdrSkybox_->setLayerMask(0xff, kSkyLayer);
+
+  this->RebuildIblAndSkybox();
+
+  if (this->opts_.verbose)
+  {
+    std::cerr << "[gz_remote_filament_server] Prefiltered HDRI IBL+Skybox: '"
+              << _cacheKey << "' (" << _eqW << "x" << _eqH << " -> cube "
+              << cubeSize << ", intensity=" << this->quality_.iblIntensityLux
+              << " lux)" << std::endl;
+  }
+  return true;
+}
+
+bool FilamentSceneEngine::LoadEnvironmentHdrFromMemory(
+    const std::string &_cacheKey,
+    const uint8_t *_bytes,
+    size_t _len,
+    bool _forceReload)
+{
+  if (!this->engine_ || !_bytes || _len == 0)
+    return false;
+  if (!_forceReload && this->hasHdrSource_ && this->loadedHdrPath_ == _cacheKey)
+    return true;
+
+  uint32_t eqW = 0, eqH = 0;
+  std::vector<float> eqRgba;
+  bool loaded = LoadRadianceHdrFromMemory(_bytes, _len, eqW, eqH, eqRgba);
+  if (!loaded)
+  {
+    int w = 0, h = 0, comp = 0;
+    unsigned char *px = stbi_load_from_memory(
+        _bytes, static_cast<int>(_len), &w, &h, &comp, 4);
+    if (px && w > 0 && h > 0)
+    {
+      eqW = static_cast<uint32_t>(w);
+      eqH = static_cast<uint32_t>(h);
+      const size_t n = static_cast<size_t>(eqW) * eqH * 4u;
+      eqRgba.resize(n);
+      for (size_t i = 0; i < n; i += 4u)
+      {
+        eqRgba[i + 0] = std::pow(px[i + 0] / 255.0f, 2.2f);
+        eqRgba[i + 1] = std::pow(px[i + 1] / 255.0f, 2.2f);
+        eqRgba[i + 2] = std::pow(px[i + 2] / 255.0f, 2.2f);
+        eqRgba[i + 3] = 1.0f;
+      }
+      loaded = true;
+    }
+    if (px)
+      stbi_image_free(px);
+  }
+  if (!loaded)
+    return false;
+  return this->LoadEnvironmentFromEquirect(_cacheKey, eqW, eqH, eqRgba);
+}
+
+void FilamentSceneEngine::ClearEnvironmentHdr()
+{
+  if (!this->hasHdrSource_ && this->loadedHdrPath_.empty())
+    return;
+  this->hasHdrSource_ = false;
+  this->loadedHdrPath_.clear();
+  this->RebuildIblAndSkybox();
+}
+
 bool FilamentSceneEngine::LoadEnvironmentHdr(
     const std::string &_path, bool _forceReload)
 {
@@ -2003,6 +2405,11 @@ bool FilamentSceneEngine::LoadEnvironmentHdr(
   }
   else
   {
+#ifdef __EMSCRIPTEN__
+    const auto bytes = ReadWholeFile(_path);
+    return this->LoadEnvironmentHdrFromMemory(
+        _path, bytes.data(), bytes.size(), _forceReload);
+#else
     // Fallback for LDR equirectangular images (.png / .jpg)
     gz::common::Image img;
     if (img.Load(_path) == 0 && img.Width() > 0 && img.Height() > 0)
@@ -2024,89 +2431,13 @@ bool FilamentSceneEngine::LoadEnvironmentHdr(
         loaded = true;
       }
     }
+#endif
   }
 
   if (!loaded)
     return false;
 
-  const uint32_t cubeSize =
-      (this->quality_.tier >= proto::QualityTier::High) ? 512u : 256u;
-  std::vector<float> faces;
-  EquirectToZUpCube(eqRgba, eqW, eqH, cubeSize, faces);
-  ComputeIrradianceShFloat(faces, cubeSize, this->iblSh_);
-
-  if (this->scene_)
-  {
-    this->scene_->setIndirectLight(nullptr);
-    this->scene_->setSkybox(this->colorSkybox_);
-  }
-  if (this->iblLight_) { this->engine_->destroy(this->iblLight_); this->iblLight_ = nullptr; }
-  if (this->hdrSkybox_) { this->engine_->destroy(this->hdrSkybox_); this->hdrSkybox_ = nullptr; }
-  if (this->iblReflectionsTex_) { this->engine_->destroy(this->iblReflectionsTex_); this->iblReflectionsTex_ = nullptr; }
-  if (this->iblIrradianceTex_) { this->engine_->destroy(this->iblIrradianceTex_); this->iblIrradianceTex_ = nullptr; }
-  if (this->envCubeTex_) { this->engine_->destroy(this->envCubeTex_); this->envCubeTex_ = nullptr; }
-
-  uint8_t levels = 1u;
-  while ((cubeSize >> levels) > 0u)
-    ++levels;
-  this->envCubeTex_ = filament::Texture::Builder()
-                          .width(cubeSize)
-                          .height(cubeSize)
-                          .levels(levels)
-                          .sampler(filament::Texture::Sampler::SAMPLER_CUBEMAP)
-                          .format(filament::Texture::InternalFormat::RGBA16F)
-                          .usage(filament::Texture::Usage::DEFAULT |
-                                 filament::Texture::Usage::GEN_MIPMAPPABLE)
-                          .build(*this->engine_);
-  auto *buf = new float[faces.size()];
-  std::memcpy(buf, faces.data(), faces.size() * sizeof(float));
-  this->envCubeTex_->setImage(
-      *this->engine_, 0, 0, 0, 0, cubeSize, cubeSize, 6,
-      filament::Texture::PixelBufferDescriptor(
-          buf, faces.size() * sizeof(float), filament::Texture::Format::RGBA,
-          filament::Texture::Type::FLOAT, &FreeArrayBuffer<float>));
-  this->envCubeTex_->generateMipmaps(*this->engine_);
-
-  {
-    std::lock_guard<std::mutex> lk(gFilamentLifecycleMtx);
-    IBLPrefilterContext ctx(*this->engine_);
-    IBLPrefilterContext::SpecularFilter::Config cfg;
-    cfg.sampleCount =
-        (this->quality_.tier >= proto::QualityTier::High) ? 1024u : 512u;
-    cfg.levelCount = 6u;
-    IBLPrefilterContext::SpecularFilter filter(ctx, cfg);
-    IBLPrefilterContext::SpecularFilter::Options opt;
-    opt.generateMipmap = false;
-    this->iblReflectionsTex_ = filter(opt, this->envCubeTex_);
-
-    IBLPrefilterContext::IrradianceFilter::Config irrCfg;
-    irrCfg.sampleCount = 1024u;
-    IBLPrefilterContext::IrradianceFilter irrFilter(ctx, irrCfg);
-    IBLPrefilterContext::IrradianceFilter::Options irrOpt;
-    irrOpt.generateMipmap = false;
-    this->iblIrradianceTex_ = irrFilter(irrOpt, this->envCubeTex_);
-  }
-  this->engine_->flushAndWait();
-
-  this->loadedHdrPath_ = _path;
-  this->hasHdrSource_ = true;
-
-  this->hdrSkybox_ = filament::Skybox::Builder()
-                         .environment(this->envCubeTex_)
-                         .intensity(this->quality_.iblIntensityLux)
-                         .build(*this->engine_);
-  this->hdrSkybox_->setLayerMask(0xff, kSkyLayer);
-
-  this->RebuildIblAndSkybox();
-
-  if (this->opts_.verbose)
-  {
-    std::cerr << "[gz_remote_filament_server] Prefiltered HDRI IBL+Skybox: '"
-              << _path << "' (" << eqW << "x" << eqH << " -> cube " << cubeSize
-              << ", intensity=" << this->quality_.iblIntensityLux << " lux)"
-              << std::endl;
-  }
-  return true;
+  return this->LoadEnvironmentFromEquirect(_path, eqW, eqH, eqRgba);
 }
 
 void FilamentSceneEngine::RebuildIblAndSkybox()
@@ -2181,17 +2512,24 @@ void FilamentSceneEngine::RebuildIblAndSkybox()
     SynthesizeStudioCube(kStudioSize, this->ambientColor_, faces);
     ComputeIrradianceShFloat(faces, kStudioSize, this->iblSh_);
 
+    const auto cubeFmt = filament::Texture::InternalFormat::RGBA16F;
+    const bool canMips =
+        filament::Texture::isTextureFormatMipmappable(*this->engine_, cubeFmt);
     uint8_t levels = 1u;
-    while ((kStudioSize >> levels) > 0u)
-      ++levels;
+    if (canMips)
+    {
+      while ((kStudioSize >> levels) > 0u)
+        ++levels;
+    }
     this->envCubeTex_ = filament::Texture::Builder()
                             .width(kStudioSize)
                             .height(kStudioSize)
                             .levels(levels)
                             .sampler(filament::Texture::Sampler::SAMPLER_CUBEMAP)
-                            .format(filament::Texture::InternalFormat::RGBA16F)
+                            .format(cubeFmt)
                             .usage(filament::Texture::Usage::DEFAULT |
-                                   filament::Texture::Usage::GEN_MIPMAPPABLE)
+                                   (levels > 1u ? filament::Texture::Usage::GEN_MIPMAPPABLE
+                                                : filament::Texture::Usage::NONE))
                             .build(*this->engine_);
     auto *buf = new float[faces.size()];
     std::memcpy(buf, faces.data(), faces.size() * sizeof(float));
@@ -2200,8 +2538,13 @@ void FilamentSceneEngine::RebuildIblAndSkybox()
         filament::Texture::PixelBufferDescriptor(
             buf, faces.size() * sizeof(float), filament::Texture::Format::RGBA,
             filament::Texture::Type::FLOAT, &FreeArrayBuffer<float>));
-    this->envCubeTex_->generateMipmaps(*this->engine_);
+    if (levels > 1u)
+      this->envCubeTex_->generateMipmaps(*this->engine_);
 
+    const bool canPrefilter =
+        filament::Texture::isTextureFormatMipmappable(
+            *this->engine_, filament::Texture::InternalFormat::R11F_G11F_B10F);
+    if (canPrefilter)
     {
       std::lock_guard<std::mutex> lk(gFilamentLifecycleMtx);
       IBLPrefilterContext ctx(*this->engine_);
@@ -2220,7 +2563,7 @@ void FilamentSceneEngine::RebuildIblAndSkybox()
       irrOpt.generateMipmap = false;
       this->iblIrradianceTex_ = irrFilter(irrOpt, this->envCubeTex_);
     }
-    this->engine_->flushAndWait();
+    this->FlushAndWait();
 
     // Scale studio IBL intensity cleanly from ambient unless user set explicit lux
     if (!this->opts_.hasIblIntensityOverride)
@@ -2238,10 +2581,11 @@ void FilamentSceneEngine::RebuildIblAndSkybox()
     this->hdrSkybox_->setLayerMask(0xff, kSkyLayer);
   }
 
-  if (!this->iblLight_ && this->iblReflectionsTex_)
+  if (!this->iblLight_ && (this->iblReflectionsTex_ || this->envCubeTex_))
   {
     auto builder = filament::IndirectLight::Builder()
-                       .reflections(this->iblReflectionsTex_)
+                       .reflections(this->iblReflectionsTex_ ? this->iblReflectionsTex_
+                                                             : this->envCubeTex_)
                        .intensity(this->quality_.iblIntensityLux);
     if (this->iblIrradianceTex_)
       builder.irradiance(this->iblIrradianceTex_);
@@ -2310,6 +2654,31 @@ filament::Material *FilamentSceneEngine::GetMaterial(const std::string &_name)
   if (auto it = this->materials_.find(_name); it != this->materials_.end())
     return it->second;
 
+  filament::Material *mat = nullptr;
+#ifdef __EMSCRIPTEN__
+  const uint8_t *pkgData = nullptr;
+  size_t pkgSize = 0;
+  if (_name == "rf_lit") { pkgData = RF_WASM_MATERIALS_RF_LIT_DATA; pkgSize = RF_WASM_MATERIALS_RF_LIT_SIZE; }
+  else if (_name == "rf_lit_masked") { pkgData = RF_WASM_MATERIALS_RF_LIT_MASKED_DATA; pkgSize = RF_WASM_MATERIALS_RF_LIT_MASKED_SIZE; }
+  else if (_name == "rf_lit_transparent") { pkgData = RF_WASM_MATERIALS_RF_LIT_TRANSPARENT_DATA; pkgSize = RF_WASM_MATERIALS_RF_LIT_TRANSPARENT_SIZE; }
+  else if (_name == "rf_unlit") { pkgData = RF_WASM_MATERIALS_RF_UNLIT_DATA; pkgSize = RF_WASM_MATERIALS_RF_UNLIT_SIZE; }
+  else if (_name == "rf_unlit_transparent") { pkgData = RF_WASM_MATERIALS_RF_UNLIT_TRANSPARENT_DATA; pkgSize = RF_WASM_MATERIALS_RF_UNLIT_TRANSPARENT_SIZE; }
+  else if (_name == "rf_overlay") { pkgData = RF_WASM_MATERIALS_RF_OVERLAY_DATA; pkgSize = RF_WASM_MATERIALS_RF_OVERLAY_SIZE; }
+  else if (_name == "rf_overlay_xray") { pkgData = RF_WASM_MATERIALS_RF_OVERLAY_XRAY_DATA; pkgSize = RF_WASM_MATERIALS_RF_OVERLAY_XRAY_SIZE; }
+  else if (_name == "rf_overlay_points") { pkgData = RF_WASM_MATERIALS_RF_OVERLAY_POINTS_DATA; pkgSize = RF_WASM_MATERIALS_RF_OVERLAY_POINTS_SIZE; }
+  else if (_name == "rf_depth_packed") { pkgData = RF_WASM_MATERIALS_RF_DEPTH_PACKED_DATA; pkgSize = RF_WASM_MATERIALS_RF_DEPTH_PACKED_SIZE; }
+  else if (_name == "rf_depth") { pkgData = RF_WASM_MATERIALS_RF_DEPTH_DATA; pkgSize = RF_WASM_MATERIALS_RF_DEPTH_SIZE; }
+  else if (_name == "rf_flat") { pkgData = RF_WASM_MATERIALS_RF_FLAT_DATA; pkgSize = RF_WASM_MATERIALS_RF_FLAT_SIZE; }
+  if (!pkgData || pkgSize == 0)
+  {
+    std::cerr << "[gz_filament_wasm] Unknown embedded material '" << _name
+              << "'" << std::endl;
+    return nullptr;
+  }
+  mat = filament::Material::Builder()
+            .package(pkgData, pkgSize)
+            .build(*this->engine_);
+#else
   std::vector<fs::path> candidates;
   if (!this->opts_.materialsDir.empty())
     candidates.push_back(fs::path(this->opts_.materialsDir) / (_name + ".filamat"));
@@ -2330,9 +2699,10 @@ filament::Material *FilamentSceneEngine::GetMaterial(const std::string &_name)
     return nullptr;
   }
 
-  filament::Material *mat = filament::Material::Builder()
-                                .package(bytes.data(), bytes.size())
-                                .build(*this->engine_);
+  mat = filament::Material::Builder()
+            .package(bytes.data(), bytes.size())
+            .build(*this->engine_);
+#endif
   if (!mat)
   {
     std::cerr << "[gz_remote_filament_server] Material::Builder failed for '"
@@ -2361,6 +2731,82 @@ filament::Material *FilamentSceneEngine::GetMaterial(const std::string &_name)
   return mat;
 }
 
+bool FilamentSceneEngine::HasCachedTexture(
+    const std::string &_cacheKey, bool _srgb) const
+{
+  const std::string key = (_srgb ? "S:" : "L:") + _cacheKey;
+  return this->textures_.find(key) != this->textures_.end();
+}
+
+bool FilamentSceneEngine::HasCachedGltf(const std::string &_cacheKey) const
+{
+  return this->gltfCache_.find(_cacheKey) != this->gltfCache_.end();
+}
+
+filament::Texture *FilamentSceneEngine::LoadTexture2DFromMemory(
+    const std::string &_cacheKey,
+    const uint8_t *_bytes,
+    size_t _len,
+    bool _srgb)
+{
+  if (!this->engine_ || _cacheKey.empty() || !_bytes || _len == 0)
+    return nullptr;
+  const std::string key = (_srgb ? "S:" : "L:") + _cacheKey;
+  if (auto it = this->textures_.find(key); it != this->textures_.end())
+    return it->second;
+
+  int iw = 0, ih = 0, comp = 0;
+  unsigned char *rgba = stbi_load_from_memory(
+      _bytes, static_cast<int>(_len), &iw, &ih, &comp, 4);
+  if (!rgba || iw <= 0 || ih <= 0)
+  {
+    if (rgba)
+      stbi_image_free(rgba);
+    return nullptr;
+  }
+
+  const uint32_t w = static_cast<uint32_t>(iw);
+  const uint32_t h = static_cast<uint32_t>(ih);
+  const size_t expected = static_cast<size_t>(w) * h * 4u;
+  auto *buf = new uint8_t[expected];
+  const size_t rowBytes = static_cast<size_t>(w) * 4u;
+  for (uint32_t y = 0; y < h; ++y)
+  {
+    std::memcpy(buf + static_cast<size_t>(y) * rowBytes,
+                rgba + static_cast<size_t>(h - 1u - y) * rowBytes,
+                rowBytes);
+  }
+  stbi_image_free(rgba);
+
+  const auto fmt = _srgb ? filament::Texture::InternalFormat::SRGB8_A8
+                         : filament::Texture::InternalFormat::RGBA8;
+  const bool mips = filament::Texture::isTextureFormatMipmappable(*this->engine_, fmt);
+  uint8_t levels = 1u;
+  while (mips && (std::max(w, h) >> levels) > 0u)
+    ++levels;
+
+  filament::Texture *tex =
+      filament::Texture::Builder()
+          .width(w)
+          .height(h)
+          .levels(levels)
+          .sampler(filament::Texture::Sampler::SAMPLER_2D)
+          .format(fmt)
+          .usage(filament::Texture::Usage::DEFAULT |
+                 (levels > 1u ? filament::Texture::Usage::GEN_MIPMAPPABLE
+                              : filament::Texture::Usage::NONE))
+          .build(*this->engine_);
+  tex->setImage(*this->engine_, 0,
+                filament::Texture::PixelBufferDescriptor(
+                    buf, expected, filament::Texture::Format::RGBA,
+                    filament::Texture::Type::UBYTE, &FreeArrayBuffer<uint8_t>));
+  if (levels > 1u)
+    tex->generateMipmaps(*this->engine_);
+
+  this->textures_[key] = tex;
+  return tex;
+}
+
 filament::Texture *FilamentSceneEngine::LoadTexture2D(
     const std::string &_path, bool _srgb)
 {
@@ -2370,6 +2816,10 @@ filament::Texture *FilamentSceneEngine::LoadTexture2D(
   if (auto it = this->textures_.find(key); it != this->textures_.end())
     return it->second;
 
+#ifdef __EMSCRIPTEN__
+  const auto bytes = ReadWholeFile(_path);
+  return this->LoadTexture2DFromMemory(_path, bytes.data(), bytes.size(), _srgb);
+#else
   gz::common::Image img;
   if (img.Load(_path) != 0 || img.Width() == 0 || img.Height() == 0)
     return nullptr;
@@ -2418,6 +2868,7 @@ filament::Texture *FilamentSceneEngine::LoadTexture2D(
 
   this->textures_[key] = tex;
   return tex;
+#endif
 }
 
 filament::MaterialInstance *FilamentSceneEngine::CreatePbrMaterialInstance(
@@ -2540,7 +2991,11 @@ filament::MaterialInstance *FilamentSceneEngine::GetDepthMaterialInstance()
     auto *mat = this->GetMaterial(
         this->packedFloatTargets_ ? "rf_depth_packed" : "rf_depth");
     if (mat)
+    {
       this->depthMatInst_ = mat->createInstance();
+      if (this->depthMatInst_)
+        this->depthMatInst_->commit(*this->engine_);
+    }
   }
   return this->depthMatInst_;
 }
@@ -2559,6 +3014,7 @@ filament::MaterialInstance *FilamentSceneEngine::GetFlatMaterialInstance(
                                 ((key >> 0) & 0xFFu) / 255.0f,
                                 ((key >> 8) & 0xFFu) / 255.0f,
                                 ((key >> 16) & 0xFFu) / 255.0f});
+  mi->commit(*this->engine_);
   this->flatMatCache_[key] = mi;
   return mi;
 }
@@ -3035,6 +3491,270 @@ void FilamentSceneEngine::AttachInlineMesh(
   }
 }
 
+bool FilamentSceneEngine::AttachGltfFromBytes(
+    FilamentVisualHandle &_vis,
+    const std::string &_cacheKey,
+    const uint8_t *_bytes,
+    size_t _len,
+    const std::unordered_map<std::string, std::vector<uint8_t>> &_externalFiles,
+    const std::string &_gltfDir,
+    const MaterialParamsCache *_matOverride)
+{
+  if (!this->engine_ || _cacheKey.empty())
+    return false;
+
+  this->InitGltfLoader();
+  if (!this->gltfAssetLoader_)
+    return false;
+
+  auto it = this->gltfCache_.find(_cacheKey);
+  filament::gltfio::FilamentInstance *inst = nullptr;
+
+  if (it == this->gltfCache_.end())
+  {
+    if (!_bytes || _len == 0)
+      return false;
+
+    filament::gltfio::FilamentInstance *firstInst = nullptr;
+    filament::gltfio::FilamentAsset *asset =
+        this->gltfAssetLoader_->createInstancedAsset(
+            _bytes, static_cast<uint32_t>(_len), &firstInst, 1);
+    if (!asset || !firstInst || asset->getRenderableEntityCount() == 0u)
+    {
+      if (asset)
+        this->gltfAssetLoader_->destroyAsset(asset);
+      return false;
+    }
+
+    const size_t uriCount = asset->getResourceUriCount();
+    const char *const *uris = asset->getResourceUris();
+    const fs::path baseDir = _gltfDir.empty() ? fs::path{} : fs::path(_gltfDir);
+    std::unordered_map<std::string, std::vector<uint8_t>> loadedExt;
+    bool addedExternal = false;
+    bool extOk = true;
+    for (size_t i = 0; i < uriCount; ++i)
+    {
+      const char *uri = uris[i];
+      if (!uri || uri[0] == '\0' || std::strncmp(uri, "data:", 5) == 0)
+        continue;
+      const std::string decoded = DecodeUriPercent(uri);
+      std::vector<uint8_t> extBytes;
+      auto extIt = _externalFiles.find(uri);
+      if (extIt == _externalFiles.end())
+        extIt = _externalFiles.find(decoded);
+      if (extIt != _externalFiles.end() && !extIt->second.empty())
+      {
+        extBytes = extIt->second;
+      }
+      else if (!_gltfDir.empty())
+      {
+        extBytes = ReadWholeFile((baseDir / decoded).string());
+      }
+      if (extBytes.empty())
+      {
+        extOk = false;
+        break;
+      }
+      void *copy = std::malloc(extBytes.size());
+      if (!copy)
+      {
+        extOk = false;
+        break;
+      }
+      std::memcpy(copy, extBytes.data(), extBytes.size());
+      this->gltfResourceLoader_->addResourceData(
+          uri, filament::gltfio::ResourceLoader::BufferDescriptor(
+                   copy, extBytes.size(), &FreeMallocBuffer));
+      loadedExt.emplace(uri, std::move(extBytes));
+      addedExternal = true;
+    }
+
+    bool loadedOk = false;
+    if (extOk)
+    {
+      std::vector<uint8_t> tmpVec(_bytes, _bytes + _len);
+      CollectGltfNormalOnlyBlobKeys(
+          tmpVec, loadedExt, this->gltfNormalBlobKeys_);
+      filament::gltfio::ResourceConfiguration rcfg{};
+      rcfg.engine = this->engine_;
+#if defined(__clang__) || defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
+      rcfg.gltfPath = _gltfDir.empty() ? nullptr : _cacheKey.c_str();
+#if defined(__clang__) || defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
+      rcfg.normalizeSkinningWeights = true;
+      this->gltfResourceLoader_->setConfiguration(rcfg);
+#ifdef __EMSCRIPTEN__
+      // On single-threaded Emscripten builds (!UTILS_HAS_THREADING), Filament's
+      // StbProvider decodes only ONE texture per updateQueue() call and
+      // ResourceLoader requires the async API so all textures finish decoding.
+      loadedOk = this->gltfResourceLoader_->asyncBeginLoad(asset);
+      if (loadedOk)
+      {
+        for (int iter = 0;
+             iter < 4096 &&
+             this->gltfResourceLoader_->asyncGetLoadProgress() < 1.0f;
+             ++iter)
+        {
+          this->gltfResourceLoader_->asyncUpdateLoad();
+        }
+        // Final drain pass so the last decoded texture is popped and bound.
+        this->gltfResourceLoader_->asyncUpdateLoad();
+      }
+#else
+      loadedOk = this->gltfResourceLoader_->loadResources(asset);
+#endif
+      this->gltfNormalBlobKeys_.clear();
+    }
+    if (addedExternal)
+    {
+      this->FlushAndWait();
+      this->gltfResourceLoader_->evictResourceData();
+    }
+    if (!loadedOk)
+    {
+      this->gltfAssetLoader_->destroyAsset(asset);
+      return false;
+    }
+
+    CachedGltfAsset entry;
+    entry.asset = asset;
+    const filament::Aabb ab = asset->getBoundingBox();
+    if (!ab.isEmpty())
+    {
+      entry.localAabb.bmin = {ab.min.x, ab.min.y, ab.min.z};
+      entry.localAabb.bmax = {ab.max.x, ab.max.y, ab.max.z};
+    }
+#ifdef __EMSCRIPTEN__
+    // Extract CPU BVH triangles directly from in-memory glTF bytes so RayPick
+    // and 3D Lidar hit exact glTF triangles immediately in Wasm.
+    entry.blasAttempted = true;
+    std::vector<BvhVec3> pos;
+    std::vector<uint32_t> idx;
+    if (ExtractGltfTrianglesFromMemory(
+            _bytes, _len, loadedExt.empty() ? nullptr : &loadedExt, _gltfDir,
+            pos, idx) &&
+        !idx.empty())
+    {
+      auto blas = std::make_shared<MeshBlas>();
+      blas->Build(pos, idx);
+      if (!blas->Empty())
+        entry.blas = std::move(blas);
+    }
+#endif
+    it = this->gltfCache_.emplace(_cacheKey, std::move(entry)).first;
+    inst = firstInst;
+  }
+  else
+  {
+    if (!it->second.freeInstances.empty())
+    {
+      inst = it->second.freeInstances.back();
+      it->second.freeInstances.pop_back();
+    }
+    else if (it->second.asset)
+    {
+      inst = this->gltfAssetLoader_->createInstance(it->second.asset);
+    }
+  }
+
+  if (!inst || it == this->gltfCache_.end())
+    return false;
+
+  // Fix Filament upstream gltfio bug: emissiveStrength gets squared when
+  // KHR_materials_emissive_strength is present.
+  {
+    filament::MaterialInstance *const *mats = inst->getMaterialInstances();
+    const size_t mc = inst->getMaterialInstanceCount();
+    for (size_t i = 0; i < mc; ++i)
+    {
+      if (mats[i] && mats[i]->getMaterial()->hasParameter("emissiveStrength"))
+        mats[i]->setParameter("emissiveStrength", 1.0f);
+    }
+  }
+
+  auto &tm = this->engine_->getTransformManager();
+  auto &rm = this->engine_->getRenderableManager();
+
+  const ::utils::Entity instRoot = inst->getRoot();
+  if (tm.hasComponent(instRoot) && tm.hasComponent(_vis.rootEntity))
+    tm.setParent(tm.getInstance(instRoot), tm.getInstance(_vis.rootEntity));
+
+  const uint8_t layer = this->AllocVisualLayer(_vis.visibilityFlags);
+  const ::utils::Entity *ents = inst->getEntities();
+  const size_t ecount = inst->getEntityCount();
+
+  filament::MaterialInstance *customOverride = nullptr;
+  if (_matOverride)
+    customOverride = this->CreatePbrMaterialInstance(*_matOverride);
+
+  for (size_t i = 0; i < ecount; ++i)
+  {
+    const ::utils::Entity e = ents[i];
+    if (!rm.hasComponent(e))
+      continue;
+    const auto ri = rm.getInstance(e);
+    rm.setCastShadows(ri, _vis.castShadows);
+    rm.setReceiveShadows(ri, true);
+    rm.setLayerMask(ri, 0xff, layer);
+    _vis.renderableEntities.push_back(e);
+
+    const size_t pcount = rm.getPrimitiveCount(ri);
+    for (size_t p = 0; p < pcount; ++p)
+    {
+      filament::MaterialInstance *orig = rm.getMaterialInstanceAt(ri, p);
+      filament::MaterialInstance *bound = orig;
+      if (customOverride)
+      {
+        rm.setMaterialInstanceAt(ri, p, customOverride);
+        bound = customOverride;
+      }
+      _vis.primSlots.push_back(
+          {e, p, orig, customOverride, bound, false,
+           (customOverride && _vis.primSlots.empty())});
+    }
+  }
+  if (customOverride && _vis.primSlots.empty())
+    this->engine_->destroy(customOverride);
+
+  _vis.gltfCacheKey = _cacheKey;
+  _vis.gltfInstance = inst;
+  _vis.unscaledLocalAabb = it->second.localAabb;
+  _vis.gltfResolvedPath = _cacheKey;
+  if (it->second.blas)
+  {
+    _vis.blasList.push_back(it->second.blas);
+    _vis.gltfBlasPending = false;
+  }
+  else
+  {
+    _vis.gltfBlasPending = !it->second.blasAttempted;
+  }
+
+  if (_vis.visible && this->scene_ && !_vis.renderableEntities.empty())
+  {
+    this->scene_->addEntities(
+        _vis.renderableEntities.data(), _vis.renderableEntities.size());
+    _vis.inScene = true;
+  }
+  return true;
+}
+
+bool FilamentSceneEngine::AttachMeshFromMemory(
+    FilamentVisualHandle &_vis,
+    const std::string &_cacheKey,
+    const uint8_t *_bytes,
+    size_t _len,
+    const std::unordered_map<std::string, std::vector<uint8_t>> &_externalFiles,
+    const MaterialParamsCache *_matOverride)
+{
+  return this->AttachGltfFromBytes(
+      _vis, _cacheKey, _bytes, _len, _externalFiles, {}, _matOverride);
+}
+
 bool FilamentSceneEngine::AttachMeshFromFile(
     FilamentVisualHandle &_vis,
     const std::string &_resolvedPath,
@@ -3048,212 +3768,26 @@ bool FilamentSceneEngine::AttachMeshFromFile(
   // Fast path: Native glTF 2.0 via gltfio (instanced across shared URIs!)
   if (IsGltfFile(_resolvedPath) && _submeshName.empty() && !_centerSubmesh)
   {
-    this->InitGltfLoader();
-    if (this->gltfAssetLoader_)
+    std::vector<uint8_t> bytes;
+    if (this->gltfCache_.find(_resolvedPath) == this->gltfCache_.end())
+      bytes = ReadWholeFile(_resolvedPath);
+    const std::unordered_map<std::string, std::vector<uint8_t>> noExt;
+    if (this->AttachGltfFromBytes(
+            _vis, _resolvedPath, bytes.data(), bytes.size(), noExt,
+            fs::path(_resolvedPath).parent_path().string(), _matOverride))
     {
-      auto it = this->gltfCache_.find(_resolvedPath);
-      filament::gltfio::FilamentInstance *inst = nullptr;
-
-      if (it == this->gltfCache_.end())
-      {
-        const auto bytes = ReadWholeFile(_resolvedPath);
-        if (!bytes.empty())
-        {
-          filament::gltfio::FilamentInstance *firstInst = nullptr;
-          filament::gltfio::FilamentAsset *asset =
-              this->gltfAssetLoader_->createInstancedAsset(
-                  bytes.data(), static_cast<uint32_t>(bytes.size()),
-                  &firstInst, 1);
-          if (asset && firstInst && asset->getRenderableEntityCount() > 0u)
-          {
-            // Load external buffers/images (.gltf JSON files)
-            const size_t uriCount = asset->getResourceUriCount();
-            const char *const *uris = asset->getResourceUris();
-            const fs::path baseDir = fs::path(_resolvedPath).parent_path();
-            std::unordered_map<std::string, std::vector<uint8_t>> externalFiles;
-            bool addedExternal = false;
-            bool extOk = true;
-            for (size_t i = 0; i < uriCount; ++i)
-            {
-              const char *uri = uris[i];
-              if (!uri || uri[0] == '\0' || std::strncmp(uri, "data:", 5) == 0)
-                continue;
-              const std::string decoded = DecodeUriPercent(uri);
-              fs::path fullPath = baseDir / decoded;
-              auto extBytes = ReadWholeFile(fullPath.string());
-              if (extBytes.empty())
-              {
-                extOk = false;
-                break;
-              }
-              void *copy = std::malloc(extBytes.size());
-              if (!copy)
-              {
-                extOk = false;
-                break;
-              }
-              std::memcpy(copy, extBytes.data(), extBytes.size());
-              this->gltfResourceLoader_->addResourceData(
-                  uri, filament::gltfio::ResourceLoader::BufferDescriptor(
-                           copy, extBytes.size(), &FreeMallocBuffer));
-              externalFiles.emplace(uri, std::move(extBytes));
-              addedExternal = true;
-            }
-
-            bool loadedOk = false;
-            if (extOk)
-            {
-              CollectGltfNormalOnlyBlobKeys(
-                  bytes, externalFiles, this->gltfNormalBlobKeys_);
-              filament::gltfio::ResourceConfiguration rcfg{};
-              rcfg.engine = this->engine_;
-#if defined(__clang__) || defined(__GNUC__)
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-#endif
-              rcfg.gltfPath = _resolvedPath.c_str();
-#if defined(__clang__) || defined(__GNUC__)
-#pragma GCC diagnostic pop
-#endif
-              rcfg.normalizeSkinningWeights = true;
-              this->gltfResourceLoader_->setConfiguration(rcfg);
-              loadedOk = this->gltfResourceLoader_->loadResources(asset);
-              this->gltfNormalBlobKeys_.clear();
-            }
-            if (!loadedOk && this->opts_.verbose)
-            {
-              std::cerr << "[gz_remote_filament_server] gltfio loadResources failed for '"
-                        << _resolvedPath << "' (extOk=" << extOk
-                        << ", uriCount=" << uriCount
-                        << "); falling back to Assimp" << std::endl;
-            }
-            if (addedExternal)
-            {
-              this->engine_->flushAndWait();
-              this->gltfResourceLoader_->evictResourceData();
-            }
-
-            if (loadedOk)
-            {
-              CachedGltfAsset entry;
-              entry.asset = asset;
-              const filament::Aabb ab = asset->getBoundingBox();
-              if (!ab.isEmpty())
-              {
-                entry.localAabb.bmin = {ab.min.x, ab.min.y, ab.min.z};
-                entry.localAabb.bmax = {ab.max.x, ab.max.y, ab.max.z};
-              }
-              it = this->gltfCache_.emplace(_resolvedPath, std::move(entry)).first;
-              inst = firstInst;
-            }
-            else
-            {
-              this->gltfAssetLoader_->destroyAsset(asset);
-            }
-          }
-          else if (asset)
-          {
-            this->gltfAssetLoader_->destroyAsset(asset);
-          }
-        }
-      }
-      else
-      {
-        if (!it->second.freeInstances.empty())
-        {
-          inst = it->second.freeInstances.back();
-          it->second.freeInstances.pop_back();
-        }
-        else if (it->second.asset)
-        {
-          inst = this->gltfAssetLoader_->createInstance(it->second.asset);
-        }
-      }
-
-      if (inst && it != this->gltfCache_.end())
-      {
-        // Fix Filament upstream gltfio bug: emissiveStrength gets squared when
-        // KHR_materials_emissive_strength is present.
-        {
-          filament::MaterialInstance *const *mats = inst->getMaterialInstances();
-          const size_t mc = inst->getMaterialInstanceCount();
-          for (size_t i = 0; i < mc; ++i)
-          {
-            if (mats[i] && mats[i]->getMaterial()->hasParameter("emissiveStrength"))
-              mats[i]->setParameter("emissiveStrength", 1.0f);
-          }
-        }
-
-        auto &tm = this->engine_->getTransformManager();
-        auto &rm = this->engine_->getRenderableManager();
-
-        const ::utils::Entity instRoot = inst->getRoot();
-        if (tm.hasComponent(instRoot) && tm.hasComponent(_vis.rootEntity))
-          tm.setParent(tm.getInstance(instRoot), tm.getInstance(_vis.rootEntity));
-
-        const uint8_t layer = this->AllocVisualLayer(_vis.visibilityFlags);
-        const ::utils::Entity *ents = inst->getEntities();
-        const size_t ecount = inst->getEntityCount();
-
-        filament::MaterialInstance *customOverride = nullptr;
-        if (_matOverride)
-          customOverride = this->CreatePbrMaterialInstance(*_matOverride);
-
-        for (size_t i = 0; i < ecount; ++i)
-        {
-          const ::utils::Entity e = ents[i];
-          if (!rm.hasComponent(e))
-            continue;
-          const auto ri = rm.getInstance(e);
-          rm.setCastShadows(ri, _vis.castShadows);
-          rm.setReceiveShadows(ri, true);
-          rm.setLayerMask(ri, 0xff, layer);
-          _vis.renderableEntities.push_back(e);
-
-          const size_t pcount = rm.getPrimitiveCount(ri);
-          for (size_t p = 0; p < pcount; ++p)
-          {
-            filament::MaterialInstance *orig = rm.getMaterialInstanceAt(ri, p);
-            filament::MaterialInstance *bound = orig;
-            if (customOverride)
-            {
-              rm.setMaterialInstanceAt(ri, p, customOverride);
-              bound = customOverride;
-            }
-            _vis.primSlots.push_back(
-                {e, p, orig, customOverride, bound, false,
-                 (customOverride && _vis.primSlots.empty())});
-          }
-        }
-        // Track ownership of customOverride cleanly on first slot if created
-        if (customOverride && _vis.primSlots.empty())
-          this->engine_->destroy(customOverride);
-
-        _vis.gltfCacheKey = _resolvedPath;
-        _vis.gltfInstance = inst;
-        _vis.unscaledLocalAabb = it->second.localAabb;
-        _vis.gltfResolvedPath = _resolvedPath;
-        if (it->second.blas)
-        {
-          _vis.blasList.push_back(it->second.blas);
-          _vis.gltfBlasPending = false;
-        }
-        else
-        {
-          _vis.gltfBlasPending = true;
-        }
-
-        if (_vis.visible && this->scene_ && !_vis.renderableEntities.empty())
-        {
-          this->scene_->addEntities(
-              _vis.renderableEntities.data(), _vis.renderableEntities.size());
-          _vis.inScene = true;
-        }
-        return true;
-      }
+      return true;
+    }
+    if (this->opts_.verbose)
+    {
+      std::cerr << "[gz_remote_filament_server] gltfio loadResources failed for '"
+                << _resolvedPath << "'; falling back to Assimp" << std::endl;
     }
   }
 
+#ifdef __EMSCRIPTEN__
+  return false;
+#else
   // Fallback path: Assimp / gz::common::MeshManager (.dae, .obj, .stl, submeshes)
   // Guard MeshManager singleton loads across concurrent embedded workers.
   std::unique_lock<std::mutex> meshMgrLock(gMeshManagerMtx);
@@ -3440,6 +3974,7 @@ bool FilamentSceneEngine::AttachMeshFromFile(
     _vis.inScene = true;
   }
   return !_vis.renderableEntities.empty();
+#endif
 }
 
 void FilamentSceneEngine::SetVisualTransform(
@@ -3690,6 +4225,7 @@ void FilamentSceneEngine::EnsureVisualBlas(FilamentVisualHandle &_vis)
     }
     else
     {
+#ifndef __EMSCRIPTEN__
       // Draco or complex glTF fallback: load via gz::common::MeshManager
       std::lock_guard<std::mutex> meshMgrLock(gMeshManagerMtx);
       if (const gz::common::Mesh *cm =
@@ -3718,6 +4254,7 @@ void FilamentSceneEngine::EnsureVisualBlas(FilamentVisualHandle &_vis)
             it->second.blas = std::move(blas);
         }
       }
+#endif
     }
   }
 
@@ -4416,11 +4953,32 @@ std::unique_ptr<FilamentCameraView> FilamentSceneEngine::CreateCameraView(
   }
   else
   {
-    // Lightweight high-throughput sensor view: zero heavy post-processing
-    // (no SSAO, no TAA, no Bloom, no MSAA, no screen-space refraction ->
-    // direct hardware sRGB SRGB8_A8 target!)
-    cv->view->setPostProcessingEnabled(false);
+    // Lightweight tonemapped sensor view: keep AgX/PBRNeutral ColorGrading on
+    // so sunlit surfaces (>1.0 linear radiance) never hard-clip to #FFFFFF,
+    // while disabling heavy viewport effects (SSAO, TAA, Bloom, MSAA, SSR).
+    this->sensorViews_.push_back(cv.get());
+    cv->view->setPostProcessingEnabled(true);
+    cv->view->setColorGrading(this->colorGrading_);
+    cv->view->setAntiAliasing(filament::View::AntiAliasing::NONE);
+    cv->view->setDithering(filament::View::Dithering::NONE);
     cv->view->setScreenSpaceRefractionEnabled(false);
+    {
+      filament::View::RenderQuality rq;
+      rq.hdrColorBuffer = filament::View::QualityLevel::MEDIUM;
+      cv->view->setRenderQuality(rq);
+      filament::View::AmbientOcclusionOptions ao{};
+      ao.enabled = false;
+      cv->view->setAmbientOcclusionOptions(ao);
+      filament::View::BloomOptions bloom{};
+      bloom.enabled = false;
+      cv->view->setBloomOptions(bloom);
+      filament::View::TemporalAntiAliasingOptions taa{};
+      taa.enabled = false;
+      cv->view->setTemporalAntiAliasingOptions(taa);
+      filament::View::MultiSampleAntiAliasingOptions msaa{};
+      msaa.enabled = false;
+      cv->view->setMultiSampleAntiAliasingOptions(msaa);
+    }
     cv->view->setShadowingEnabled(
         (this->quality_.enabledFeatures & proto::kFeatureShadows) != 0u);
     cv->view->setShadowType(filament::View::ShadowType::PCF);
@@ -4440,6 +4998,10 @@ void FilamentSceneEngine::DestroyCameraView(
       std::remove(this->viewportViews_.begin(), this->viewportViews_.end(),
                   _cv.get()),
       this->viewportViews_.end());
+  this->sensorViews_.erase(
+      std::remove(this->sensorViews_.begin(), this->sensorViews_.end(),
+                  _cv.get()),
+      this->sensorViews_.end());
   this->DestroyOffscreenTarget(_cv->colorTarget);
   this->DestroyOffscreenTarget(_cv->depthTarget);
   this->DestroyOffscreenTarget(_cv->flatTarget);
@@ -4504,12 +5066,11 @@ void FilamentSceneEngine::ConfigureCameraView(
 
   if (_needColor)
   {
-    // Post-processing ON outputs sRGB into RGBA8; post-processing OFF needs
-    // SRGB8_A8 so the GPU hardware-encodes linear radiance to sRGB!
-    const auto colorFmt = _cv.isViewport
-                              ? filament::Texture::InternalFormat::RGBA8
-                              : filament::Texture::InternalFormat::SRGB8_A8;
-    this->EnsureOffscreenTarget(_cv.colorTarget, _cv.width, _cv.height, colorFmt);
+    // Post-processing (AgX/PBRNeutral tonemapping) outputs sRGB directly into
+    // RGBA8 for both viewport and sensor RGB views.
+    this->EnsureOffscreenTarget(
+        _cv.colorTarget, _cv.width, _cv.height,
+        filament::Texture::InternalFormat::RGBA8);
   }
   if (_needDepth)
   {
@@ -4578,6 +5139,8 @@ void FilamentSceneEngine::RenderColorView(FilamentCameraView &_cv)
 
   if (!_cv.isViewport)
   {
+    _cv.view->setPostProcessingEnabled(true);
+    _cv.view->setColorGrading(this->colorGrading_);
     _cv.view->setShadowingEnabled(
         (this->quality_.enabledFeatures & proto::kFeatureShadows) != 0u);
     if (_cv.camera)
@@ -4587,6 +5150,31 @@ void FilamentSceneEngine::RenderColorView(FilamentCameraView &_cv)
     this->FitDirectionalShadowsForCamera(*_cv.camera);
 
   _cv.view->setRenderTarget(_cv.colorTarget.target);
+  _cv.view->setViewport({0, 0, _cv.width, _cv.height});
+  _cv.view->setVisibleLayers(0xff, this->MaskToColorLayers(_cv.visibilityMask));
+
+  filament::Renderer::ClearOptions clear;
+  clear.clearColor = {this->bgColor_[0], this->bgColor_[1],
+                      this->bgColor_[2], 1.0};
+  clear.clear = true;
+  clear.discard = true;
+  this->renderer_->setClearOptions(clear);
+
+  if (this->inFrame_)
+    this->renderer_->render(_cv.view);
+  else
+    this->renderer_->renderStandaloneView(_cv.view);
+}
+
+void FilamentSceneEngine::RenderColorViewToSwapChain(FilamentCameraView &_cv)
+{
+  if (!this->renderer_ || !_cv.view)
+    return;
+
+  if (_cv.isViewport && _cv.view->isShadowingEnabled() && _cv.camera)
+    this->FitDirectionalShadowsForCamera(*_cv.camera);
+
+  _cv.view->setRenderTarget(nullptr);
   _cv.view->setViewport({0, 0, _cv.width, _cv.height});
   _cv.view->setVisibleLayers(0xff, this->MaskToColorLayers(_cv.visibilityMask));
 
@@ -4644,7 +5232,9 @@ void FilamentSceneEngine::RenderDepthView(
   }
 
   const bool prevShadow = _cv.view->isShadowingEnabled();
+  const bool prevPost = _cv.view->isPostProcessingEnabled();
   _cv.view->setShadowingEnabled(false);
+  _cv.view->setPostProcessingEnabled(false);
   _cv.view->setRenderTarget(_cv.depthTarget.target);
   _cv.view->setViewport({0, 0, _cv.width, _cv.height});
   _cv.view->setVisibleLayers(0xff, this->MaskToSensorLayers(_cv.visibilityMask));
@@ -4685,6 +5275,7 @@ void FilamentSceneEngine::RenderDepthView(
     this->scene_->addEntity(e);
 
   _cv.view->setShadowingEnabled(prevShadow);
+  _cv.view->setPostProcessingEnabled(prevPost);
   // Restore original projection and materials
   _cv.camera->setProjection(
       hfovDeg, aspect, _cv.nearClip, _cv.farClip,
@@ -4727,7 +5318,9 @@ void FilamentSceneEngine::RenderFlatPassView(
   }
 
   const bool prevShadow = _cv.view->isShadowingEnabled();
+  const bool prevPost = _cv.view->isPostProcessingEnabled();
   _cv.view->setShadowingEnabled(false);
+  _cv.view->setPostProcessingEnabled(false);
   _cv.view->setRenderTarget(_cv.flatTarget.target);
   _cv.view->setViewport({0, 0, _cv.width, _cv.height});
   _cv.view->setVisibleLayers(0xff, this->MaskToSensorLayers(_cv.visibilityMask));
@@ -4759,6 +5352,7 @@ void FilamentSceneEngine::RenderFlatPassView(
     this->scene_->addEntity(e);
 
   _cv.view->setShadowingEnabled(prevShadow);
+  _cv.view->setPostProcessingEnabled(prevPost);
   for (const auto &[vis, rgb24] : _visualColors)
   {
     if (!vis || !vis->inScene)

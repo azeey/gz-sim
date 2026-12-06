@@ -27,6 +27,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include <gz/math/Matrix4.hh>
@@ -182,6 +183,16 @@ CpuMeshData MakeUnitPlaneMesh();
 /// Returns true if triangles were extracted directly without Assimp.
 bool ExtractGltfTriangles(
     const std::string &_path,
+    std::vector<BvhVec3> &_outPositions,
+    std::vector<uint32_t> &_outIndices);
+
+/// \brief Fast in-memory glTF 2.0 (.glb / .gltf) triangle extractor for CPU BVH.
+/// Optionally resolves external buffer URIs from `_externalBuffers` or `_baseDir`.
+bool ExtractGltfTrianglesFromMemory(
+    const uint8_t *_bytes,
+    size_t _len,
+    const std::unordered_map<std::string, std::vector<uint8_t>> *_externalBuffers,
+    const std::string &_baseDir,
     std::vector<BvhVec3> &_outPositions,
     std::vector<uint32_t> &_outIndices);
 

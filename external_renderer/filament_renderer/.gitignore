@@ -1,0 +1,3 @@
+wasm_build/
+wasm_dist/
+!wasm/build_wasm.sh

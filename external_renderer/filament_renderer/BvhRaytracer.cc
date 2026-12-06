@@ -921,40 +921,58 @@ bool ExtractGltfTriangles(
   if (!ifs.read(reinterpret_cast<char *>(raw.data()), fileSize))
     return false;
 
+  const std::string baseDir = fs::path(_path).parent_path().string();
+  return ExtractGltfTrianglesFromMemory(
+      raw.data(), raw.size(), nullptr, baseDir, _outPositions, _outIndices);
+}
+
+bool ExtractGltfTrianglesFromMemory(
+    const uint8_t *_bytes,
+    size_t _len,
+    const std::unordered_map<std::string, std::vector<uint8_t>> *_externalBuffers,
+    const std::string &_baseDir,
+    std::vector<BvhVec3> &_outPositions,
+    std::vector<uint32_t> &_outIndices)
+{
+  _outPositions.clear();
+  _outIndices.clear();
+  if (!_bytes || _len == 0)
+    return false;
+
   const char *jsonPtr = nullptr;
   size_t jsonLen = 0;
   std::vector<uint8_t> glbBin;
 
-  if (raw.size() >= 20u &&
-      raw[0] == 'g' && raw[1] == 'l' && raw[2] == 'T' && raw[3] == 'F')
+  if (_len >= 20u &&
+      _bytes[0] == 'g' && _bytes[1] == 'l' && _bytes[2] == 'T' && _bytes[3] == 'F')
   {
     // Binary GLB container
     size_t off = 12u;
-    while (off + 8u <= raw.size())
+    while (off + 8u <= _len)
     {
       uint32_t chunkLen = 0;
       uint32_t chunkType = 0;
-      std::memcpy(&chunkLen, raw.data() + off, 4);
-      std::memcpy(&chunkType, raw.data() + off + 4, 4);
+      std::memcpy(&chunkLen, _bytes + off, 4);
+      std::memcpy(&chunkType, _bytes + off + 4, 4);
       off += 8u;
-      if (off + chunkLen > raw.size())
+      if (off + chunkLen > _len)
         break;
       if (chunkType == 0x4E4F534Au && !jsonPtr)  // "JSON"
       {
-        jsonPtr = reinterpret_cast<const char *>(raw.data() + off);
+        jsonPtr = reinterpret_cast<const char *>(_bytes + off);
         jsonLen = chunkLen;
       }
       else if (chunkType == 0x004E4942u && glbBin.empty())  // "BIN\0"
       {
-        glbBin.assign(raw.data() + off, raw.data() + off + chunkLen);
+        glbBin.assign(_bytes + off, _bytes + off + chunkLen);
       }
       off += chunkLen;
     }
   }
   else
   {
-    jsonPtr = reinterpret_cast<const char *>(raw.data());
-    jsonLen = raw.size();
+    jsonPtr = reinterpret_cast<const char *>(_bytes);
+    jsonLen = _len;
   }
 
   if (!jsonPtr || jsonLen == 0)
@@ -987,7 +1005,7 @@ bool ExtractGltfTriangles(
     return false;
   }
 
-  const fs::path baseDir = fs::path(_path).parent_path();
+  const fs::path baseDir = _baseDir.empty() ? fs::path{} : fs::path(_baseDir);
   std::vector<std::vector<uint8_t>> buffers(buffersVal->arr.size());
   for (size_t i = 0; i < buffersVal->arr.size(); ++i)
   {
@@ -1004,7 +1022,15 @@ bool ExtractGltfTriangles(
       if (comma != std::string::npos)
         DecodeBase64(uriVal->str.substr(comma + 1), buffers[i]);
     }
-    else
+    else if (_externalBuffers)
+    {
+      auto eit = _externalBuffers->find(uriVal->str);
+      if (eit == _externalBuffers->end())
+        eit = _externalBuffers->find(DecodePercentUri(uriVal->str));
+      if (eit != _externalBuffers->end())
+        buffers[i] = eit->second;
+    }
+    else if (!_baseDir.empty())
     {
       const fs::path bp = baseDir / DecodePercentUri(uriVal->str);
       std::ifstream bfs(bp, std::ios::binary | std::ios::ate);
@@ -1425,10 +1451,15 @@ BvhMat4 BvhMat4::FromGz(const gz::math::Matrix4d &_gm)
 
 RayThreadPool::RayThreadPool(size_t _numThreads)
 {
+#ifdef __EMSCRIPTEN__
+  (void)_numThreads;
+  this->desiredThreads_ = 0;
+#else
   const size_t hw = std::thread::hardware_concurrency();
   this->desiredThreads_ = (_numThreads > 0)
                               ? _numThreads
                               : std::clamp<size_t>(hw / 2u, 2u, 6u);
+#endif
 }
 
 void RayThreadPool::EnsureStarted()
