@@ -34,6 +34,7 @@ use std::time::{Duration, Instant};
 
 use bevy::anti_alias::taa::TemporalAntiAliasing;
 use bevy::asset::RenderAssetUsages;
+use bevy::diagnostic::FrameCount;
 use bevy::ecs::system::SystemParam;
 use bevy::camera::visibility::RenderLayers;
 use bevy::camera::{
@@ -790,6 +791,42 @@ impl V2Transport {
             || !self.delta_rx.is_empty()
             || !self.disconnect_rx.is_empty()
     }
+
+    /// Work that requires an immediate wakeup even between paced viewport frames
+    /// (RPCs waiting on a synchronous reply or client disconnects). Async
+    /// `SceneDeltaBatch` packets coalesce and apply right at the next viewport
+    /// frame so they never cause spurious `Camera::is_active = false` ticks that
+    /// disrupt Bevy's TAA history ping-pong.
+    fn has_urgent_work(&self) -> bool {
+        !self.sensor_batch_rx.is_empty()
+            || !self.ctrl_rpc_rx.is_empty()
+            || !self.disconnect_rx.is_empty()
+    }
+}
+
+/// Returns true when a `SceneDeltaBatch` mutates entity/component structure and
+/// needs a deferred flush tick before subsequent RPCs or renders inspect it.
+/// Pure `TransformUpdate`s and `is_viewport` camera sync batches update existing
+/// components in-place before `PostUpdate::TransformPropagate` on the same tick.
+fn delta_needs_structural_flush(b: &SceneDeltaBatch) -> bool {
+    b.clear_namespace
+        || !b.nodes.is_empty()
+        || !b.destroy_nodes.is_empty()
+        || !b.dynamic_geoms.is_empty()
+        || !b.destroy_dynamic_geoms.is_empty()
+        || !b.lights.is_empty()
+        || !b.destroy_lights.is_empty()
+        || !b.destroy_sensors.is_empty()
+        || b.sensors.iter().any(|s| !s.is_viewport)
+}
+
+/// Returns true when a viewport camera must reset Bevy's TAA history on `cur_fc`.
+/// Bevy's TAA selects read/write ping-pong buffers via `FrameCount % 2` and evicts
+/// unused `TextureCache` entries after 3 inactive ticks, so any non-consecutive
+/// render (first frame, resize, or after an inactive pause) must reset history.
+#[inline]
+fn taa_needs_reset_for_frame(last_rendered_frame_count: Option<u32>, cur_fc: u32) -> bool {
+    !last_rendered_frame_count.is_some_and(|prev| cur_fc.wrapping_sub(prev) == 1)
 }
 
 impl Drop for V2Transport {
@@ -3289,6 +3326,10 @@ struct ViewportState {
     exposure_override: Option<f32>,
     tonemapper_override: Option<String>,
     synced_quality_ver: u64,
+    /// `FrameCount::0` on which this viewport last rendered; used to ensure Bevy's
+    /// TAA history ping-pong (`frame_count % 2`) and `TextureCache` (3-tick TTL)
+    /// reset cleanly whenever a non-viewport tick caused a frame gap.
+    last_rendered_frame_count: Option<u32>,
     fps_state: Arc<Mutex<ViewportFpsState>>,
     pending_config_reply: Option<(Sender<Vec<Vec<u8>>>, ViewportConfigReply)>,
 }
@@ -5048,6 +5089,12 @@ impl V2ServerState {
                 qw: wr.w as f64,
             };
             if let Some(vp) = self.viewports.get_mut(&vp_key) {
+                let prev_hfov = vp.config.hfov;
+                let prev_near = vp.config.near_clip;
+                let prev_far = vp.config.far_clip;
+                let prev_ortho = vp.config.is_orthographic;
+                let prev_vis = vp.config.visibility_mask;
+
                 vp.config.camera_pose = world_pose;
                 if s.hfov > 0.01 && s.hfov < 3.13 {
                     vp.config.hfov = s.hfov;
@@ -5061,19 +5108,33 @@ impl V2ServerState {
                 vp.config.visibility_mask = s.visibility_mask;
                 vp.config.is_orthographic = s.is_orthographic;
 
+                let new_tf = gz_pose_to_bevy_camera_transform(&world_pose);
                 if let Ok(mut tf) = transform_q.get_mut(vp.cam_entity) {
-                    *tf = gz_pose_to_bevy_camera_transform(&world_pose);
+                    if *tf != new_tf {
+                        *tf = new_tf;
+                    }
                 }
-                if let Ok((_, mut proj, mut layers)) = cam_q.get_mut(vp.cam_entity) {
-                    *proj = make_camera_projection(
-                        vp.width,
-                        vp.height,
-                        vp.config.hfov,
-                        vp.config.near_clip,
-                        vp.config.far_clip,
-                        vp.config.is_orthographic,
-                    );
-                    *layers = visibility_mask_to_render_layers(vp.config.visibility_mask);
+                let proj_changed = (vp.config.hfov - prev_hfov).abs() > 1e-6
+                    || (vp.config.near_clip - prev_near).abs() > 1e-6
+                    || (vp.config.far_clip - prev_far).abs() > 1e-6
+                    || vp.config.is_orthographic != prev_ortho;
+                let vis_changed = vp.config.visibility_mask != prev_vis;
+                if proj_changed || vis_changed {
+                    if let Ok((_, mut proj, mut layers)) = cam_q.get_mut(vp.cam_entity) {
+                        if proj_changed {
+                            *proj = make_camera_projection(
+                                vp.width,
+                                vp.height,
+                                vp.config.hfov,
+                                vp.config.near_clip,
+                                vp.config.far_clip,
+                                vp.config.is_orthographic,
+                            );
+                        }
+                        if vis_changed {
+                            *layers = visibility_mask_to_render_layers(vp.config.visibility_mask);
+                        }
+                    }
                 }
             }
         }
@@ -6042,7 +6103,16 @@ impl V2ServerState {
                 vp.width = w;
                 vp.height = h;
                 vp.pixel_format = pix_fmt;
+                vp.last_rendered_frame_count = None;
             }
+            let prev_exp = vp.exposure_override;
+            let prev_tm = vp.tonemapper_override.clone();
+            let prev_hfov = vp.config.hfov;
+            let prev_near = vp.config.near_clip;
+            let prev_far = vp.config.far_clip;
+            let prev_ortho = vp.config.is_orthographic;
+            let prev_vis = vp.config.visibility_mask;
+
             vp.config = cfg.clone();
             vp.config.width = w;
             vp.config.height = h;
@@ -6050,21 +6120,36 @@ impl V2ServerState {
             vp.exposure_override = exp_override;
             vp.tonemapper_override = tm_override.clone();
 
+            let new_tf = gz_pose_to_bevy_camera_transform(&cfg.camera_pose);
             if let Ok(mut tf) = transform_q.get_mut(vp.cam_entity) {
-                *tf = gz_pose_to_bevy_camera_transform(&cfg.camera_pose);
+                if *tf != new_tf {
+                    *tf = new_tf;
+                }
             }
-            if let Ok((_, mut proj, mut layers)) = cam_q.get_mut(vp.cam_entity) {
-                *proj = make_camera_projection(
-                    w,
-                    h,
-                    cfg.hfov,
-                    cfg.near_clip,
-                    cfg.far_clip,
-                    cfg.is_orthographic,
-                );
-                *layers = visibility_mask_to_render_layers(cfg.visibility_mask);
+            let proj_changed = need_new_ring
+                || (cfg.hfov - prev_hfov).abs() > 1e-6
+                || (cfg.near_clip - prev_near).abs() > 1e-6
+                || (cfg.far_clip - prev_far).abs() > 1e-6
+                || cfg.is_orthographic != prev_ortho;
+            let vis_changed = cfg.visibility_mask != prev_vis;
+            if proj_changed || vis_changed {
+                if let Ok((_, mut proj, mut layers)) = cam_q.get_mut(vp.cam_entity) {
+                    if proj_changed {
+                        *proj = make_camera_projection(
+                            w,
+                            h,
+                            cfg.hfov,
+                            cfg.near_clip,
+                            cfg.far_clip,
+                            cfg.is_orthographic,
+                        );
+                    }
+                    if vis_changed {
+                        *layers = visibility_mask_to_render_layers(cfg.visibility_mask);
+                    }
+                }
             }
-            if exp_override.is_some() || tm_override.is_some() {
+            if exp_override != prev_exp || tm_override != prev_tm {
                 let mut ec = commands.entity(vp.cam_entity);
                 apply_v2_camera_quality(&mut ec, quality, Some(gi), true, exp_override, tm_override.as_deref());
             }
@@ -6161,6 +6246,7 @@ impl V2ServerState {
                     exposure_override: exp_override,
                     tonemapper_override: tm_override,
                     synced_quality_ver: self.quality_sync_ver,
+                    last_rendered_frame_count: None,
                     fps_state: Arc::new(Mutex::new(ViewportFpsState::default())),
                     pending_config_reply: None,
                 },
@@ -7243,12 +7329,17 @@ pub(crate) fn sync_v2_visual_overrides_system(
 }
 
 /// Wait on Zenoh events or next viewport deadline without spinning CPU.
+///
+/// When an active viewport is pacing at `target_fps > 0`, sleep in a loop until
+/// EITHER an urgent RPC/disconnect arrives OR the viewport deadline is reached
+/// (within 500 µs slack). This prevents OS timer early wakeups and async
+/// `SceneDeltaBatch` packets from triggering idle `Camera::is_active = false`
+/// ticks that advance `FrameCount` and corrupt Bevy's TAA history ping-pong.
 fn v2_pace_and_wake_system(state: Res<V2ServerState>) {
     let Some(ref tr) = state.transport else {
         return;
     };
-    if tr.has_pending_work()
-        || !state.deferred_sensor_batches.is_empty()
+    if !state.deferred_sensor_batches.is_empty()
         || state.consecutive_flush_ticks > 0
         || state.env_warmup_ticks > 0
     {
@@ -7262,17 +7353,29 @@ fn v2_pace_and_wake_system(state: Res<V2ServerState>) {
         return;
     }
     let has_active_vp = state.viewports.values().any(|vp| vp.active);
-    let now = Instant::now();
     if has_active_vp {
-        if state.cfg.target_fps <= 0.0 || now >= state.next_viewport_tick {
+        if state.cfg.target_fps <= 0.0 {
             return;
         }
-        let wait = state
-            .next_viewport_tick
-            .saturating_duration_since(now)
-            .min(Duration::from_millis(50));
-        tr.wake.wait_timeout(wait);
+        const WAKE_SLACK: Duration = Duration::from_micros(500);
+        loop {
+            if tr.has_urgent_work() {
+                return;
+            }
+            let now = Instant::now();
+            if now + WAKE_SLACK >= state.next_viewport_tick {
+                return;
+            }
+            let wait = state
+                .next_viewport_tick
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(50));
+            tr.wake.wait_timeout(wait);
+        }
     } else {
+        if tr.has_pending_work() {
+            return;
+        }
         tr.wake.wait_timeout(Duration::from_millis(20));
     }
 }
@@ -7316,6 +7419,7 @@ pub(crate) struct V2ServerQueries<'w, 's> {
         ),
         Without<MainViewportCamera>,
     >,
+    taa_q: Query<'w, 's, &'static mut TemporalAntiAliasing, With<V2ViewportCamera>>,
     anchor_q: Query<
         'w,
         's,
@@ -7345,6 +7449,7 @@ pub(crate) fn v2_server_update_system(
     mut quality: ResMut<QualityState>,
     mut gi: ResMut<GiBakeState>,
     gpu_handles: Res<V2SharedGpuHandles>,
+    frame_count: Res<FrameCount>,
     mut exit_writer: MessageWriter<AppExit>,
     queries: V2ServerQueries,
 ) {
@@ -7359,6 +7464,7 @@ pub(crate) fn v2_server_update_system(
         mut transform_q,
         mut vis_q,
         mut cam_q,
+        mut taa_q,
         mut anchor_q,
     } = queries;
     extracted.viewport_jobs.clear();
@@ -7491,17 +7597,50 @@ pub(crate) fn v2_server_update_system(
         );
     }
 
-    // If new scene deltas were applied this tick and we haven't just done a flush tick,
-    // let Bevy complete ApplyDeferred + sync_v2_visual_overrides_system + PostUpdate
-    // TransformPropagate (with all cameras inactive, ~0.2ms) so that subsequent RayPick,
-    // compute-sensor BVH builds, and raster cameras see 100% materialized entities and
-    // up-to-date GlobalTransforms on the immediately following tick.
-    if (!deltas.is_empty() && state.consecutive_flush_ticks == 0)
+    // Only run a deferred flush tick when deltas actually mutated entity structure
+    // (or updated transforms right before a pending RayPick/SensorBatch RPC), or
+    // during cubemap GPU prefilter warmup. Pure TransformUpdate and viewport-camera
+    // sync batches update components in-place before PostUpdate::TransformPropagate
+    // on the same tick.
+    //
+    // CRITICAL: Keep active `V2ViewportCamera`s ACTIVE even during flush ticks
+    // (skipping only SHM publish and sensor cameras) so Bevy never runs a tick
+    // with `cam.is_active == false`, which would both break TAA `FrameCount % 2`
+    // history continuity AND cause `prepare_clusters_for_gpu_clustering` to evict
+    // the view's `ViewClusteringReadbackData` (blinking all local spot/point lights
+    // off for 3 frames while GPU cluster buffers re-grow).
+    let cur_fc = frame_count.0;
+    let has_pending_rpc = state
+        .transport
+        .as_ref()
+        .is_some_and(|tr| !tr.sensor_batch_rx.is_empty() || !tr.ctrl_rpc_rx.is_empty());
+    let needs_flush = deltas.iter().any(delta_needs_structural_flush)
+        || (has_pending_rpc && deltas.iter().any(|b| !b.transforms.is_empty()));
+    if (needs_flush && state.consecutive_flush_ticks == 0)
         || (state.env_warmup_ticks >= 3 && state.consecutive_flush_ticks < 2)
     {
         state.consecutive_flush_ticks += 1;
-        for (mut cam, _, _) in cam_q.iter_mut() {
-            cam.is_active = false;
+        for ns in state.namespaces.values() {
+            for s in ns.sensors.values() {
+                if let Some(ce) = s.cam_entity {
+                    if let Ok((mut cam, _, _)) = cam_q.get_mut(ce) {
+                        cam.is_active = false;
+                    }
+                }
+            }
+        }
+        for vp in state.viewports.values_mut() {
+            if let Ok((mut cam, _, _)) = cam_q.get_mut(vp.cam_entity) {
+                cam.is_active = vp.active;
+                if vp.active {
+                    if taa_needs_reset_for_frame(vp.last_rendered_frame_count, cur_fc) {
+                        if let Ok(mut taa) = taa_q.get_mut(vp.cam_entity) {
+                            taa.reset = true;
+                        }
+                    }
+                    vp.last_rendered_frame_count = Some(cur_fc);
+                }
+            }
         }
         return;
     }
@@ -7977,21 +8116,34 @@ pub(crate) fn v2_server_update_system(
         }
     }
 
-    // 5. Schedule active viewports (skipped during raster SensorBatch for strict priority!)
+    // 5. Schedule active viewports.
+    //
+    // CRITICAL: Never set `cam.is_active = false` on an active viewport when the
+    // loop woke early for a control RPC (e.g. 10 Hz `SceneMeta`) or a raster
+    // `SensorBatch` (which renders to its own independent `RenderTarget::Image`
+    // and replies in `v2_render_finish_system` Step 2 before Step 3 submits the
+    // non-blocking async viewport copy). Deactivating `V2ViewportCamera` for even
+    // a single Bevy tick advances `FrameCount` without rendering the viewport,
+    // breaking TAA's `FrameCount % 2` history ping-pong (10 Hz jitter spikes) AND
+    // causing Bevy 0.20's `prepare_clusters_for_gpu_clustering` to evict the
+    // view's `ViewClusteringReadbackData` (blinking all local spot/point lights
+    // off for 3 frames while GPU cluster buffers re-grow).
     let now = Instant::now();
     let frame_interval = if state.cfg.target_fps > 0.0 {
         Duration::from_secs_f64(1.0 / state.cfg.target_fps.clamp(1.0, 1000.0))
     } else {
         Duration::ZERO
     };
-    let due_for_viewport = frame_interval.is_zero() || now >= state.next_viewport_tick;
     let mut rendered_any_vp = false;
 
     // Mirror primary viewport pose/projection onto the anchor MainViewportCamera (for PCSS/ShadowLod)
     if let Some(primary) = state.viewports.values().find(|vp| vp.active) {
         if let Ok((mut atf, mut aproj)) = anchor_q.single_mut() {
-            *atf = gz_pose_to_bevy_camera_transform(&primary.config.camera_pose);
-            *aproj = make_camera_projection(
+            let new_atf = gz_pose_to_bevy_camera_transform(&primary.config.camera_pose);
+            if *atf != new_atf {
+                *atf = new_atf;
+            }
+            let new_aproj = make_camera_projection(
                 primary.width,
                 primary.height,
                 primary.config.hfov,
@@ -7999,6 +8151,9 @@ pub(crate) fn v2_server_update_system(
                 primary.config.far_clip,
                 primary.config.is_orthographic,
             );
+            if aproj.get_clip_from_view() != new_aproj.get_clip_from_view() {
+                *aproj = new_aproj;
+            }
         }
     }
 
@@ -8021,10 +8176,7 @@ pub(crate) fn v2_server_update_system(
     }
 
     for (&key, vp) in state.viewports.iter_mut() {
-        let has_sync_reply = vp.pending_config_reply.is_some();
-        let should_render = vp.active
-            && !sensor_batch_active_this_frame
-            && (has_sync_reply || due_for_viewport || screenshot_this_frame.is_some());
+        let should_render = vp.active;
 
         if let Ok((mut cam, _, _)) = cam_q.get_mut(vp.cam_entity) {
             cam.is_active = should_render;
@@ -8034,6 +8186,19 @@ pub(crate) fn v2_server_update_system(
         }
 
         if should_render {
+            // Bevy's TAA selects read/write history buffers by `FrameCount % 2` and
+            // evicts unused `TextureCache` entries after 3 inactive ticks. If this
+            // viewport did not render on the immediately preceding `FrameCount`
+            // (e.g. first frame after creation, resize, or unpause), reset TAA
+            // history cleanly so it never blends against a stale/wrong-parity
+            // or evicted texture.
+            if taa_needs_reset_for_frame(vp.last_rendered_frame_count, cur_fc) {
+                if let Ok(mut taa) = taa_q.get_mut(vp.cam_entity) {
+                    taa.reset = true;
+                }
+            }
+            vp.last_rendered_frame_count = Some(cur_fc);
+
             let sync_reply = vp.pending_config_reply.take();
             let shot = screenshot_this_frame.take();
             extracted.viewport_jobs.push(V2ViewportRenderJob {
@@ -8057,10 +8222,17 @@ pub(crate) fn v2_server_update_system(
     }
 
     if rendered_any_vp && !frame_interval.is_zero() {
-        let next = state.next_viewport_tick + frame_interval;
-        state.next_viewport_tick = if next < now { now + frame_interval } else { next };
+        if now + Duration::from_micros(500) < state.next_viewport_tick {
+            // Woke early for an urgent RPC / SensorBatch and rendered the viewport
+            // to preserve TAA + GPU light-clustering continuity; pace the next
+            // tick a full interval from now to avoid a back-to-back duplicate frame.
+            state.next_viewport_tick = now + frame_interval;
+        } else {
+            let next = state.next_viewport_tick + frame_interval;
+            state.next_viewport_tick = if next < now { now + frame_interval } else { next };
+        }
     } else if sensor_batch_active_this_frame && !frame_interval.is_zero() && state.next_viewport_tick < now {
-        // Drop stale viewport deadlines accumulated during sensor lockstep bursts
+        // Drop stale viewport deadlines accumulated during headless sensor lockstep bursts
         state.next_viewport_tick = now;
     }
 
@@ -8086,6 +8258,7 @@ fn align_to_256(n: u32) -> u32 {
 
 struct InFlightViewportCopy {
     slot_idx: usize,
+    submit_seq: u64,
     ready: Arc<AtomicBool>,
     camera_id: u64,
     generation: u32,
@@ -8107,6 +8280,7 @@ struct ViewportStagingRing {
     buffers: [wgpu::Buffer; 2],
     in_flight: [Option<InFlightViewportCopy>; 2],
     next_slot: usize,
+    next_submit_seq: u64,
 }
 
 struct SensorRgbdGpuBufs {
@@ -8274,6 +8448,7 @@ impl V2RenderPipelines {
                     ],
                     in_flight: [None, None],
                     next_slot: 0,
+                    next_submit_seq: 1,
                 },
             );
         }
@@ -8425,35 +8600,39 @@ fn v2_render_finish_system(
     let dev = render_device.wgpu_device();
     let queue: &wgpu::Queue = &render_queue;
 
-    // 1. Poll any previously in-flight async viewport staging copies (ZERO stall!)
+    // 1. Poll any previously in-flight async viewport staging copies in strict submit order (ZERO stall!)
     let _ = render_device.poll(wgpu::PollType::Poll);
     for ring in pipes.viewport_rings.values_mut() {
+        let mut ready_slots: Vec<(u64, usize)> = Vec::new();
         for slot_i in 0..2 {
-            let is_ready = ring.in_flight[slot_i]
-                .as_ref()
-                .is_some_and(|inf| inf.ready.load(Ordering::Acquire));
-            if is_ready {
-                if let Some(inf) = ring.in_flight[slot_i].take() {
-                    let buf = &ring.buffers[inf.slot_idx];
-                    if let Ok(mapped) = buf.slice(..).get_mapped_range() {
-                        let _ = publish_shm_frame_from_mapped(
-                            &mapped,
-                            inf.padded_bpr,
-                            inf.width,
-                            inf.height,
-                            inf.pixel_format,
-                            inf.camera_id,
-                            inf.generation,
-                            &inf.shm_writer,
-                            &inf.notify_pub,
-                            &inf.frame_id_counter,
-                            &inf.fps_state,
-                            inf.started_at,
-                            &ext.total_viewport_frames,
-                        );
-                    }
-                    buf.unmap();
+            if let Some(ref inf) = ring.in_flight[slot_i] {
+                if inf.ready.load(Ordering::Acquire) {
+                    ready_slots.push((inf.submit_seq, slot_i));
                 }
+            }
+        }
+        ready_slots.sort_by_key(|(seq, _)| *seq);
+        for (_, slot_i) in ready_slots {
+            if let Some(inf) = ring.in_flight[slot_i].take() {
+                let buf = &ring.buffers[inf.slot_idx];
+                if let Ok(mapped) = buf.slice(..).get_mapped_range() {
+                    let _ = publish_shm_frame_from_mapped(
+                        &mapped,
+                        inf.padded_bpr,
+                        inf.width,
+                        inf.height,
+                        inf.pixel_format,
+                        inf.camera_id,
+                        inf.generation,
+                        &inf.shm_writer,
+                        &inf.notify_pub,
+                        &inf.frame_id_counter,
+                        &inf.fps_state,
+                        inf.started_at,
+                        &ext.total_viewport_frames,
+                    );
+                }
+                buf.unmap();
             }
         }
     }
@@ -8819,8 +8998,11 @@ fn v2_render_finish_system(
                     ready_cb.store(true, Ordering::Release);
                 }
             });
+            let submit_seq = ring.next_submit_seq;
+            ring.next_submit_seq = ring.next_submit_seq.wrapping_add(1);
             ring.in_flight[slot_idx] = Some(InFlightViewportCopy {
                 slot_idx,
+                submit_seq,
                 ready,
                 camera_id: vp_job.camera_id,
                 generation: vp_job.generation,
@@ -9533,5 +9715,63 @@ mod tests {
         assert_eq!(rep.current.enabled_features & FEATURE_BLOOM, 0);
         assert!((rep.current.exposure_ev - 9.7).abs() < 1e-4);
         assert!((rep.current.ibl_intensity - 1000.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn test_delta_needs_structural_flush_preserves_taa_continuity() {
+        // Pure viewport camera sync (MinimalScene::SyncViewportCamera) must NOT trigger an
+        // inactive flush tick that breaks Bevy's TAA FrameCount % 2 history ping-pong.
+        let vp_sync = SceneDeltaBatch {
+            sensors: vec![SensorUpsert {
+                sensor_id: 77,
+                is_viewport: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(!delta_needs_structural_flush(&vp_sync));
+
+        // Pure TransformUpdate batches must NOT trigger a structural flush tick either.
+        let tf_only = SceneDeltaBatch {
+            transforms: vec![TransformUpdate {
+                node_id: 10,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(!delta_needs_structural_flush(&tf_only));
+
+        // Structural node/light/non-viewport-sensor batches DO need a deferred flush tick.
+        let node_batch = SceneDeltaBatch {
+            nodes: vec![NodeUpsert {
+                node_id: 10,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(delta_needs_structural_flush(&node_batch));
+
+        let sensor_batch = SceneDeltaBatch {
+            sensors: vec![SensorUpsert {
+                sensor_id: 88,
+                is_viewport: false,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(delta_needs_structural_flush(&sensor_batch));
+    }
+
+    #[test]
+    fn test_taa_needs_reset_for_frame_continuity_and_wrapping() {
+        // First render (no prior frame) must reset TAA history.
+        assert!(taa_needs_reset_for_frame(None, 1));
+        // Consecutive FrameCount ticks preserve TAA ping-pong parity -> no reset.
+        assert!(!taa_needs_reset_for_frame(Some(10), 11));
+        assert!(!taa_needs_reset_for_frame(Some(u32::MAX), 0));
+        // Any skipped tick (even by 1, or same frame) breaks FrameCount % 2 parity -> reset.
+        assert!(taa_needs_reset_for_frame(Some(10), 12));
+        assert!(taa_needs_reset_for_frame(Some(10), 10));
+        assert!(taa_needs_reset_for_frame(Some(10), 14));
     }
 }
