@@ -7,6 +7,7 @@ mod protocol_v2;
 mod quality;
 mod remote_v2;
 mod scene_sync;
+mod sensor_ring;
 mod sensors;
 mod shm_ring;
 mod sun_shadows;

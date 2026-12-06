@@ -180,6 +180,7 @@ void SafeScenePostRender(const gz::rendering::ScenePtr &_scene)
 RemoteOgre2Server::RemoteOgre2Server(ServerOptions _opts)
     : opts_(std::move(_opts))
 {
+  this->sensorBufferKind_ = proto::PreferredSensorBufferKind();
   if (const char *p = std::getenv("GZ_REMOTE_PROFILE");
       p && p[0] != '\0' && std::string(p) != "0")
   {
@@ -253,10 +254,16 @@ bool RemoteOgre2Server::Init()
   }
 
   this->initialized_ = true;
+  const char *sensorBufStr = "inline";
+  if (this->sensorBufferKind_ == proto::BufferKind::IosurfaceRing)
+    sensorBufStr = "iosurface";
+  else if (this->sensorBufferKind_ == proto::BufferKind::PosixShmRing)
+    sensorBufStr = "shm";
   std::cerr << "[gz_remote_ogre2_server] Ready: session='" << this->opts_.session
             << "' endpoint='" << this->opts_.endpoint << "' backend='"
             << this->opts_.backend << "' zenoh_shm="
             << (this->transport_.HasShm() ? "on" : "off")
+            << " sensor_buf=" << sensorBufStr
             << " target_fps=" << this->opts_.targetFps << std::endl;
   return true;
 }
@@ -1478,42 +1485,7 @@ size_t RemoteOgre2Server::HandleSensorBatchDirect(
           (outMask & (proto::kSensorOutRgb | proto::kSensorOutRgba)) != 0;
       if (wantRgb && !rec->rgbPcConn)
       {
-        SensorRecord *raw = rec;
-        rec->rgbPcConn = rec->depthCam->ConnectNewRgbPointCloud(
-            [this, raw](const float *_scan, unsigned int _w, unsigned int _h,
-                        unsigned int _ch, const std::string & /*_fmt*/) {
-              if (_ch < 4)
-                return;
-              const auto t0 = this->prof_.enabled ? Clock::now() : Clock::time_point{};
-              const size_t n = static_cast<size_t>(_w) * _h;
-              raw->rgbBuf.resize(n * 3u);
-              uint8_t *dst = raw->rgbBuf.data();
-              const uint32_t *u32 = reinterpret_cast<const uint32_t *>(_scan);
-              if (_ch == 4u)
-              {
-                for (size_t i = 0; i < n; ++i)
-                {
-                  const uint32_t bits = u32[i * 4u + 3u];
-                  dst[i * 3u + 0u] = static_cast<uint8_t>((bits >> 24) & 0xFFu);
-                  dst[i * 3u + 1u] = static_cast<uint8_t>((bits >> 16) & 0xFFu);
-                  dst[i * 3u + 2u] = static_cast<uint8_t>((bits >> 8) & 0xFFu);
-                }
-              }
-              else
-              {
-                for (size_t i = 0; i < n; ++i)
-                {
-                  const uint32_t bits = u32[i * _ch + 3u];
-                  dst[i * 3u + 0u] = static_cast<uint8_t>((bits >> 24) & 0xFFu);
-                  dst[i * 3u + 1u] = static_cast<uint8_t>((bits >> 16) & 0xFFu);
-                  dst[i * 3u + 2u] = static_cast<uint8_t>((bits >> 8) & 0xFFu);
-                }
-              }
-              raw->gotRgb = true;
-              if (this->prof_.enabled)
-                this->prof_.sumRgbdRgbCbUs +=
-                    std::chrono::duration<double, std::micro>(Clock::now() - t0).count();
-            });
+        this->AttachDepthRgbCallback(*rec);
       }
     }
     if (rec->gpuRays)
@@ -1559,9 +1531,9 @@ size_t RemoteOgre2Server::HandleSensorBatchDirect(
     }
   }
 
-  // Direct zero-copy binary serialization straight from persistent SensorRecord
-  // buffers directly into Zenoh SHM via DirectReplySink::SendDirect (matching
-  // RemoteProtocol.hh bit-for-bit, zero intermediate 3 MB heap alloc/copy!).
+  // Direct binary serialization (tiny ~200 B ExternalBufferDescriptor replies
+  // in zero-copy ring mode, or zero-copy direct-to-Zenoh-SHM in inline mode —
+  // matching RemoteProtocol.hh::EncodeInto bit-for-bit!).
   const auto tEnc0 = this->prof_.enabled ? Clock::now() : Clock::time_point{};
   size_t totalBytes = proto::kMsgHeaderBytes + 8u + 8u + 8u + 4u;
   for (const auto &v : views)
@@ -1570,7 +1542,12 @@ size_t RemoteOgre2Server::HandleSensorBatchDirect(
     totalBytes += 53u + v.rgbBytes + v.depthCount * sizeof(float) +
                   v.intensityCount * sizeof(float) +
                   v.semanticCount * sizeof(uint32_t) +
-                  v.thermalCount * sizeof(uint16_t);
+                  v.thermalCount * sizeof(uint16_t) +
+                  proto::EncodedSize(v.rgbBuf) +
+                  proto::EncodedSize(v.depthBuf) +
+                  proto::EncodedSize(v.intensityBuf) +
+                  proto::EncodedSize(v.thermalBuf) +
+                  proto::EncodedSize(v.semanticBuf);
   }
 
   auto serializeInto = [&](uint8_t *_dst, size_t _cap) -> bool {
@@ -1587,6 +1564,28 @@ size_t RemoteOgre2Server::HandleSensorBatchDirect(
         std::memcpy(p, _src, _bytes);
         p += _bytes;
       }
+    };
+    auto putExtBuf = [&putPod, &putRaw](const proto::ExternalBufferDescriptor &_d) {
+      const uint8_t kindU8 = static_cast<uint8_t>(_d.kind);
+      putPod(kindU8);
+      if (_d.kind == proto::BufferKind::InlineCpu)
+        return;
+      putPod(_d.pool_id);
+      putPod(_d.slot_index);
+      putPod(_d.generation);
+      putPod(_d.frame_seq);
+      putPod(_d.byte_offset);
+      putPod(_d.byte_length);
+      putPod(_d.width);
+      putPod(_d.height);
+      putPod(_d.stride_bytes);
+      putPod(_d.pixel_format);
+      putPod(_d.iosurface_id);
+      putPod(_d.dma_buf_fd);
+      putPod(_d.sync_timeline_val);
+      const uint32_t nameLen = static_cast<uint32_t>(_d.pool_name.size());
+      putPod(nameLen);
+      putRaw(_d.pool_name.data(), _d.pool_name.size());
     };
 
     const uint32_t magic = proto::kProtocolMagic;
@@ -1644,6 +1643,12 @@ size_t RemoteOgre2Server::HandleSensorBatchDirect(
       const uint32_t thermLen = static_cast<uint32_t>(v.thermalCount);
       putPod(thermLen);
       putRaw(v.thermalPtr, v.thermalCount * sizeof(uint16_t));
+
+      putExtBuf(v.rgbBuf);
+      putExtBuf(v.depthBuf);
+      putExtBuf(v.intensityBuf);
+      putExtBuf(v.thermalBuf);
+      putExtBuf(v.semanticBuf);
     }
     return true;
   };
@@ -1664,6 +1669,138 @@ size_t RemoteOgre2Server::HandleSensorBatchDirect(
         std::chrono::duration<double, std::micro>(Clock::now() - tEnc0).count();
   }
   return totalBytes;
+}
+
+bool RemoteOgre2Server::EnsureSensorPool(
+    SensorRecord &_rec, uint64_t _neededSlotBytes)
+{
+  if (this->sensorBufferKind_ == proto::BufferKind::InlineCpu ||
+      _neededSlotBytes == 0)
+  {
+    return false;
+  }
+  if (_rec.bufferWriter.IsOpen() &&
+      _rec.bufferWriter.SlotSizeBytes() >= _neededSlotBytes)
+  {
+    return true;
+  }
+  if (_rec.poolId == 0)
+    _rec.poolId = this->nextSensorPoolId_++;
+  _rec.poolGeneration += 1u;
+
+  const std::string shmName = proto::MakeShmSensorName(
+      this->opts_.session, _rec.poolId, _rec.poolGeneration);
+  if (!_rec.bufferWriter.Create(
+          _rec.poolId, _neededSlotBytes, shmName, _rec.poolGeneration,
+          this->sensorBufferKind_))
+  {
+    return false;
+  }
+  if (this->opts_.verbose)
+  {
+    std::cerr << "[gz_remote_ogre2_server] Sensor buffer pool created: sensor_id="
+              << _rec.spec.sensor_id << " pool_id=" << _rec.poolId
+              << " gen=" << _rec.poolGeneration
+              << " kind=" << static_cast<int>(_rec.bufferWriter.Kind())
+              << " iosurface_id=" << _rec.bufferWriter.IosurfaceId()
+              << " shm='" << _rec.bufferWriter.PoolName()
+              << "' slot_bytes=" << _rec.bufferWriter.SlotSizeBytes()
+              << std::endl;
+  }
+  return true;
+}
+
+void RemoteOgre2Server::AttachDepthRgbCallback(SensorRecord &_rec)
+{
+  if (!_rec.depthCam || _rec.rgbPcConn)
+    return;
+  SensorRecord *raw = &_rec;
+  _rec.rgbPcConn = _rec.depthCam->ConnectNewRgbPointCloud(
+      [this, raw](const float *_scan, unsigned int _w, unsigned int _h,
+                  unsigned int _ch, const std::string & /*_fmt*/) {
+        if (_ch < 4)
+          return;
+        const auto t0 = this->prof_.enabled ? Clock::now() : Clock::time_point{};
+        const size_t n = static_cast<size_t>(_w) * _h;
+        const uint32_t *u32 = reinterpret_cast<const uint32_t *>(_scan);
+
+        if (raw->directRgbDst)
+        {
+          const size_t bpp = raw->directRgbRgba ? 4u : 3u;
+          if (n * bpp <= raw->directRgbCap)
+          {
+            uint8_t *dst = raw->directRgbDst;
+            if (!raw->directRgbRgba)
+            {
+              if (_ch == 4u)
+              {
+                for (size_t i = 0; i < n; ++i)
+                {
+                  const uint32_t bits = u32[i * 4u + 3u];
+                  dst[i * 3u + 0u] = static_cast<uint8_t>((bits >> 24) & 0xFFu);
+                  dst[i * 3u + 1u] = static_cast<uint8_t>((bits >> 16) & 0xFFu);
+                  dst[i * 3u + 2u] = static_cast<uint8_t>((bits >> 8) & 0xFFu);
+                }
+              }
+              else
+              {
+                for (size_t i = 0; i < n; ++i)
+                {
+                  const uint32_t bits = u32[i * _ch + 3u];
+                  dst[i * 3u + 0u] = static_cast<uint8_t>((bits >> 24) & 0xFFu);
+                  dst[i * 3u + 1u] = static_cast<uint8_t>((bits >> 16) & 0xFFu);
+                  dst[i * 3u + 2u] = static_cast<uint8_t>((bits >> 8) & 0xFFu);
+                }
+              }
+            }
+            else
+            {
+              for (size_t i = 0; i < n; ++i)
+              {
+                const uint32_t bits = u32[i * _ch + 3u];
+                dst[i * 4u + 0u] = static_cast<uint8_t>((bits >> 24) & 0xFFu);
+                dst[i * 4u + 1u] = static_cast<uint8_t>((bits >> 16) & 0xFFu);
+                dst[i * 4u + 2u] = static_cast<uint8_t>((bits >> 8) & 0xFFu);
+                dst[i * 4u + 3u] = 255u;
+              }
+            }
+            raw->directWroteRgb = true;
+            raw->gotRgb = true;
+            if (this->prof_.enabled)
+              this->prof_.sumRgbdRgbCbUs +=
+                  std::chrono::duration<double, std::micro>(Clock::now() - t0).count();
+            return;
+          }
+        }
+
+        // Inline fallback
+        raw->rgbBuf.resize(n * 3u);
+        uint8_t *dst = raw->rgbBuf.data();
+        if (_ch == 4u)
+        {
+          for (size_t i = 0; i < n; ++i)
+          {
+            const uint32_t bits = u32[i * 4u + 3u];
+            dst[i * 3u + 0u] = static_cast<uint8_t>((bits >> 24) & 0xFFu);
+            dst[i * 3u + 1u] = static_cast<uint8_t>((bits >> 16) & 0xFFu);
+            dst[i * 3u + 2u] = static_cast<uint8_t>((bits >> 8) & 0xFFu);
+          }
+        }
+        else
+        {
+          for (size_t i = 0; i < n; ++i)
+          {
+            const uint32_t bits = u32[i * _ch + 3u];
+            dst[i * 3u + 0u] = static_cast<uint8_t>((bits >> 24) & 0xFFu);
+            dst[i * 3u + 1u] = static_cast<uint8_t>((bits >> 16) & 0xFFu);
+            dst[i * 3u + 2u] = static_cast<uint8_t>((bits >> 8) & 0xFFu);
+          }
+        }
+        raw->gotRgb = true;
+        if (this->prof_.enabled)
+          this->prof_.sumRgbdRgbCbUs +=
+              std::chrono::duration<double, std::micro>(Clock::now() - t0).count();
+      });
 }
 
 RemoteOgre2Server::RenderedSensorView RemoteOgre2Server::ExecuteSensorRenderZeroCopy(
@@ -1704,16 +1841,44 @@ RemoteOgre2Server::RenderedSensorView RemoteOgre2Server::ExecuteSensorRenderZero
     const auto tc1 = this->prof_.enabled ? Clock::now() : Clock::time_point{};
 
     const size_t bytes = gz::rendering::PixelUtil::MemorySize(dstFmt, w, h);
-    _rec.rgbBuf.resize(bytes);
-    gz::rendering::PixelBuffer pbuf(w, h, dstFmt, _rec.rgbBuf.data(), bytes);
-    if (_rec.cam->CopyTo(pbuf))
+    const uint32_t stride =
+        w * static_cast<uint32_t>(gz::rendering::PixelUtil::BytesPerPixel(dstFmt));
+
+    bool usedExternal = false;
+    if (this->EnsureSensorPool(_rec, bytes))
     {
-      v.pixelFormat = static_cast<uint32_t>(dstFmt);
-      v.outputMask = (dstFmt == gz::rendering::PF_R8G8B8A8)
-                         ? proto::kSensorOutRgba
-                         : proto::kSensorOutRgb;
-      v.rgbPtr = _rec.rgbBuf.data();
-      v.rgbBytes = bytes;
+      uint32_t slot = proto::kSensorRingSlotNone;
+      if (uint8_t *slotBase = _rec.bufferWriter.BeginWrite(slot))
+      {
+        gz::rendering::PixelBuffer pbuf(w, h, dstFmt, slotBase, bytes);
+        const bool copied = _rec.cam->CopyTo(pbuf);
+        const uint64_t seq = _rec.bufferWriter.EndWrite(slot);
+        if (copied && seq > 0)
+        {
+          v.pixelFormat = static_cast<uint32_t>(dstFmt);
+          v.outputMask = (dstFmt == gz::rendering::PF_R8G8B8A8)
+                             ? proto::kSensorOutRgba
+                             : proto::kSensorOutRgb;
+          v.rgbBuf = _rec.bufferWriter.MakeDescriptor(
+              slot, seq, 0u, bytes, w, h, stride, v.pixelFormat);
+          usedExternal = v.rgbBuf.IsExternal();
+        }
+      }
+    }
+
+    if (!usedExternal)
+    {
+      _rec.rgbBuf.resize(bytes);
+      gz::rendering::PixelBuffer pbuf(w, h, dstFmt, _rec.rgbBuf.data(), bytes);
+      if (_rec.cam->CopyTo(pbuf))
+      {
+        v.pixelFormat = static_cast<uint32_t>(dstFmt);
+        v.outputMask = (dstFmt == gz::rendering::PF_R8G8B8A8)
+                           ? proto::kSensorOutRgba
+                           : proto::kSensorOutRgb;
+        v.rgbPtr = _rec.rgbBuf.data();
+        v.rgbBytes = bytes;
+      }
     }
     if (this->prof_.enabled)
     {
@@ -1728,15 +1893,10 @@ RemoteOgre2Server::RenderedSensorView RemoteOgre2Server::ExecuteSensorRenderZero
             _rec.spec.kind == proto::SensorKind::RgbdCamera) &&
            _rec.depthCam)
   {
-    _rec.gotDepth = false;
-    _rec.gotRgb = false;
-    const auto td0 = this->prof_.enabled ? Clock::now() : Clock::time_point{};
-    _rec.depthCam->Render();
-    _rec.depthCam->PostRender();
-    const auto td1 = this->prof_.enabled ? Clock::now() : Clock::time_point{};
-
-    v.width = _rec.depthCam->ImageWidth();
-    v.height = _rec.depthCam->ImageHeight();
+    const uint32_t w = _rec.depthCam->ImageWidth();
+    const uint32_t h = _rec.depthCam->ImageHeight();
+    v.width = w;
+    v.height = h;
 
     const bool wantDepth =
         (outMask == 0) || ((outMask & proto::kSensorOutDepth) != 0);
@@ -1744,37 +1904,112 @@ RemoteOgre2Server::RenderedSensorView RemoteOgre2Server::ExecuteSensorRenderZero
         (_rec.spec.kind == proto::SensorKind::RgbdCamera && outMask == 0) ||
         ((outMask & proto::kSensorOutRgb) != 0);
     const bool wantRgba = (outMask & proto::kSensorOutRgba) != 0;
+    const bool anyRgb = wantRgb || wantRgba;
+    const size_t n = static_cast<size_t>(w) * h;
+    const uint32_t rgbBpp = wantRgba ? 4u : 3u;
+    const uint64_t depthOff = 0u;
+    const uint64_t depthBytes = wantDepth ? (n * sizeof(float)) : 0u;
+    const uint64_t rgbOff =
+        wantDepth ? proto::AlignSensorPlaneOffset(depthBytes) : 0u;
+    const uint64_t rgbBytes = anyRgb ? (n * rgbBpp) : 0u;
+    const uint64_t neededSlotBytes = rgbOff + rgbBytes;
 
-    if (wantDepth && _rec.gotDepth && !_rec.depthBuf.empty())
+    _rec.gotDepth = false;
+    _rec.gotRgb = false;
+    _rec.directWroteDepth = false;
+    _rec.directWroteRgb = false;
+    _rec.directDepthDst = nullptr;
+    _rec.directDepthCap = 0;
+    _rec.directRgbDst = nullptr;
+    _rec.directRgbCap = 0;
+    _rec.directRgbRgba = wantRgba;
+
+    uint32_t slot = proto::kSensorRingSlotNone;
+    uint8_t *slotBase = nullptr;
+    if (neededSlotBytes > 0 && this->EnsureSensorPool(_rec, neededSlotBytes))
     {
-      v.depthPtr = _rec.depthBuf.data();
-      v.depthCount = _rec.depthBuf.size();
-      v.outputMask |= proto::kSensorOutDepth;
-    }
-    if ((wantRgb || wantRgba) && _rec.gotRgb && !_rec.rgbBuf.empty())
-    {
-      if (wantRgba)
+      slotBase = _rec.bufferWriter.BeginWrite(slot);
+      if (slotBase)
       {
-        const size_t n = static_cast<size_t>(v.width) * v.height;
-        _rec.rgbaTmpBuf.resize(n * 4u);
-        for (size_t i = 0; i < n && (i * 3u + 2u) < _rec.rgbBuf.size(); ++i)
+        if (wantDepth)
         {
-          _rec.rgbaTmpBuf[i * 4u + 0] = _rec.rgbBuf[i * 3u + 0];
-          _rec.rgbaTmpBuf[i * 4u + 1] = _rec.rgbBuf[i * 3u + 1];
-          _rec.rgbaTmpBuf[i * 4u + 2] = _rec.rgbBuf[i * 3u + 2];
-          _rec.rgbaTmpBuf[i * 4u + 3] = 255u;
+          _rec.directDepthDst = reinterpret_cast<float *>(slotBase + depthOff);
+          _rec.directDepthCap = n;
         }
-        v.rgbPtr = _rec.rgbaTmpBuf.data();
-        v.rgbBytes = _rec.rgbaTmpBuf.size();
-        v.pixelFormat = static_cast<uint32_t>(gz::rendering::PF_R8G8B8A8);
-        v.outputMask |= proto::kSensorOutRgba;
+        if (anyRgb)
+        {
+          _rec.directRgbDst = slotBase + rgbOff;
+          _rec.directRgbCap = static_cast<size_t>(rgbBytes);
+        }
       }
-      else
+    }
+
+    const auto td0 = this->prof_.enabled ? Clock::now() : Clock::time_point{};
+    _rec.depthCam->Render();
+    _rec.depthCam->PostRender();
+    const auto td1 = this->prof_.enabled ? Clock::now() : Clock::time_point{};
+
+    _rec.directDepthDst = nullptr;
+    _rec.directDepthCap = 0;
+    _rec.directRgbDst = nullptr;
+    _rec.directRgbCap = 0;
+
+    uint64_t seq = 0;
+    if (slotBase)
+      seq = _rec.bufferWriter.EndWrite(slot);
+
+    if (wantDepth && _rec.gotDepth)
+    {
+      if (slotBase && seq > 0 && _rec.directWroteDepth)
       {
-        v.rgbPtr = _rec.rgbBuf.data();
-        v.rgbBytes = _rec.rgbBuf.size();
-        v.pixelFormat = static_cast<uint32_t>(gz::rendering::PF_R8G8B8);
-        v.outputMask |= proto::kSensorOutRgb;
+        v.depthBuf = _rec.bufferWriter.MakeDescriptor(
+            slot, seq, depthOff, depthBytes, w, h,
+            w * static_cast<uint32_t>(sizeof(float)),
+            static_cast<uint32_t>(gz::rendering::PF_FLOAT32_R));
+        v.outputMask |= proto::kSensorOutDepth;
+      }
+      else if (!_rec.depthBuf.empty())
+      {
+        v.depthPtr = _rec.depthBuf.data();
+        v.depthCount = _rec.depthBuf.size();
+        v.outputMask |= proto::kSensorOutDepth;
+      }
+    }
+    if (anyRgb && _rec.gotRgb)
+    {
+      if (slotBase && seq > 0 && _rec.directWroteRgb)
+      {
+        v.pixelFormat = static_cast<uint32_t>(
+            wantRgba ? gz::rendering::PF_R8G8B8A8 : gz::rendering::PF_R8G8B8);
+        v.outputMask |=
+            wantRgba ? proto::kSensorOutRgba : proto::kSensorOutRgb;
+        v.rgbBuf = _rec.bufferWriter.MakeDescriptor(
+            slot, seq, rgbOff, rgbBytes, w, h, w * rgbBpp, v.pixelFormat);
+      }
+      else if (!_rec.rgbBuf.empty())
+      {
+        if (wantRgba)
+        {
+          _rec.rgbaTmpBuf.resize(n * 4u);
+          for (size_t i = 0; i < n && (i * 3u + 2u) < _rec.rgbBuf.size(); ++i)
+          {
+            _rec.rgbaTmpBuf[i * 4u + 0] = _rec.rgbBuf[i * 3u + 0];
+            _rec.rgbaTmpBuf[i * 4u + 1] = _rec.rgbBuf[i * 3u + 1];
+            _rec.rgbaTmpBuf[i * 4u + 2] = _rec.rgbBuf[i * 3u + 2];
+            _rec.rgbaTmpBuf[i * 4u + 3] = 255u;
+          }
+          v.rgbPtr = _rec.rgbaTmpBuf.data();
+          v.rgbBytes = _rec.rgbaTmpBuf.size();
+          v.pixelFormat = static_cast<uint32_t>(gz::rendering::PF_R8G8B8A8);
+          v.outputMask |= proto::kSensorOutRgba;
+        }
+        else
+        {
+          v.rgbPtr = _rec.rgbBuf.data();
+          v.rgbBytes = _rec.rgbBuf.size();
+          v.pixelFormat = static_cast<uint32_t>(gz::rendering::PF_R8G8B8);
+          v.outputMask |= proto::kSensorOutRgb;
+        }
       }
     }
     if (this->prof_.enabled)
@@ -1788,7 +2023,38 @@ RemoteOgre2Server::RenderedSensorView RemoteOgre2Server::ExecuteSensorRenderZero
   }
   else if (_rec.spec.kind == proto::SensorKind::GpuRays && _rec.gpuRays)
   {
+    const uint32_t hc = static_cast<uint32_t>(_rec.gpuRays->RayCount());
+    const uint32_t vc = static_cast<uint32_t>(_rec.gpuRays->VerticalRayCount());
+    const size_t n = static_cast<size_t>(hc) * vc;
+    const uint64_t depthOff = 0u;
+    const uint64_t depthBytes = n * sizeof(float);
+    const uint64_t intenOff = proto::AlignSensorPlaneOffset(depthBytes);
+    const uint64_t intenBytes = n * sizeof(float);
+    const uint64_t neededSlotBytes = intenOff + intenBytes;
+
     _rec.gotRays = false;
+    _rec.directWroteDepth = false;
+    _rec.directWroteIntensity = false;
+    _rec.directDepthDst = nullptr;
+    _rec.directDepthCap = 0;
+    _rec.directIntensityDst = nullptr;
+    _rec.directIntensityCap = 0;
+
+    uint32_t slot = proto::kSensorRingSlotNone;
+    uint8_t *slotBase = nullptr;
+    if (neededSlotBytes > 0 && this->EnsureSensorPool(_rec, neededSlotBytes))
+    {
+      slotBase = _rec.bufferWriter.BeginWrite(slot);
+      if (slotBase)
+      {
+        _rec.directDepthDst = reinterpret_cast<float *>(slotBase + depthOff);
+        _rec.directDepthCap = n;
+        _rec.directIntensityDst =
+            reinterpret_cast<float *>(slotBase + intenOff);
+        _rec.directIntensityCap = n;
+      }
+    }
+
     const auto tl0 = this->prof_.enabled ? Clock::now() : Clock::time_point{};
     _rec.gpuRays->Render();
     _rec.gpuRays->PostRender();
@@ -1799,58 +2065,177 @@ RemoteOgre2Server::RenderedSensorView RemoteOgre2Server::ExecuteSensorRenderZero
           std::chrono::duration<double, std::micro>(Clock::now() - tl0).count();
     }
 
-    v.width = static_cast<uint32_t>(_rec.gpuRays->RayCount());
-    v.height = static_cast<uint32_t>(_rec.gpuRays->VerticalRayCount());
+    _rec.directDepthDst = nullptr;
+    _rec.directDepthCap = 0;
+    _rec.directIntensityDst = nullptr;
+    _rec.directIntensityCap = 0;
 
-    if (_rec.gotRays && !_rec.depthBuf.empty())
+    uint64_t seq = 0;
+    if (slotBase)
+      seq = _rec.bufferWriter.EndWrite(slot);
+
+    v.width = hc;
+    v.height = vc;
+
+    if (_rec.gotRays)
     {
-      v.depthPtr = _rec.depthBuf.data();
-      v.depthCount = _rec.depthBuf.size();
-      v.outputMask |= proto::kSensorOutDepth;
-      if (!_rec.intensityBuf.empty())
+      if (slotBase && seq > 0 && _rec.directWroteDepth)
       {
-        v.intensityPtr = _rec.intensityBuf.data();
-        v.intensityCount = _rec.intensityBuf.size();
-        v.outputMask |= proto::kSensorOutIntensity;
+        const uint32_t rowBytes = hc * static_cast<uint32_t>(sizeof(float));
+        v.depthBuf = _rec.bufferWriter.MakeDescriptor(
+            slot, seq, depthOff, depthBytes, hc, vc, rowBytes,
+            static_cast<uint32_t>(gz::rendering::PF_FLOAT32_R));
+        v.outputMask |= proto::kSensorOutDepth;
+        if (_rec.directWroteIntensity)
+        {
+          v.intensityBuf = _rec.bufferWriter.MakeDescriptor(
+              slot, seq, intenOff, intenBytes, hc, vc, rowBytes,
+              static_cast<uint32_t>(gz::rendering::PF_FLOAT32_R));
+          v.outputMask |= proto::kSensorOutIntensity;
+        }
+      }
+      else if (!_rec.depthBuf.empty())
+      {
+        v.depthPtr = _rec.depthBuf.data();
+        v.depthCount = _rec.depthBuf.size();
+        v.outputMask |= proto::kSensorOutDepth;
+        if (!_rec.intensityBuf.empty())
+        {
+          v.intensityPtr = _rec.intensityBuf.data();
+          v.intensityCount = _rec.intensityBuf.size();
+          v.outputMask |= proto::kSensorOutIntensity;
+        }
       }
     }
   }
   else if (_rec.spec.kind == proto::SensorKind::ThermalCamera &&
            _rec.thermalCam)
   {
+    const uint32_t w = _rec.thermalCam->ImageWidth();
+    const uint32_t h = _rec.thermalCam->ImageHeight();
+    const size_t n = static_cast<size_t>(w) * h;
+    const uint64_t thermalBytes = n * sizeof(uint16_t);
+
     _rec.gotThermal = false;
+    _rec.directWroteThermal = false;
+    _rec.directThermalDst = nullptr;
+    _rec.directThermalCap = 0;
+
+    uint32_t slot = proto::kSensorRingSlotNone;
+    uint8_t *slotBase = nullptr;
+    if (thermalBytes > 0 && this->EnsureSensorPool(_rec, thermalBytes))
+    {
+      slotBase = _rec.bufferWriter.BeginWrite(slot);
+      if (slotBase)
+      {
+        _rec.directThermalDst = reinterpret_cast<uint16_t *>(slotBase);
+        _rec.directThermalCap = n;
+      }
+    }
+
     _rec.thermalCam->Render();
     _rec.thermalCam->PostRender();
 
-    v.width = _rec.thermalCam->ImageWidth();
-    v.height = _rec.thermalCam->ImageHeight();
+    _rec.directThermalDst = nullptr;
+    _rec.directThermalCap = 0;
+
+    uint64_t seq = 0;
+    if (slotBase)
+      seq = _rec.bufferWriter.EndWrite(slot);
+
+    v.width = w;
+    v.height = h;
     v.pixelFormat = static_cast<uint32_t>(gz::rendering::PF_L16);
-    if (_rec.gotThermal && !_rec.thermalBuf.empty())
+    if (_rec.gotThermal)
     {
-      v.thermalPtr = _rec.thermalBuf.data();
-      v.thermalCount = _rec.thermalBuf.size();
-      v.outputMask |= proto::kSensorOutThermal;
+      if (slotBase && seq > 0 && _rec.directWroteThermal)
+      {
+        v.thermalBuf = _rec.bufferWriter.MakeDescriptor(
+            slot, seq, 0u, thermalBytes, w, h,
+            w * static_cast<uint32_t>(sizeof(uint16_t)), v.pixelFormat);
+        v.outputMask |= proto::kSensorOutThermal;
+      }
+      else if (!_rec.thermalBuf.empty())
+      {
+        v.thermalPtr = _rec.thermalBuf.data();
+        v.thermalCount = _rec.thermalBuf.size();
+        v.outputMask |= proto::kSensorOutThermal;
+      }
     }
   }
   else if (_rec.spec.kind == proto::SensorKind::SegmentationCamera &&
            _rec.segCam)
   {
+    const uint32_t w = _rec.segCam->ImageWidth();
+    const uint32_t h = _rec.segCam->ImageHeight();
+    const size_t n = static_cast<size_t>(w) * h;
+    const uint64_t semOff = 0u;
+    const uint64_t semBytes = n * sizeof(uint32_t);
+    const uint64_t rgbOff = proto::AlignSensorPlaneOffset(semBytes);
+    const uint64_t rgbBytes = n * 3u;
+    const uint64_t neededSlotBytes = rgbOff + rgbBytes;
+
     _rec.gotSeg = false;
+    _rec.directWroteSemantic = false;
+    _rec.directWroteRgb = false;
+    _rec.directSemanticDst = nullptr;
+    _rec.directSemanticCap = 0;
+    _rec.directRgbDst = nullptr;
+    _rec.directRgbCap = 0;
+
+    uint32_t slot = proto::kSensorRingSlotNone;
+    uint8_t *slotBase = nullptr;
+    if (neededSlotBytes > 0 && this->EnsureSensorPool(_rec, neededSlotBytes))
+    {
+      slotBase = _rec.bufferWriter.BeginWrite(slot);
+      if (slotBase)
+      {
+        _rec.directSemanticDst =
+            reinterpret_cast<uint32_t *>(slotBase + semOff);
+        _rec.directSemanticCap = n;
+        _rec.directRgbDst = slotBase + rgbOff;
+        _rec.directRgbCap = static_cast<size_t>(rgbBytes);
+      }
+    }
+
     _rec.segCam->Render();
     _rec.segCam->PostRender();
 
-    v.width = _rec.segCam->ImageWidth();
-    v.height = _rec.segCam->ImageHeight();
+    _rec.directSemanticDst = nullptr;
+    _rec.directSemanticCap = 0;
+    _rec.directRgbDst = nullptr;
+    _rec.directRgbCap = 0;
+
+    uint64_t seq = 0;
+    if (slotBase)
+      seq = _rec.bufferWriter.EndWrite(slot);
+
+    v.width = w;
+    v.height = h;
     v.pixelFormat = static_cast<uint32_t>(gz::rendering::PF_R8G8B8);
     if (_rec.gotSeg)
     {
-      if (!_rec.semanticBuf.empty())
+      if (slotBase && seq > 0 && _rec.directWroteSemantic)
+      {
+        v.semanticBuf = _rec.bufferWriter.MakeDescriptor(
+            slot, seq, semOff, semBytes, w, h,
+            w * static_cast<uint32_t>(sizeof(uint32_t)), 0u);
+        v.outputMask |= proto::kSensorOutSemanticId;
+      }
+      else if (!_rec.semanticBuf.empty())
       {
         v.semanticPtr = _rec.semanticBuf.data();
         v.semanticCount = _rec.semanticBuf.size();
         v.outputMask |= proto::kSensorOutSemanticId;
       }
-      if (!_rec.segRgbBuf.empty())
+
+      if (slotBase && seq > 0 && _rec.directWroteRgb)
+      {
+        v.rgbBuf = _rec.bufferWriter.MakeDescriptor(
+            slot, seq, rgbOff, rgbBytes, w, h, w * 3u, v.pixelFormat);
+        v.outputMask |= proto::kSensorOutRgb;
+      }
+      else if (!_rec.segRgbBuf.empty())
       {
         v.rgbPtr = _rec.segRgbBuf.data();
         v.rgbBytes = _rec.segRgbBuf.size();
@@ -1887,6 +2272,11 @@ proto::SensorResultItem RemoteOgre2Server::ExecuteSensorRender(
     res.semantic_id_data.assign(v.semanticPtr, v.semanticPtr + v.semanticCount);
   if (v.thermalPtr && v.thermalCount > 0)
     res.thermal_data.assign(v.thermalPtr, v.thermalPtr + v.thermalCount);
+  res.rgb_buf = v.rgbBuf;
+  res.depth_buf = v.depthBuf;
+  res.intensity_buf = v.intensityBuf;
+  res.thermal_buf = v.thermalBuf;
+  res.semantic_buf = v.semanticBuf;
   return res;
 }
 
@@ -2985,56 +3375,30 @@ void RemoteOgre2Server::UpsertSensor(
                     unsigned int /*_ch*/, const std::string & /*_fmt*/) {
           const auto t0 = this->prof_.enabled ? Clock::now() : Clock::time_point{};
           const size_t n = static_cast<size_t>(_w) * _h;
-          raw->depthBuf.resize(n);
-          std::memcpy(raw->depthBuf.data(), _scan, n * sizeof(float));
+          if (raw->directDepthDst && n <= raw->directDepthCap)
+          {
+            std::memcpy(raw->directDepthDst, _scan, n * sizeof(float));
+            raw->directWroteDepth = true;
+          }
+          else
+          {
+            raw->depthBuf.resize(n);
+            std::memcpy(raw->depthBuf.data(), _scan, n * sizeof(float));
+          }
           raw->gotDepth = true;
           if (this->prof_.enabled)
             this->prof_.sumRgbdDepthCbUs +=
                 std::chrono::duration<double, std::micro>(Clock::now() - t0).count();
         });
 
+    rec->depthCam = cam;
     const bool wantRgb =
         (_s.kind == proto::SensorKind::RgbdCamera) ||
         ((_s.output_mask & (proto::kSensorOutRgb | proto::kSensorOutRgba)) != 0);
     if (wantRgb)
     {
-      rec->rgbPcConn = cam->ConnectNewRgbPointCloud(
-          [this, raw](const float *_scan, unsigned int _w, unsigned int _h,
-                      unsigned int _ch, const std::string & /*_fmt*/) {
-            if (_ch < 4)
-              return;
-            const auto t0 = this->prof_.enabled ? Clock::now() : Clock::time_point{};
-            const size_t n = static_cast<size_t>(_w) * _h;
-            raw->rgbBuf.resize(n * 3u);
-            uint8_t *dst = raw->rgbBuf.data();
-            const uint32_t *u32 = reinterpret_cast<const uint32_t *>(_scan);
-            if (_ch == 4u)
-            {
-              for (size_t i = 0; i < n; ++i)
-              {
-                const uint32_t bits = u32[i * 4u + 3u];
-                dst[i * 3u + 0u] = static_cast<uint8_t>((bits >> 24) & 0xFFu);
-                dst[i * 3u + 1u] = static_cast<uint8_t>((bits >> 16) & 0xFFu);
-                dst[i * 3u + 2u] = static_cast<uint8_t>((bits >> 8) & 0xFFu);
-              }
-            }
-            else
-            {
-              for (size_t i = 0; i < n; ++i)
-              {
-                const uint32_t bits = u32[i * _ch + 3u];
-                dst[i * 3u + 0u] = static_cast<uint8_t>((bits >> 24) & 0xFFu);
-                dst[i * 3u + 1u] = static_cast<uint8_t>((bits >> 16) & 0xFFu);
-                dst[i * 3u + 2u] = static_cast<uint8_t>((bits >> 8) & 0xFFu);
-              }
-            }
-            raw->gotRgb = true;
-            if (this->prof_.enabled)
-              this->prof_.sumRgbdRgbCbUs +=
-                  std::chrono::duration<double, std::micro>(Clock::now() - t0).count();
-          });
+      this->AttachDepthRgbCallback(*rec);
     }
-    rec->depthCam = cam;
   }
   else if (_s.kind == proto::SensorKind::GpuRays)
   {
@@ -3067,12 +3431,28 @@ void RemoteOgre2Server::UpsertSensor(
           if (_ch < 2)
             return;
           const size_t n = static_cast<size_t>(_w) * _h;
-          raw->depthBuf.resize(n);
-          raw->intensityBuf.resize(n);
-          for (size_t i = 0; i < n; ++i)
+          if (raw->directDepthDst && raw->directIntensityDst &&
+              n <= raw->directDepthCap && n <= raw->directIntensityCap)
           {
-            raw->depthBuf[i] = _scan[i * _ch + 0];
-            raw->intensityBuf[i] = _scan[i * _ch + 1];
+            float *dDst = raw->directDepthDst;
+            float *iDst = raw->directIntensityDst;
+            for (size_t i = 0; i < n; ++i)
+            {
+              dDst[i] = _scan[i * _ch + 0];
+              iDst[i] = _scan[i * _ch + 1];
+            }
+            raw->directWroteDepth = true;
+            raw->directWroteIntensity = true;
+          }
+          else
+          {
+            raw->depthBuf.resize(n);
+            raw->intensityBuf.resize(n);
+            for (size_t i = 0; i < n; ++i)
+            {
+              raw->depthBuf[i] = _scan[i * _ch + 0];
+              raw->intensityBuf[i] = _scan[i * _ch + 1];
+            }
           }
           raw->gotRays = true;
         });
@@ -3106,8 +3486,16 @@ void RemoteOgre2Server::UpsertSensor(
         [raw](const uint16_t *_scan, unsigned int _w, unsigned int _h,
               unsigned int /*_depth*/, const std::string & /*_fmt*/) {
           const size_t n = static_cast<size_t>(_w) * _h;
-          raw->thermalBuf.resize(n);
-          std::memcpy(raw->thermalBuf.data(), _scan, n * sizeof(uint16_t));
+          if (raw->directThermalDst && n <= raw->directThermalCap)
+          {
+            std::memcpy(raw->directThermalDst, _scan, n * sizeof(uint16_t));
+            raw->directWroteThermal = true;
+          }
+          else
+          {
+            raw->thermalBuf.resize(n);
+            std::memcpy(raw->thermalBuf.data(), _scan, n * sizeof(uint16_t));
+          }
           raw->gotThermal = true;
         });
     rec->thermalCam = cam;
@@ -3147,15 +3535,45 @@ void RemoteOgre2Server::UpsertSensor(
           if (_ch < 3)
             return;
           const size_t n = static_cast<size_t>(_w) * _h;
-          raw->segRgbBuf.assign(_buf, _buf + n * 3u);
-          raw->semanticBuf.resize(n);
+          if (raw->directRgbDst && n * 3u <= raw->directRgbCap)
+          {
+            if (_ch == 3u)
+            {
+              std::memcpy(raw->directRgbDst, _buf, n * 3u);
+            }
+            else
+            {
+              for (size_t i = 0; i < n; ++i)
+              {
+                raw->directRgbDst[i * 3u + 0u] = _buf[i * _ch + 0u];
+                raw->directRgbDst[i * 3u + 1u] = _buf[i * _ch + 1u];
+                raw->directRgbDst[i * 3u + 2u] = _buf[i * _ch + 2u];
+              }
+            }
+            raw->directWroteRgb = true;
+          }
+          else
+          {
+            raw->segRgbBuf.assign(_buf, _buf + n * 3u);
+          }
+
+          uint32_t *semDst = nullptr;
+          if (raw->directSemanticDst && n <= raw->directSemanticCap)
+          {
+            semDst = raw->directSemanticDst;
+            raw->directWroteSemantic = true;
+          }
+          else
+          {
+            raw->semanticBuf.resize(n);
+            semDst = raw->semanticBuf.data();
+          }
           for (size_t i = 0; i < n; ++i)
           {
             const uint32_t c0 = _buf[i * _ch + 0];
             const uint32_t c1 = _buf[i * _ch + 1];
             const uint32_t c2 = _buf[i * _ch + 2];
-            raw->semanticBuf[i] =
-                isPanoptic ? ((c2 << 16) | (c1 << 8) | c0) : c2;
+            semDst[i] = isPanoptic ? ((c2 << 16) | (c1 << 8) | c0) : c2;
           }
           raw->gotSeg = true;
         });

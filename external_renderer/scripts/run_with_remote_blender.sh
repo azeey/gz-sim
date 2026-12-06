@@ -150,7 +150,7 @@ while [[ $# -gt 0 ]]; do
       INCLUDE_SETTINGS_PANEL=0
       shift
       ;;
-    --enable-default-viewport|--default-viewport|--verbose)
+    --enable-default-viewport|--default-viewport|--show-blender|--verbose)
       BLENDER_EXTRA_ARGS+=("$1")
       shift
       ;;

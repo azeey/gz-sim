@@ -42,6 +42,11 @@ import bpy
 import numpy as np
 from mathutils import Euler, Matrix, Quaternion, Vector
 
+try:
+    import gpu as _bl_gpu
+except Exception:
+    _bl_gpu = None
+
 from bridge_v2 import (
     RPC_ASSET_BLOB,
     RPC_HANDSHAKE,
@@ -355,6 +360,35 @@ def _guess_asset_kind(path: str) -> int:
     if ext == ".ies":
         return ASSET_IES_PROFILE
     return ASSET_UNKNOWN
+
+
+VP_STAGE_INTERACTIVE = 0
+VP_STAGE_SETTLED = 1
+VP_STAGE_PHOTOREAL = 2
+VP_STAGE_DONE = 3
+
+_MAX_RENDER_DIM = 1920
+
+
+def _pose_changed(a: Pose3d, b: Pose3d, eps: float = 1e-6) -> bool:
+    if (
+        abs(a.px - b.px) > eps
+        or abs(a.py - b.py) > eps
+        or abs(a.pz - b.pz) > eps
+    ):
+        return True
+    dot = a.qx * b.qx + a.qy * b.qy + a.qz * b.qz + a.qw * b.qw
+    return abs(dot) < (1.0 - eps)
+
+
+def _vec3_changed(
+    a: tuple[float, float, float], b: tuple[float, float, float], eps: float = 1e-6
+) -> bool:
+    return (
+        abs(a[0] - b[0]) > eps
+        or abs(a[1] - b[1]) > eps
+        or abs(a[2] - b[2]) > eps
+    )
 
 
 def _set_smooth(mesh, smooth: bool = True) -> None:
@@ -859,6 +893,10 @@ class _ViewportState:
     active: bool = True
     dirty: bool = True
     frame_count: int = 0
+    stage: int = VP_STAGE_INTERACTIVE
+    last_change_time: float = field(default_factory=time.monotonic)
+    last_render_ms: float = 0.0
+    last_sample_count: int = 0
 
 
 @dataclass
@@ -911,6 +949,7 @@ class BlenderV2Server:
         client_timeout_sec: float = 30.0,
         sensor_samples: int = 4,
         save_blend_path: Optional[str] = None,
+        show_blender: bool = False,
         verbose: bool = False,
     ) -> None:
         self.session = session
@@ -918,6 +957,7 @@ class BlenderV2Server:
         self.default_width = max(16, int(width))
         self.default_height = max(16, int(height))
         self.verbose = bool(verbose)
+        self.show_blender = bool(show_blender) and (not bpy.app.background)
         self.sensor_samples = max(1, int(sensor_samples))
         self.client_timeout_sec = float(client_timeout_sec)
         self.screenshot_path = screenshot_path
@@ -927,6 +967,21 @@ class BlenderV2Server:
         self.should_exit = False
         self._screenshot_saved = False
         self._total_viewport_frames = 0
+
+        # Interactive viewport preview & --show-blender UI state
+        self.auto_sync_blender = True
+        self.mirror_viewport_shading = self.show_blender
+        self.include_viewport_overlays = False
+        self.use_blender_viewport_camera = False
+        self.last_render_ms = 0.0
+        self.last_sample_count = 0
+        self.settle_delay_s = 0.22
+        self._blender_interaction_until = 0.0
+        self._debug_viewport_initialized = False
+        self._offscreen = None
+        self._offscreen_size: tuple[int, int] = (0, 0)
+        self._last_gc_check = time.monotonic()
+        self._next_vp_tick = time.monotonic()
 
         # Resolve CLI quality tier & features
         q_lower = (quality or "").strip().lower()
@@ -993,7 +1048,7 @@ class BlenderV2Server:
         )
 
         if target_fps is None:
-            self.target_fps = 15.0 if init_tier in (TIER_HIGH, TIER_ULTRA) else 30.0
+            self.target_fps = 30.0
         else:
             self.target_fps = max(0.0, float(target_fps))
 
@@ -1548,66 +1603,165 @@ class BlenderV2Server:
         self._world_dirty = False
 
     # ------------------------------------------------------------------
-    # Main Loop (Strict Sensor Priority Over Viewport Frames)
+    # --show-blender Live 3D Viewport Helpers (Gazebo Sync UI parity)
     # ------------------------------------------------------------------
 
+    def _find_view3d_context(self):
+        """Return (window, area, region, space) for the primary 3D Viewport, or None."""
+        wm = getattr(bpy.context, "window_manager", None)
+        if wm is None:
+            return None
+        best = None
+        best_area_px = -1
+        for win in wm.windows:
+            scr = getattr(win, "screen", None)
+            if scr is None:
+                continue
+            for area in scr.areas:
+                if area.type != "VIEW_3D":
+                    continue
+                space = area.spaces.active
+                region = next((r for r in area.regions if r.type == "WINDOW"), None)
+                if space is None or region is None:
+                    continue
+                px = area.width * area.height
+                if px > best_area_px:
+                    best_area_px = px
+                    best = (win, area, region, space)
+        return best
+
+    def active_viewport_shading_mode(self) -> str:
+        if not self.mirror_viewport_shading:
+            return "RENDERED"
+        vp_ctx = self._find_view3d_context()
+        if vp_ctx is None:
+            return "RENDERED"
+        return vp_ctx[3].shading.type
+
+    def trigger_rerender_now(self) -> None:
+        self._blender_interaction_until = 0.0
+        self._mark_all_viewports_dirty()
+
+    def note_blender_ui_interaction(self, active: bool) -> None:
+        now = time.monotonic()
+        if active:
+            self._blender_interaction_until = now + 0.5
+        else:
+            self._blender_interaction_until = 0.0
+            self._mark_all_viewports_dirty()
+
+    def _sync_debug_viewport(self) -> None:
+        if not self.show_blender or self._debug_viewport_initialized:
+            return
+        vp_ctx = self._find_view3d_context()
+        if vp_ctx is not None:
+            space = vp_ctx[3]
+            if space and space.region_3d:
+                space.region_3d.view_perspective = "CAMERA"
+                if space.shading.type == "SOLID":
+                    space.shading.type = "RENDERED"
+                self._debug_viewport_initialized = True
+
+    # ------------------------------------------------------------------
+    # Main Loop (Strict Sensor Priority + Adaptive Viewport Refinement)
+    # ------------------------------------------------------------------
+
+    def step(self) -> bool:
+        """Run one non-blocking poll + adaptive render tick. Returns True if work ran."""
+        if self.should_exit:
+            return False
+
+        if self.show_blender:
+            self._sync_debug_viewport()
+
+        # 1. Client disconnects & idle client GC
+        self._drain_disconnects()
+        now = time.monotonic()
+        if self.client_timeout_sec > 0.0 and (now - self._last_gc_check) >= 0.5:
+            self._gc_timed_out_clients()
+            self._last_gc_check = now
+
+        # 2. Apply pending scene deltas before any sensor render or RPC
+        self._drain_deltas()
+
+        # 3. STRICT PRIORITY: drain all pending SensorBatch RPCs before control/viewports
+        if self.bridge.has_sensor_batch():
+            self._process_sensor_batches()
+            if self.target_fps > 0.0:
+                after_s = time.monotonic()
+                if self._next_vp_tick < after_s:
+                    self._next_vp_tick = after_s
+            return True
+
+        # 4. Process control/query RPCs (Handshake, ViewportConfig, RayPick, SceneMeta, Snapshot, AssetBlob, RendererSettings)
+        self._process_control_rpcs()
+
+        # Preempt immediately if a sensor batch arrived during control RPCs
+        if self.bridge.has_sensor_batch():
+            return True
+
+        # Pause blocking renders while user is actively dragging inside Blender's UI
+        if self.show_blender and time.monotonic() < self._blender_interaction_until:
+            return False
+
+        # 5. Render active GUI viewports only when dirty or refining (0% GPU in STAGE_DONE!)
+        rendered = False
+        t_now = time.monotonic()
+        frame_interval = (1.0 / self.target_fps) if self.target_fps > 0.0 else 0.0
+        if frame_interval == 0.0 or t_now >= self._next_vp_tick:
+            rendered = self._render_due_viewports()
+            if self.max_frames > 0 and self._total_viewport_frames >= self.max_frames:
+                self.should_exit = True
+                return rendered
+            if rendered and frame_interval > 0.0:
+                self._next_vp_tick += frame_interval
+                after_vp = time.monotonic()
+                if self._next_vp_tick < after_vp:
+                    self._next_vp_tick = after_vp
+        return rendered
+
     def run(self) -> int:
-        last_gc_check = time.monotonic()
-        next_vp_tick = time.monotonic()
+        self._last_gc_check = time.monotonic()
+        self._next_vp_tick = time.monotonic()
 
         while not self.should_exit:
-            # 1. Client disconnects & idle client GC
-            self._drain_disconnects()
+            did_work = self.step()
+            if self.should_exit:
+                break
+            if did_work and self.bridge.has_sensor_batch():
+                continue
+
+            # Compute exact sleep timeout: 0% GPU/CPU sleep when all viewports are STAGE_DONE,
+            # or wake promptly for next interactive tick / settle refinement deadline!
+            wait_ms = 50
             now = time.monotonic()
-            if self.client_timeout_sec > 0.0 and (now - last_gc_check) >= 0.5:
-                self._gc_timed_out_clients()
-                last_gc_check = now
+            for vp in self.viewports.values():
+                if not vp.active or not vp.shm_name or vp.stage == VP_STAGE_DONE:
+                    continue
+                if vp.stage == VP_STAGE_INTERACTIVE:
+                    if vp.dirty or vp.frame_count == 0:
+                        rem = max(0.0, self._next_vp_tick - now) * 1000.0
+                        wait_ms = min(wait_ms, max(1, int(rem)))
+                    else:
+                        rem_settle = max(0.0, (vp.last_change_time + self.settle_delay_s) - now) * 1000.0
+                        wait_ms = min(wait_ms, max(1, int(rem_settle)))
+                else:
+                    # STAGE_SETTLED or STAGE_PHOTOREAL ready now
+                    wait_ms = 1
+                    break
 
-            # 2. Apply pending scene deltas before any sensor render or RPC
-            self._drain_deltas()
-
-            # 3. STRICT PRIORITY: drain all pending SensorBatch RPCs before control/viewports
-            if self.bridge.has_sensor_batch():
-                self._process_sensor_batches()
-                if self.target_fps > 0.0:
-                    after_s = time.monotonic()
-                    if next_vp_tick < after_s:
-                        next_vp_tick = after_s
-                continue
-
-            # 4. Process control/query RPCs (Handshake, ViewportConfig, RayPick, SceneMeta, Snapshot, AssetBlob, RendererSettings)
-            self._process_control_rpcs()
-
-            # Preempt immediately if a sensor batch arrived during control RPCs
-            if self.bridge.has_sensor_batch():
-                continue
-
-            # 5. Render active GUI viewports if due
-            has_active_vp = any(vp.active and vp.shm_name for vp in self.viewports.values())
-            if has_active_vp:
-                t_now = time.monotonic()
-                frame_interval = (1.0 / self.target_fps) if self.target_fps > 0.0 else 0.0
-                if frame_interval == 0.0 or t_now >= next_vp_tick:
-                    self._render_due_viewports()
-                    if self.max_frames > 0 and self._total_viewport_frames >= self.max_frames:
-                        break
-                    if frame_interval > 0.0:
-                        next_vp_tick += frame_interval
-                        after_vp = time.monotonic()
-                        if next_vp_tick < after_vp:
-                            next_vp_tick = after_vp
-
-            # 6. Sleep cleanly on C++ condvar (releases GIL) until work arrives or next deadline
-            if not self.should_exit:
-                if has_active_vp and self.target_fps > 0.0:
-                    rem_ms = int(max(1.0, (next_vp_tick - time.monotonic()) * 1000.0))
-                    self.bridge.wait_events(min(rem_ms, 50))
-                elif not has_active_vp:
-                    self.bridge.wait_events(50)
+            self.bridge.wait_events(wait_ms)
 
         return 0
 
     def close(self) -> None:
+        if self._offscreen is not None:
+            try:
+                self._offscreen.free()
+            except Exception:
+                pass
+            self._offscreen = None
+            self._offscreen_size = (0, 0)
         if self.save_blend_path:
             try:
                 bpy.ops.wm.save_as_mainfile(filepath=self.save_blend_path, copy=True)
@@ -2384,8 +2538,11 @@ class BlenderV2Server:
         if is_world and batch.seq > self.world_latest_seq:
             self.world_latest_seq = batch.seq
 
+        any_visual_change = False
+
         if batch.clear_namespace and not is_demoted:
             self._clear_namespace(ns_prefix)
+            any_visual_change = True
             if is_world:
                 self.world_epoch += 1
                 self.world_latest_seq = batch.seq
@@ -2399,13 +2556,18 @@ class BlenderV2Server:
             if is_world:
                 self._world_scene_config = batch.scene_config
             self._world_dirty = True
+            any_visual_change = True
 
         # 1. Destroys first
+        if batch.destroy_dynamic_geoms:
+            any_visual_change = True
         for gid in batch.destroy_dynamic_geoms:
             self._destroy_dynamic_geom(ns, gid)
         for sid in batch.destroy_sensors:
             self._destroy_sensor(ns, sid)
         if not is_demoted:
+            if batch.destroy_lights or batch.destroy_nodes or batch.destroy_materials:
+                any_visual_change = True
             for lid in batch.destroy_lights:
                 self._destroy_light(ns, lid)
             for nid in batch.destroy_nodes:
@@ -2414,6 +2576,8 @@ class BlenderV2Server:
                 self._destroy_material(ns, mid)
 
         # 2. Materials
+        if batch.materials:
+            any_visual_change = True
         for mat in batch.materials:
             self._upsert_material(ns, mat, asset_roots)
 
@@ -2424,6 +2588,8 @@ class BlenderV2Server:
                 continue
             self._upsert_node(ns, node, asset_roots)
             upserted_nodes.append(node)
+        if upserted_nodes:
+            any_visual_change = True
         for node in upserted_nodes:
             rec = ns.nodes.get(node.node_id)
             if rec is None:
@@ -2433,12 +2599,14 @@ class BlenderV2Server:
             if node.node_id in ns.nodes:
                 self._sync_node_and_descendant_visibility(ns, node.node_id)
 
-        # 4. Transforms
+        # 4. Transforms (suppress no-op updates so static scenes reach STAGE_DONE!)
         for tf in batch.transforms:
-            self._apply_transform(ns, tf)
+            if self._apply_transform(ns, tf):
+                any_visual_change = True
 
         # 5. Lights
-        if not is_demoted:
+        if not is_demoted and batch.lights:
+            any_visual_change = True
             for light in batch.lights:
                 self._upsert_light(ns, light)
 
@@ -2449,17 +2617,22 @@ class BlenderV2Server:
             self._upsert_sensor(ns, batch.client_id, sensor)
 
         # 7. Dynamic overlay geometries
+        if batch.dynamic_geoms:
+            any_visual_change = True
         for dg in batch.dynamic_geoms:
             self._upsert_dynamic_geom(ns, dg)
 
         # 8. Visual flag overrides
+        if batch.visual_flags:
+            any_visual_change = True
         for vf in batch.visual_flags:
             self._apply_visual_flags(ns, vf)
 
         if batch.nodes or batch.lights or batch.dynamic_geoms:
             self._has_scene_data = True
-        self._scene_dirty = True
-        self._mark_all_viewports_dirty()
+        if any_visual_change:
+            self._scene_dirty = True
+            self._mark_all_viewports_dirty()
 
     # ------------------------------------------------------------------
     # Assets, Materials, Nodes, Lights, Sensors, Overlays
@@ -3199,13 +3372,22 @@ class BlenderV2Server:
                 pass
         rec.override_materials.clear()
 
-    def _apply_transform(self, ns: _NamespaceState, tf: TransformUpdate) -> None:
+    def _apply_transform(self, ns: _NamespaceState, tf: TransformUpdate) -> bool:
+        """Apply a TransformUpdate; returns True only if pose, scale, or parent changed."""
         rec = ns.nodes.get(tf.node_id)
         if rec is not None:
-            rec.spec.local_pose = tf.local_pose
-            rec.spec.local_scale = tf.local_scale
+            parent_changed = tf.reparent and (rec.spec.parent_id != tf.parent_id)
+            changed = (
+                parent_changed
+                or _pose_changed(rec.spec.local_pose, tf.local_pose)
+                or _vec3_changed(rec.spec.local_scale, tf.local_scale)
+            )
             rec.linear_velocity = tf.linear_velocity
             rec.angular_velocity = tf.angular_velocity
+            if not changed:
+                return False
+            rec.spec.local_pose = tf.local_pose
+            rec.spec.local_scale = tf.local_scale
             if tf.reparent:
                 rec.spec.parent_id = tf.parent_id
             self._attach_node_parent_and_pose(
@@ -3213,29 +3395,44 @@ class BlenderV2Server:
             )
             if tf.reparent:
                 self._sync_node_and_descendant_visibility(ns, tf.node_id)
-            return
+            return True
 
         lrec = ns.lights.get(tf.node_id)
         if lrec is not None:
+            parent_changed = tf.reparent and (lrec.spec.parent_id != tf.parent_id)
+            changed = parent_changed or _pose_changed(lrec.spec.local_pose, tf.local_pose)
+            if not changed:
+                return False
             lrec.spec.local_pose = tf.local_pose
             if tf.reparent:
                 lrec.spec.parent_id = tf.parent_id
             self._apply_light_pose(ns, lrec)
-            return
+            return True
 
         srec = ns.sensors.get(tf.node_id)
         if srec is not None:
+            parent_changed = tf.reparent and (srec.spec.parent_id != tf.parent_id)
+            changed = parent_changed or _pose_changed(srec.spec.local_pose, tf.local_pose)
+            if not changed:
+                return False
             srec.spec.local_pose = tf.local_pose
             if tf.reparent:
                 srec.spec.parent_id = tf.parent_id
             self._apply_sensor_pose(ns, srec)
-            return
+            # Also sync any matching viewport that shares this sensor's camera!
+            for vp in self.viewports.values():
+                if vp.namespace_prefix == ns.prefix and vp.camera_id == tf.node_id:
+                    vp.config.camera_pose = tf.local_pose
+                    self._mark_viewport_dirty(vp)
+            return False  # Only the moved viewport needs rerendering, not unrelated viewports
 
         for vp in self.viewports.values():
             if vp.namespace_prefix == ns.prefix and vp.camera_id == tf.node_id and vp.cam_obj is not None:
-                vp.config.camera_pose = tf.local_pose
-                vp.cam_obj.matrix_world = _pose_to_mat(tf.local_pose) @ _M_GZ_TO_BL_CAM
-                vp.dirty = True
+                if _pose_changed(vp.config.camera_pose, tf.local_pose):
+                    vp.config.camera_pose = tf.local_pose
+                    vp.cam_obj.matrix_world = _pose_to_mat(tf.local_pose) @ _M_GZ_TO_BL_CAM
+                    self._mark_viewport_dirty(vp)
+        return False
 
     def _apply_light_pose(self, ns: _NamespaceState, lrec: _LightRecord) -> None:
         lobj = lrec.bl_obj
@@ -3372,16 +3569,25 @@ class BlenderV2Server:
             )
             self._apply_sensor_pose(ns, existing)
             self._update_depth_pinhole_slopes(existing)
-            # Keep matching viewport camera synced if shared
+            # Keep matching viewport camera synced if shared (only mark dirty on actual change)
             vp = self.viewports.get((client_id, spec.sensor_id))
             if vp is not None:
+                vp_changed = (
+                    _pose_changed(vp.config.camera_pose, spec.local_pose)
+                    or abs(vp.config.hfov - spec.hfov) > 1e-5
+                    or abs(vp.config.near_clip - spec.near_clip) > 1e-5
+                    or abs(vp.config.far_clip - spec.far_clip) > 1e-4
+                    or vp.config.visibility_mask != spec.visibility_mask
+                    or vp.config.is_orthographic != spec.is_orthographic
+                )
                 vp.config.camera_pose = spec.local_pose
                 vp.config.hfov = spec.hfov
                 vp.config.near_clip = spec.near_clip
                 vp.config.far_clip = spec.far_clip
                 vp.config.visibility_mask = spec.visibility_mask
                 vp.config.is_orthographic = spec.is_orthographic
-                vp.dirty = True
+                if vp_changed:
+                    self._mark_viewport_dirty(vp)
             return
 
         self._destroy_sensor(ns, spec.sensor_id)
@@ -3686,9 +3892,17 @@ class BlenderV2Server:
     # Viewport Configuration & Tier 1 SHM Producer
     # ------------------------------------------------------------------
 
+    def _mark_viewport_dirty(self, vp: _ViewportState) -> None:
+        vp.dirty = True
+        vp.stage = VP_STAGE_INTERACTIVE
+        vp.last_change_time = time.monotonic()
+
     def _mark_all_viewports_dirty(self) -> None:
+        now = time.monotonic()
         for vp in self.viewports.values():
             vp.dirty = True
+            vp.stage = VP_STAGE_INTERACTIVE
+            vp.last_change_time = now
 
     def _ensure_default_viewport(
         self,
@@ -3720,6 +3934,7 @@ class BlenderV2Server:
         rep = ViewportConfigReply(ok=0, camera_id=req.camera_id)
         key = (req.client_id, req.camera_id)
         vp = self.viewports.get(key)
+        is_new = vp is None
 
         if vp is None:
             cs = self.clients.get(req.client_id)
@@ -3750,6 +3965,10 @@ class BlenderV2Server:
             )
             self.viewports[key] = vp
 
+        prev_gen = vp.generation
+        prev_w, prev_h = vp.width, vp.height
+        prev_cfg = vp.config
+
         res = self.bridge.viewport_configure(
             req.client_id, req.camera_id, req.width, req.height, req.pixel_format
         )
@@ -3765,16 +3984,35 @@ class BlenderV2Server:
         vp.shm_name = shm_name
         vp.config = req
         vp.active = bool(req.active)
-        vp.dirty = True
+
+        changed = (
+            is_new
+            or gen != prev_gen
+            or out_w != prev_w
+            or out_h != prev_h
+            or _pose_changed(prev_cfg.camera_pose, req.camera_pose)
+            or abs(prev_cfg.hfov - req.hfov) > 1e-5
+            or abs(prev_cfg.near_clip - req.near_clip) > 1e-5
+            or abs(prev_cfg.far_clip - req.far_clip) > 1e-4
+            or prev_cfg.visibility_mask != req.visibility_mask
+            or prev_cfg.is_orthographic != req.is_orthographic
+        )
 
         self._configure_blender_camera(
             vp.cam_obj.data, req.hfov, req.near_clip, req.far_clip, req.is_orthographic
         )
         vp.cam_obj.matrix_world = _pose_to_mat(req.camera_pose) @ _M_GZ_TO_BL_CAM
 
-        # Render an immediate frame so consumer has a ready slot as soon as ViewportConfigReply returns!
-        if vp.active:
-            self._render_viewport(vp)
+        if changed:
+            self._mark_viewport_dirty(vp)
+
+        # Render a fast interactive first frame on new/resized SHM generation so the
+        # consumer has a ready slot immediately (~35-55 ms instead of blocking for 1s!),
+        # then let the main loop refine progressively to STAGE_SETTLED.
+        if vp.active and (is_new or gen != prev_gen or vp.frame_count == 0):
+            if self._render_viewport(vp, VP_STAGE_INTERACTIVE):
+                vp.stage = VP_STAGE_INTERACTIVE
+                vp.last_change_time = time.monotonic()
 
         rep.ok = 1
         rep.camera_id = vp.camera_id
@@ -3795,24 +4033,84 @@ class BlenderV2Server:
         self._touch_client(req.client_id)
         return encode_viewport_config_reply(self._configure_viewport(req))
 
-    def _render_due_viewports(self) -> None:
+    def _render_due_viewports(self) -> bool:
+        rendered_any = False
+        now = time.monotonic()
         for vp in list(self.viewports.values()):
             if not vp.active or not vp.shm_name or vp.cam_obj is None:
                 continue
             if self.bridge.has_sensor_batch():
                 break
-            if self._render_viewport(vp):
-                self._total_viewport_frames += 1
-                if self._has_scene_data:
-                    self._frames_with_scene += 1
-                if (
-                    self.screenshot_path
-                    and not self._screenshot_saved
-                    and self._has_scene_data
-                    and self._frames_with_scene >= self.screenshot_after_frames
-                ):
-                    self._save_current_render_png(self.screenshot_path)
-                    self._screenshot_saved = True
+
+            if vp.stage == VP_STAGE_DONE:
+                continue
+
+            stage_to_render: Optional[int] = None
+            if vp.stage == VP_STAGE_INTERACTIVE:
+                if vp.dirty or vp.frame_count == 0:
+                    stage_to_render = VP_STAGE_INTERACTIVE
+                elif (now - vp.last_change_time) >= self.settle_delay_s:
+                    vp.stage = VP_STAGE_SETTLED
+                    stage_to_render = VP_STAGE_SETTLED
+                else:
+                    continue
+            elif vp.stage == VP_STAGE_SETTLED:
+                stage_to_render = VP_STAGE_SETTLED
+            elif vp.stage == VP_STAGE_PHOTOREAL:
+                stage_to_render = VP_STAGE_PHOTOREAL
+
+            if stage_to_render is None:
+                continue
+
+            # In automated screenshot mode, once scene data arrives and either settled
+            # or enough animated frames rendered, jump straight to full quality for capture.
+            if (
+                self.screenshot_path
+                and not self._screenshot_saved
+                and self._has_scene_data
+                and stage_to_render == VP_STAGE_INTERACTIVE
+                and self._frames_with_scene >= max(1, self.screenshot_after_frames - 1)
+            ):
+                stage_to_render = (
+                    VP_STAGE_PHOTOREAL
+                    if self._settings.tier == TIER_ULTRA
+                    else VP_STAGE_SETTLED
+                )
+                vp.stage = stage_to_render
+
+            full_done = self._render_viewport(vp, stage_to_render)
+            if not full_done:
+                continue
+
+            rendered_any = True
+            self._total_viewport_frames += 1
+            if self._has_scene_data:
+                self._frames_with_scene += 1
+
+            # Advance adaptive refinement state machine
+            if stage_to_render == VP_STAGE_INTERACTIVE:
+                if vp.stage != VP_STAGE_DONE:
+                    vp.stage = VP_STAGE_INTERACTIVE
+            elif stage_to_render == VP_STAGE_SETTLED:
+                if self._settings.tier == TIER_ULTRA:
+                    vp.stage = VP_STAGE_PHOTOREAL
+                else:
+                    vp.stage = VP_STAGE_DONE
+            else:
+                vp.stage = VP_STAGE_DONE
+
+            if (
+                self.screenshot_path
+                and not self._screenshot_saved
+                and self._has_scene_data
+                and (
+                    vp.stage == VP_STAGE_DONE
+                    or self._frames_with_scene >= max(3, self.screenshot_after_frames)
+                )
+            ):
+                self._save_current_render_png(self.screenshot_path)
+                self._screenshot_saved = True
+        return rendered_any
 
     def _is_node_depth_check_disabled(
         self, ns: _NamespaceState, rec: _NodeRecord
@@ -3863,7 +4161,180 @@ class BlenderV2Server:
                     xray.append(obj)
         return xray
 
-    def _render_viewport(self, vp: _ViewportState) -> bool:
+    def _render_via_gpu_offscreen(
+        self,
+        scene: bpy.types.Scene,
+        vp: _ViewportState,
+        vp_ctx,
+        rw: int,
+        rh: int,
+        stage: int,
+    ) -> Optional[tuple[np.ndarray, int, bool]]:
+        """Capture Blender's live GPU 3D Viewport via GPUOffScreen.draw_view3d (zero disk I/O).
+        Returns (rgba_top_down, samples, is_final_quality) or None if unavailable.
+        """
+        if _bl_gpu is None or vp_ctx is None:
+            return None
+        _win, _area, region, space = vp_ctx
+        vp_mode = space.shading.type
+        if vp_mode not in ("WIREFRAME", "SOLID", "MATERIAL", "RENDERED"):
+            return None
+        if vp_mode == "RENDERED" and scene.render.engine == "CYCLES":
+            return None
+
+        if self._offscreen is None or self._offscreen_size != (rw, rh):
+            if self._offscreen is not None:
+                try:
+                    self._offscreen.free()
+                except Exception:
+                    pass
+                self._offscreen = None
+            try:
+                self._offscreen = _bl_gpu.types.GPUOffScreen(rw, rh, format="RGBA8")
+                self._offscreen_size = (rw, rh)
+            except Exception:
+                self._offscreen = None
+                self._offscreen_size = (0, 0)
+                return None
+
+        prev_overlays = space.overlay.show_overlays
+        prev_taa = int(scene.eevee.taa_samples)
+        is_workbench = vp_mode in ("WIREFRAME", "SOLID")
+        samples = 1 if is_workbench else (4 if stage == VP_STAGE_INTERACTIVE else 16)
+        is_final = is_workbench or (stage != VP_STAGE_INTERACTIVE)
+        try:
+            space.overlay.show_overlays = self.include_viewport_overlays
+            scene.eevee.taa_samples = samples
+            bpy.context.view_layer.update()
+            depsgraph = bpy.context.evaluated_depsgraph_get()
+            if self.use_blender_viewport_camera and space.region_3d is not None:
+                view_mat = space.region_3d.view_matrix
+                proj_mat = space.region_3d.window_matrix
+            else:
+                view_mat = vp.cam_obj.matrix_world.inverted()
+                proj_mat = vp.cam_obj.calc_matrix_camera(depsgraph, x=rw, y=rh)
+
+            self._offscreen.draw_view3d(
+                scene,
+                bpy.context.view_layer,
+                space,
+                region,
+                view_mat,
+                proj_mat,
+                do_color_management=True,
+            )
+            with self._offscreen.bind():
+                fb = _bl_gpu.state.active_framebuffer_get()
+                px = fb.read_color(0, 0, rw, rh, 4, 0, "UBYTE")
+            px.dimensions = rw * rh * 4
+            arr = np.frombuffer(px, dtype=np.uint8).reshape((rh, rw, 4))[::-1].copy()
+            arr[..., 3] = 255
+            return arr, samples, is_final
+        except Exception:
+            return None
+        finally:
+            try:
+                space.overlay.show_overlays = prev_overlays
+                scene.eevee.taa_samples = prev_taa
+            except Exception:
+                pass
+
+    def _configure_stage_params(
+        self, scene: bpy.types.Scene, vp: _ViewportState, stage: int
+    ) -> tuple[int, int]:
+        """Configure adaptive per-stage resolution % and sample/GI/denoiser settings.
+        Returns (render_pct, sample_count).
+        """
+        st = self._settings
+        gi_on = bool(st.enabled_features & FEATURE_GI)
+        use_cycles = st.tier in (TIER_HIGH, TIER_ULTRA)
+
+        # Cap internal render resolution at 1920px max dim (matching v1) so HiDPI
+        # Retina displays never stall rendering 3200x2000+ raw buffers; C++ bilinear
+        # blit upscales cleanly into the full SHM viewport slot.
+        max_dim = max(vp.width, vp.height)
+        base_pct = (
+            max(25, min(100, int(round(100.0 * _MAX_RENDER_DIM / float(max_dim)))))
+            if max_dim > _MAX_RENDER_DIM
+            else 100
+        )
+
+        if not use_cycles:
+            e = scene.eevee
+            if stage == VP_STAGE_INTERACTIVE:
+                pct = max(25, int(round(base_pct * 0.75)))
+                scene.render.resolution_percentage = pct
+                e.taa_render_samples = 2
+                e.use_raytracing = gi_on and (st.tier != TIER_LOW)
+                e.shadow_resolution_scale = 0.5
+                if hasattr(e, "shadow_ray_count"):
+                    e.shadow_ray_count = 1
+                if hasattr(e, "shadow_step_count"):
+                    e.shadow_step_count = 4
+                e.gi_diffuse_bounces = 1
+                if hasattr(e, "ray_tracing_options") and hasattr(e.ray_tracing_options, "resolution_scale"):
+                    try:
+                        e.ray_tracing_options.resolution_scale = "4"
+                    except Exception:
+                        pass
+                return pct, 2
+            else:
+                scene.render.resolution_percentage = base_pct
+                samples = 4 if st.tier == TIER_LOW else 16
+                e.taa_render_samples = samples
+                e.use_raytracing = gi_on and (st.tier != TIER_LOW)
+                e.shadow_resolution_scale = 0.5 if st.tier == TIER_LOW else 1.0
+                if hasattr(e, "shadow_ray_count"):
+                    e.shadow_ray_count = 1
+                if hasattr(e, "shadow_step_count"):
+                    e.shadow_step_count = 6
+                e.gi_diffuse_bounces = 2
+                if hasattr(e, "ray_tracing_options") and hasattr(e.ray_tracing_options, "resolution_scale"):
+                    try:
+                        e.ray_tracing_options.resolution_scale = "2"
+                    except Exception:
+                        pass
+                return base_pct, samples
+
+        # Cycles Metal GPU progressive refinement
+        c = scene.cycles
+        if stage == VP_STAGE_INTERACTIVE:
+            pct = max(25, int(round(base_pct * 0.50)))
+            scene.render.resolution_percentage = pct
+            c.samples = 2
+            c.use_adaptive_sampling = False
+            c.use_denoising = True
+            # RGB-only OIDN adds only ~6 ms vs +66 ms for RGB_ALBEDO_NORMAL AOVs!
+            c.denoising_input_passes = "RGB"
+            c.max_bounces = 2
+            c.diffuse_bounces = 1
+            c.glossy_bounces = 1
+            c.transmission_bounces = 2
+            return pct, 2
+        elif stage == VP_STAGE_SETTLED:
+            scene.render.resolution_percentage = base_pct
+            c.samples = 16
+            c.use_adaptive_sampling = True
+            c.use_denoising = True
+            c.denoising_input_passes = "RGB_ALBEDO_NORMAL"
+            c.max_bounces = (8 if st.tier == TIER_ULTRA else 4) if gi_on else 2
+            c.diffuse_bounces = (4 if st.tier == TIER_ULTRA else 2) if gi_on else 1
+            c.glossy_bounces = (4 if st.tier == TIER_ULTRA else 2) if gi_on else 1
+            c.transmission_bounces = (8 if st.tier == TIER_ULTRA else 4) if gi_on else 2
+            return base_pct, 16
+        else:
+            scene.render.resolution_percentage = base_pct
+            c.samples = 64
+            c.use_adaptive_sampling = True
+            c.use_denoising = True
+            c.denoising_input_passes = "RGB_ALBEDO_NORMAL"
+            c.max_bounces = 8 if gi_on else 2
+            c.diffuse_bounces = 4 if gi_on else 1
+            c.glossy_bounces = 4 if gi_on else 1
+            c.transmission_bounces = 8 if gi_on else 2
+            return base_pct, 64
+
+    def _render_viewport(self, vp: _ViewportState, stage: int = VP_STAGE_SETTLED) -> bool:
         scene = bpy.context.scene
         if self._engine_dirty:
             self._apply_render_settings(scene)
@@ -3874,7 +4345,6 @@ class BlenderV2Server:
         scene.camera = vp.cam_obj
         r.resolution_x = max(16, vp.width)
         r.resolution_y = max(16, vp.height)
-        r.resolution_percentage = 100
         r.use_compositing = False
         r.film_transparent = False
         r.filter_size = 1.5
@@ -3884,83 +4354,117 @@ class BlenderV2Server:
 
         t0 = time.perf_counter()
         comp_rgba: Optional[np.ndarray] = None
+        sample_count = 1
+        offscreen_final = False
+
         with self._apply_visibility_mask(vp.config.visibility_mask, for_raycast=False):
             xray_objs = self._collect_visible_xray_objects()
-            if not xray_objs:
-                with _suppress_stdout(not self.verbose):
-                    bpy.ops.render.render(write_still=False)
-                    bpy.data.images["Render Result"].save_render(self._tga_path)
-            else:
-                # 2-pass X-ray overlay composite for depth_check_enabled=False
-                # visuals (MouseDrag arrows/boxes, TransformControl gizmos, COM).
-                xray_set = set(xray_objs)
-                saved_other_hide: list[tuple[bpy.types.Object, bool]] = []
-                old_engine = r.engine
-                old_eevee_samples = scene.eevee.taa_render_samples
-                old_eevee_rt = getattr(scene.eevee, "use_raytracing", False)
-                old_film_transp = r.film_transparent
+
+            # Fast GPU 3D Viewport preview path when --show-blender is active (zero disk I/O!)
+            if self.show_blender and self.mirror_viewport_shading and not xray_objs:
+                vp_ctx = self._find_view3d_context()
+                max_dim = max(vp.width, vp.height)
+                if max_dim > _MAX_RENDER_DIM:
+                    s = _MAX_RENDER_DIM / float(max_dim)
+                    off_w = max(16, int(round(vp.width * s)))
+                    off_h = max(16, int(round(vp.height * s)))
+                else:
+                    off_w, off_h = max(16, vp.width), max(16, vp.height)
+                off_res = self._render_via_gpu_offscreen(scene, vp, vp_ctx, off_w, off_h, stage)
+                if off_res is not None:
+                    comp_rgba, sample_count, offscreen_final = off_res
+
+            if comp_rgba is None:
+                _render_pct, sample_count = self._configure_stage_params(scene, vp, stage)
                 try:
-                    # Pass 1: main scene without X-ray overlays
-                    for obj in xray_objs:
-                        obj.hide_render = True
-                    with _suppress_stdout(not self.verbose):
-                        bpy.ops.render.render(write_still=False)
-                        bpy.data.images["Render Result"].save_render(self._tga_path)
+                    if not xray_objs:
+                        with _suppress_stdout(not self.verbose):
+                            bpy.ops.render.render(write_still=False)
+                            bpy.data.images["Render Result"].save_render(self._tga_path)
+                    else:
+                        # 2-pass X-ray overlay composite for depth_check_enabled=False
+                        # visuals (MouseDrag arrows/boxes, TransformControl gizmos, COM).
+                        xray_set = set(xray_objs)
+                        saved_other_hide: list[tuple[bpy.types.Object, bool]] = []
+                        old_engine = r.engine
+                        old_eevee_samples = scene.eevee.taa_render_samples
+                        old_eevee_rt = getattr(scene.eevee, "use_raytracing", False)
+                        old_film_transp = r.film_transparent
+                        try:
+                            # Pass 1: main scene without X-ray overlays
+                            for obj in xray_objs:
+                                obj.hide_render = True
+                            with _suppress_stdout(not self.verbose):
+                                bpy.ops.render.render(write_still=False)
+                                bpy.data.images["Render Result"].save_render(self._tga_path)
 
-                    # Pass 2: fast 1-spp transparent EEVEE pass with ONLY X-ray overlays
-                    for obj in scene.objects:
-                        if obj in xray_set:
-                            continue
-                        if obj.type in ("MESH", "CURVE", "FONT", "SURFACE", "META") and not obj.hide_render:
-                            saved_other_hide.append((obj, False))
-                            obj.hide_render = True
-                    for obj in xray_objs:
-                        obj.hide_render = False
-                    r.engine = "BLENDER_EEVEE"
-                    scene.eevee.taa_render_samples = 1
-                    if hasattr(scene.eevee, "use_raytracing"):
-                        scene.eevee.use_raytracing = False
-                    r.film_transparent = True
-                    with _suppress_stdout(not self.verbose):
-                        bpy.ops.render.render(write_still=False)
-                        bpy.data.images["Render Result"].save_render(self._overlay_tga_path)
+                            # Pass 2: fast 1-spp transparent EEVEE pass with ONLY X-ray overlays
+                            for obj in scene.objects:
+                                if obj in xray_set:
+                                    continue
+                                if obj.type in ("MESH", "CURVE", "FONT", "SURFACE", "META") and not obj.hide_render:
+                                    saved_other_hide.append((obj, False))
+                                    obj.hide_render = True
+                            for obj in xray_objs:
+                                obj.hide_render = False
+                            r.engine = "BLENDER_EEVEE"
+                            scene.eevee.taa_render_samples = 1
+                            if hasattr(scene.eevee, "use_raytracing"):
+                                scene.eevee.use_raytracing = False
+                            r.film_transparent = True
+                            with _suppress_stdout(not self.verbose):
+                                bpy.ops.render.render(write_still=False)
+                                bpy.data.images["Render Result"].save_render(self._overlay_tga_path)
+                        finally:
+                            for obj in xray_objs:
+                                try:
+                                    obj.hide_render = False
+                                except ReferenceError:
+                                    pass
+                            for obj, prev in saved_other_hide:
+                                try:
+                                    obj.hide_render = prev
+                                except ReferenceError:
+                                    pass
+                            r.engine = old_engine
+                            scene.eevee.taa_render_samples = old_eevee_samples
+                            if hasattr(scene.eevee, "use_raytracing"):
+                                scene.eevee.use_raytracing = old_eevee_rt
+                            r.film_transparent = old_film_transp
+
+                        bg_res = self.bridge.read_tga_rgb(self._tga_path, want_rgba=True)
+                        ov_res = self.bridge.read_tga_rgb(self._overlay_tga_path, want_rgba=True)
+                        if bg_res is not None and ov_res is not None:
+                            bw, bh, bg_buf = bg_res
+                            ow, oh, ov_buf = ov_res
+                            if bw == ow and bh == oh and bw > 0 and bh > 0:
+                                bg = np.frombuffer(bg_buf, dtype=np.uint8).reshape((bh, bw, 4))
+                                ov = np.frombuffer(ov_buf, dtype=np.uint8).reshape((oh, ow, 4))
+                                # Blend in linear light space (matching GPU framebuffer alpha blending)
+                                a = ov[..., 3:4].astype(np.float32) * (1.0 / 255.0)
+                                bg_lin = np.power(bg[..., :3].astype(np.float32) * (1.0 / 255.0), 2.2)
+                                ov_lin = np.power(ov[..., :3].astype(np.float32) * (1.0 / 255.0), 2.2)
+                                out_lin = ov_lin * a + bg_lin * (1.0 - a)
+                                out_srgb = np.power(np.clip(out_lin, 0.0, 1.0), 1.0 / 2.2) * 255.0
+                                comp_rgba = np.empty((bh, bw, 4), dtype=np.uint8)
+                                comp_rgba[..., :3] = np.clip(out_srgb + 0.5, 0.0, 255.0).astype(np.uint8)
+                                comp_rgba[..., 3] = 255
                 finally:
-                    for obj in xray_objs:
-                        try:
-                            obj.hide_render = False
-                        except ReferenceError:
-                            pass
-                    for obj, prev in saved_other_hide:
-                        try:
-                            obj.hide_render = prev
-                        except ReferenceError:
-                            pass
-                    r.engine = old_engine
-                    scene.eevee.taa_render_samples = old_eevee_samples
-                    if hasattr(scene.eevee, "use_raytracing"):
-                        scene.eevee.use_raytracing = old_eevee_rt
-                    r.film_transparent = old_film_transp
-
-                bg_res = self.bridge.read_tga_rgb(self._tga_path, want_rgba=True)
-                ov_res = self.bridge.read_tga_rgb(self._overlay_tga_path, want_rgba=True)
-                if bg_res is not None and ov_res is not None:
-                    bw, bh, bg_buf = bg_res
-                    ow, oh, ov_buf = ov_res
-                    if bw == ow and bh == oh and bw > 0 and bh > 0:
-                        bg = np.frombuffer(bg_buf, dtype=np.uint8).reshape((bh, bw, 4))
-                        ov = np.frombuffer(ov_buf, dtype=np.uint8).reshape((oh, ow, 4))
-                        # Blend in linear light space (matching GPU framebuffer alpha blending)
-                        a = ov[..., 3:4].astype(np.float32) * (1.0 / 255.0)
-                        bg_lin = np.power(bg[..., :3].astype(np.float32) * (1.0 / 255.0), 2.2)
-                        ov_lin = np.power(ov[..., :3].astype(np.float32) * (1.0 / 255.0), 2.2)
-                        out_lin = ov_lin * a + bg_lin * (1.0 - a)
-                        out_srgb = np.power(np.clip(out_lin, 0.0, 1.0), 1.0 / 2.2) * 255.0
-                        comp_rgba = np.empty((bh, bw, 4), dtype=np.uint8)
-                        comp_rgba[..., :3] = np.clip(out_srgb + 0.5, 0.0, 255.0).astype(np.uint8)
-                        comp_rgba[..., 3] = 255
+                    # Keep canonical 100% resolution_percentage & UI sample counts
+                    # without touching view_settings/lights (preserves persistent GPU cache!)
+                    r.resolution_percentage = 100
+                    if self.show_blender:
+                        st = self._settings
+                        scene.eevee.taa_render_samples = 4 if st.tier == TIER_LOW else 16
+                        scene.cycles.samples = 64 if st.tier == TIER_ULTRA else 16
+                        scene.cycles.denoising_input_passes = "RGB_ALBEDO_NORMAL"
 
         render_ms = (time.perf_counter() - t0) * 1000.0
         self._last_vp_rgba = comp_rgba
+        vp.last_render_ms = render_ms
+        vp.last_sample_count = sample_count
+        self.last_render_ms = render_ms
+        self.last_sample_count = sample_count
 
         if comp_rgba is not None:
             ok = self.bridge.viewport_publish_rgba(
@@ -3973,6 +4477,8 @@ class BlenderV2Server:
         if ok:
             vp.dirty = False
             vp.frame_count += 1
+            if offscreen_final:
+                vp.stage = VP_STAGE_DONE
         return ok
 
     @staticmethod

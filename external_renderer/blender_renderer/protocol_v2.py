@@ -551,6 +551,33 @@ class SensorBatchTrigger:
     items: list[SensorTriggerItem] = field(default_factory=list)
 
 
+# BufferKind (External Sensor Buffer Ring)
+BUF_KIND_INLINE_CPU = 0
+BUF_KIND_POSIX_SHM_RING = 1
+BUF_KIND_IOSURFACE_RING = 2
+BUF_KIND_DMA_BUF_RING = 3
+BUF_KIND_CUDA_IPC_RING = 4
+
+
+@dataclass(slots=True)
+class ExternalBufferDescriptor:
+    kind: int = BUF_KIND_INLINE_CPU
+    pool_id: int = 0
+    slot_index: int = 0
+    generation: int = 0
+    frame_seq: int = 0
+    byte_offset: int = 0
+    byte_length: int = 0
+    width: int = 0
+    height: int = 0
+    stride_bytes: int = 0
+    pixel_format: int = 0
+    iosurface_id: int = 0
+    dma_buf_fd: int = -1
+    sync_timeline_val: int = 0
+    pool_name: str = ""
+
+
 @dataclass(slots=True)
 class SensorResultItem:
     sensor_id: int = 0
@@ -566,6 +593,11 @@ class SensorResultItem:
     return_index_data: bytes = b""                 # uint8
     semantic_id_data: Optional[np.ndarray] = None  # uint32
     thermal_data: Optional[np.ndarray] = None      # uint16
+    rgb_buf: ExternalBufferDescriptor = field(default_factory=ExternalBufferDescriptor)
+    depth_buf: ExternalBufferDescriptor = field(default_factory=ExternalBufferDescriptor)
+    intensity_buf: ExternalBufferDescriptor = field(default_factory=ExternalBufferDescriptor)
+    thermal_buf: ExternalBufferDescriptor = field(default_factory=ExternalBufferDescriptor)
+    semantic_buf: ExternalBufferDescriptor = field(default_factory=ExternalBufferDescriptor)
 
 
 @dataclass(slots=True)
@@ -1561,6 +1593,26 @@ def decode_sensor_batch_trigger(data: bytes) -> Optional[SensorBatchTrigger]:
         return None
 
 
+def _write_ext_buf(w: ByteWriter, d: ExternalBufferDescriptor) -> None:
+    w.u8(d.kind)
+    if d.kind == BUF_KIND_INLINE_CPU:
+        return
+    w.u32(d.pool_id)
+    w.u32(d.slot_index)
+    w.u32(d.generation)
+    w.u64(d.frame_seq)
+    w.u64(d.byte_offset)
+    w.u64(d.byte_length)
+    w.u32(d.width)
+    w.u32(d.height)
+    w.u32(d.stride_bytes)
+    w.u32(d.pixel_format)
+    w.u32(d.iosurface_id)
+    w.u32(int(d.dma_buf_fd) & 0xFFFFFFFF)
+    w.u64(d.sync_timeline_val)
+    w.string(d.pool_name)
+
+
 def encode_sensor_batch_result(res: SensorBatchResult) -> bytes:
     w = ByteWriter(MSG_SENSOR_BATCH_RESULT)
     w.u64(res.world_epoch)
@@ -1581,6 +1633,11 @@ def encode_sensor_batch_result(res: SensorBatchResult) -> bytes:
         w.blob(item.return_index_data)
         w.pod_array(item.semantic_id_data, "<u4")
         w.pod_array(item.thermal_data, "<u2")
+        _write_ext_buf(w, item.rgb_buf)
+        _write_ext_buf(w, item.depth_buf)
+        _write_ext_buf(w, item.intensity_buf)
+        _write_ext_buf(w, item.thermal_buf)
+        _write_ext_buf(w, item.semantic_buf)
     return w.finish()
 
 

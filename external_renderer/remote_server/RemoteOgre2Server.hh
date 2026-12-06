@@ -48,6 +48,7 @@
 #include <gz/rendering/Visual.hh>
 #include <gz/rendering/remote/RemoteProtocol.hh>
 #include <gz/rendering/remote/RemoteTransport.hh>
+#include <gz/rendering/remote/SensorBufferRing.hh>
 #include <gz/rendering/remote/ShmViewportRing.hh>
 
 namespace gz::ext_render::remote_server
@@ -170,6 +171,31 @@ class RemoteOgre2Server
     bool gotRays = false;
     bool gotThermal = false;
     bool gotSeg = false;
+
+    // Persistent 4-slot external sensor buffer pool (macOS IOSurfaceRing or
+    // universal PosixShmRing) for zero-copy sensor handoff.
+    gz::rendering::remote::SensorBufferPoolWriter bufferWriter;
+    uint32_t poolId = 0;
+    uint32_t poolGeneration = 0;
+
+    // Transient main-thread direct-write destinations active only during
+    // synchronous sensor Render()/PostRender() callbacks.
+    float *directDepthDst = nullptr;
+    size_t directDepthCap = 0;
+    bool directWroteDepth = false;
+    float *directIntensityDst = nullptr;
+    size_t directIntensityCap = 0;
+    bool directWroteIntensity = false;
+    uint8_t *directRgbDst = nullptr;
+    size_t directRgbCap = 0;
+    bool directRgbRgba = false;
+    bool directWroteRgb = false;
+    uint16_t *directThermalDst = nullptr;
+    size_t directThermalCap = 0;
+    bool directWroteThermal = false;
+    uint32_t *directSemanticDst = nullptr;
+    size_t directSemanticCap = 0;
+    bool directWroteSemantic = false;
   };
 
   struct NamespaceState
@@ -416,7 +442,15 @@ class RemoteOgre2Server
     size_t semanticCount = 0;
     const uint16_t *thermalPtr = nullptr;
     size_t thermalCount = 0;
+    gz::rendering::remote::ExternalBufferDescriptor rgbBuf;
+    gz::rendering::remote::ExternalBufferDescriptor depthBuf;
+    gz::rendering::remote::ExternalBufferDescriptor intensityBuf;
+    gz::rendering::remote::ExternalBufferDescriptor thermalBuf;
+    gz::rendering::remote::ExternalBufferDescriptor semanticBuf;
   };
+
+  bool EnsureSensorPool(SensorRecord &_rec, uint64_t _neededSlotBytes);
+  void AttachDepthRgbCallback(SensorRecord &_rec);
 
   RenderedSensorView ExecuteSensorRenderZeroCopy(
       SensorRecord &_rec,
@@ -469,6 +503,9 @@ class RemoteOgre2Server
   bool screenshotSaved_ = false;
   uint64_t totalViewportFrames_ = 0;
   bool shadowsEnabled_ = true;
+  gz::rendering::remote::BufferKind sensorBufferKind_ =
+      gz::rendering::remote::BufferKind::InlineCpu;
+  uint32_t nextSensorPoolId_ = 1;
   SensorProfileStats prof_;
 };
 

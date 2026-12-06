@@ -238,6 +238,10 @@ class WM_OT_gz_external_renderer(bpy.types.Operator):
         global _ACTIVE_SESSION
         if _ACTIVE_SESSION is None or _ACTIVE_SESSION.should_exit:
             self.cancel(context)
+            try:
+                bpy.ops.wm.quit_blender()
+            except Exception:
+                pass
             return {"FINISHED"}
         etype = event.type
         if etype in ("LEFTMOUSE", "MIDDLEMOUSE", "RIGHTMOUSE"):
@@ -315,8 +319,10 @@ def main() -> None:
             client_timeout_sec=args.client_timeout,
             sensor_samples=args.sensor_samples,
             save_blend_path=args.save_blend,
+            show_blender=args.show_blender,
             verbose=args.verbose,
         )
+        _ACTIVE_SESSION = server
 
         def _handle_sig_v2(_signum, _frame):
             server.should_exit = True
@@ -324,10 +330,25 @@ def main() -> None:
         signal.signal(signal.SIGINT, _handle_sig_v2)
         signal.signal(signal.SIGTERM, _handle_sig_v2)
 
-        try:
-            server.run()
-        finally:
-            server.close()
+        if bpy.app.background or not args.show_blender:
+            try:
+                server.run()
+            finally:
+                server.close()
+                _ACTIVE_SESSION = None
+        else:
+            # Interactive --show-blender mode: register Gazebo Sync sidebar panel +
+            # modal timer driving server.step() with live GPU 3D Viewport preview!
+            for cls in _UI_CLASSES:
+                bpy.utils.register_class(cls)
+
+            def _start_modal_v2():
+                if bpy.context.window:
+                    bpy.ops.wm.gz_external_renderer("INVOKE_DEFAULT")
+                    return None
+                return 0.1
+
+            bpy.app.timers.register(_start_modal_v2, first_interval=0.1)
         return
 
     # Wire Protocol v1 (legacy default — 100% backward compatible)

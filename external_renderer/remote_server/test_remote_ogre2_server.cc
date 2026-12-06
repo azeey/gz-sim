@@ -36,9 +36,18 @@
 #include <gz/common/Image.hh>
 #include <gz/math/Quaternion.hh>
 #include <gz/math/Vector3.hh>
+#include <gz/rendering/Camera.hh>
+#include <gz/rendering/DepthCamera.hh>
+#include <gz/rendering/GpuRays.hh>
+#include <gz/rendering/Image.hh>
 #include <gz/rendering/PixelFormat.hh>
+#include <gz/rendering/RenderEngine.hh>
+#include <gz/rendering/RenderingIface.hh>
+#include <gz/rendering/Scene.hh>
 #include <gz/rendering/remote/RemoteProtocol.hh>
 #include <gz/rendering/remote/RemoteTransport.hh>
+#include <gz/rendering/remote/RemoteViewportInterface.hh>
+#include <gz/rendering/remote/SensorBufferRing.hh>
 #include <gz/rendering/remote/ShmViewportRing.hh>
 
 namespace fs = std::filesystem;
@@ -116,6 +125,7 @@ int main(int argc, char **argv)
   std::string endpoint = "tcp/127.0.0.1:17491";
   std::string viewportPngPath;
   std::string cameraPngPath;
+  bool requireExternal = false;
 
   for (int i = 1; i < argc; ++i)
   {
@@ -128,6 +138,8 @@ int main(int argc, char **argv)
       viewportPngPath = argv[++i];
     else if (arg == "--camera-png" && i + 1 < argc)
       cameraPngPath = argv[++i];
+    else if (arg == "--require-external")
+      requireExternal = true;
   }
 
   std::cout << "[test_remote_ogre2_server] Connecting to " << endpoint
@@ -667,17 +679,68 @@ int main(int argc, char **argv)
           "CallSensorBatch failed");
     CHECK(res.results.size() == 5, "Expected 5 sensor results in batch");
 
+    const bool expectExternal =
+        requireExternal ||
+        (authRep.backend_name.find("gz_remote_ogre2_server") != std::string::npos &&
+         proto::PreferredSensorBufferKind() != proto::BufferKind::InlineCpu);
+
+    proto::SensorBufferPoolCache poolCache;
+    size_t extPlaneCount = 0;
+    proto::BufferKind observedExtKind = proto::BufferKind::InlineCpu;
+
+    auto resolveExternal = [&](const proto::ExternalBufferDescriptor &_desc,
+                               proto::RemoteSensorBufferLease &_lease) -> bool {
+      if (!_desc.IsExternal())
+        return false;
+      auto reader = poolCache.GetOrOpen(_desc);
+      if (!reader)
+        return false;
+      proto::SensorBufferView view;
+      if (!reader->AcquireSlot(_desc, view))
+        return false;
+      _lease = proto::RemoteSensorBufferLease(std::move(reader), view);
+      ++extPlaneCount;
+      observedExtKind = _desc.kind;
+      return true;
+    };
+
     // 30: Camera
     const auto &rCam = res.results[0];
-    CHECK(rCam.sensor_id == 30 && rCam.rgb_data.size() == 320u * 240u * 3u,
+    CHECK(rCam.sensor_id == 30, "Camera sensor_id mismatch");
+    proto::RemoteSensorBufferLease camLease;
+    const uint8_t *camRgbPtr = nullptr;
+    size_t camRgbBytes = 0;
+    uint32_t camStride = 320u * 3u;
+    uint32_t camBpp = 3u;
+    if (rCam.rgb_buf.IsExternal())
+    {
+      CHECK(rCam.rgb_data.empty(),
+            "Camera external buffer reply must omit inline rgb_data");
+      CHECK(resolveExternal(rCam.rgb_buf, camLease),
+            "Failed to open/pin Camera external RGB buffer");
+      camRgbPtr = camLease.Data();
+      camRgbBytes = static_cast<size_t>(camLease.ByteLength());
+      camBpp = (camLease.View().pixel_format ==
+                static_cast<uint32_t>(gz::rendering::PF_R8G8B8A8))
+                   ? 4u : 3u;
+      camStride = camLease.View().stride_bytes > 0
+                      ? camLease.View().stride_bytes : (320u * camBpp);
+    }
+    else
+    {
+      CHECK(!expectExternal,
+            "Expected non-inline ExternalBufferDescriptor for Camera RGB");
+      camRgbPtr = rCam.rgb_data.data();
+      camRgbBytes = rCam.rgb_data.size();
+    }
+    CHECK(camRgbPtr != nullptr && camRgbBytes >= static_cast<size_t>(camStride) * 240u,
           "Camera RGB buffer size mismatch");
-    CHECK(HasNonUniformPixels(rCam.rgb_data.data(), 320, 240, 320 * 3, 3),
+    CHECK(HasNonUniformPixels(camRgbPtr, 320, 240, camStride, camBpp),
           "Camera RGB frame looks blank/uniform");
-    if (!cameraPngPath.empty())
+    if (!cameraPngPath.empty() && camBpp == 3u && camStride == 320u * 3u)
     {
       gz::common::Image img;
-      img.SetFromData(rCam.rgb_data.data(), 320, 240,
-                      gz::common::Image::RGB_INT8);
+      img.SetFromData(camRgbPtr, 320, 240, gz::common::Image::RGB_INT8);
       img.SavePNG(cameraPngPath);
       CHECK(fs::exists(cameraPngPath), "Failed to save camera PNG");
       std::cout << "  -> Dumped RGB camera PNG: " << cameraPngPath << std::endl;
@@ -685,45 +748,163 @@ int main(int argc, char **argv)
 
     // 31: RgbdCamera
     const auto &rRgbd = res.results[1];
-    CHECK(rRgbd.sensor_id == 31 && rRgbd.depth_data.size() == 160u * 120u,
+    CHECK(rRgbd.sensor_id == 31, "RgbdCamera sensor_id mismatch");
+    proto::RemoteSensorBufferLease rgbdDepthLease, rgbdRgbLease;
+    const float *rgbdDepthPtr = nullptr;
+    size_t rgbdDepthN = 0;
+    if (rRgbd.depth_buf.IsExternal())
+    {
+      CHECK(rRgbd.depth_data.empty(),
+            "RgbdCamera external buffer reply must omit inline depth_data");
+      CHECK(resolveExternal(rRgbd.depth_buf, rgbdDepthLease),
+            "Failed to open/pin RgbdCamera external depth buffer");
+      rgbdDepthPtr = reinterpret_cast<const float *>(rgbdDepthLease.Data());
+      rgbdDepthN = static_cast<size_t>(rgbdDepthLease.ByteLength() / sizeof(float));
+    }
+    else
+    {
+      CHECK(!expectExternal,
+            "Expected non-inline ExternalBufferDescriptor for RgbdCamera depth");
+      rgbdDepthPtr = rRgbd.depth_data.data();
+      rgbdDepthN = rRgbd.depth_data.size();
+    }
+    CHECK(rgbdDepthPtr != nullptr && rgbdDepthN == 160u * 120u,
           "RgbdCamera depth buffer size mismatch");
-    CHECK(rRgbd.rgb_data.size() == 160u * 120u * 3u,
+
+    const uint8_t *rgbdRgbPtr = nullptr;
+    size_t rgbdRgbBytes = 0;
+    if (rRgbd.rgb_buf.IsExternal())
+    {
+      CHECK(rRgbd.rgb_data.empty(),
+            "RgbdCamera external buffer reply must omit inline rgb_data");
+      CHECK(resolveExternal(rRgbd.rgb_buf, rgbdRgbLease),
+            "Failed to open/pin RgbdCamera external RGB buffer");
+      rgbdRgbPtr = rgbdRgbLease.Data();
+      rgbdRgbBytes = static_cast<size_t>(rgbdRgbLease.ByteLength());
+    }
+    else
+    {
+      CHECK(!expectExternal,
+            "Expected non-inline ExternalBufferDescriptor for RgbdCamera RGB");
+      rgbdRgbPtr = rRgbd.rgb_data.data();
+      rgbdRgbBytes = rRgbd.rgb_data.size();
+    }
+    CHECK(rgbdRgbPtr != nullptr && rgbdRgbBytes >= 160u * 120u * 3u,
           "RgbdCamera RGB buffer size mismatch");
     size_t finiteDepth = 0;
-    for (float d : rRgbd.depth_data)
-      if (std::isfinite(d) && d > 0.2f && d < 20.0f) ++finiteDepth;
+    for (size_t i = 0; i < rgbdDepthN; ++i)
+      if (std::isfinite(rgbdDepthPtr[i]) && rgbdDepthPtr[i] > 0.2f &&
+          rgbdDepthPtr[i] < 20.0f)
+        ++finiteDepth;
     CHECK(finiteDepth > 100, "RgbdCamera expected valid finite depth hits");
 
     // 32: GpuRays
     const auto &rLidar = res.results[2];
-    CHECK(rLidar.sensor_id == 32 && rLidar.depth_data.size() == 64u * 8u,
+    CHECK(rLidar.sensor_id == 32, "GpuRays sensor_id mismatch");
+    proto::RemoteSensorBufferLease lidarDepthLease, lidarIntenLease;
+    const float *lidarDepthPtr = nullptr;
+    size_t lidarDepthN = 0;
+    if (rLidar.depth_buf.IsExternal())
+    {
+      CHECK(rLidar.depth_data.empty(),
+            "GpuRays external buffer reply must omit inline depth_data");
+      CHECK(resolveExternal(rLidar.depth_buf, lidarDepthLease),
+            "Failed to open/pin GpuRays external depth buffer");
+      lidarDepthPtr = reinterpret_cast<const float *>(lidarDepthLease.Data());
+      lidarDepthN = static_cast<size_t>(lidarDepthLease.ByteLength() / sizeof(float));
+      if (rLidar.intensity_buf.IsExternal())
+      {
+        CHECK(rLidar.intensity_data.empty(),
+              "GpuRays external buffer reply must omit inline intensity_data");
+        CHECK(resolveExternal(rLidar.intensity_buf, lidarIntenLease),
+              "Failed to open/pin GpuRays external intensity buffer");
+      }
+    }
+    else
+    {
+      CHECK(!expectExternal,
+            "Expected non-inline ExternalBufferDescriptor for GpuRays depth");
+      lidarDepthPtr = rLidar.depth_data.data();
+      lidarDepthN = rLidar.depth_data.size();
+    }
+    CHECK(lidarDepthPtr != nullptr && lidarDepthN == 64u * 8u,
           "GpuRays range buffer size mismatch");
     size_t finiteRays = 0;
-    for (float d : rLidar.depth_data)
-      if (std::isfinite(d) && d > 0.2f && d < 20.0f) ++finiteRays;
+    for (size_t i = 0; i < lidarDepthN; ++i)
+      if (std::isfinite(lidarDepthPtr[i]) && lidarDepthPtr[i] > 0.2f &&
+          lidarDepthPtr[i] < 20.0f)
+        ++finiteRays;
     CHECK(finiteRays > 10, "GpuRays expected valid finite range hits");
 
     // 33: ThermalCamera
     const auto &rTherm = res.results[3];
-    CHECK(rTherm.sensor_id == 33 && rTherm.thermal_data.size() == 128u * 96u,
+    CHECK(rTherm.sensor_id == 33, "ThermalCamera sensor_id mismatch");
+    proto::RemoteSensorBufferLease thermLease;
+    const uint16_t *thermPtr = nullptr;
+    size_t thermN = 0;
+    if (rTherm.thermal_buf.IsExternal())
+    {
+      CHECK(rTherm.thermal_data.empty(),
+            "ThermalCamera external buffer reply must omit inline thermal_data");
+      CHECK(resolveExternal(rTherm.thermal_buf, thermLease),
+            "Failed to open/pin ThermalCamera external buffer");
+      thermPtr = reinterpret_cast<const uint16_t *>(thermLease.Data());
+      thermN = static_cast<size_t>(thermLease.ByteLength() / sizeof(uint16_t));
+    }
+    else
+    {
+      CHECK(!expectExternal,
+            "Expected non-inline ExternalBufferDescriptor for ThermalCamera");
+      thermPtr = rTherm.thermal_data.data();
+      thermN = rTherm.thermal_data.size();
+    }
+    CHECK(thermPtr != nullptr && thermN == 128u * 96u,
           "ThermalCamera buffer size mismatch");
     uint16_t maxTherm = 0;
-    for (uint16_t t : rTherm.thermal_data)
-      if (t > maxTherm) maxTherm = t;
+    for (size_t i = 0; i < thermN; ++i)
+      if (thermPtr[i] > maxTherm) maxTherm = thermPtr[i];
     CHECK(maxTherm > 0, "ThermalCamera expected non-zero temperature readings");
 
     // 34: SegmentationCamera
     const auto &rSeg = res.results[4];
-    CHECK(rSeg.sensor_id == 34 && rSeg.semantic_id_data.size() == 128u * 96u,
+    CHECK(rSeg.sensor_id == 34, "SegmentationCamera sensor_id mismatch");
+    proto::RemoteSensorBufferLease segSemLease, segRgbLease;
+    const uint32_t *segPtr = nullptr;
+    size_t segN = 0;
+    if (rSeg.semantic_buf.IsExternal())
+    {
+      CHECK(rSeg.semantic_id_data.empty(),
+            "SegmentationCamera external buffer reply must omit inline semantic_id_data");
+      CHECK(resolveExternal(rSeg.semantic_buf, segSemLease),
+            "Failed to open/pin SegmentationCamera external semantic buffer");
+      segPtr = reinterpret_cast<const uint32_t *>(segSemLease.Data());
+      segN = static_cast<size_t>(segSemLease.ByteLength() / sizeof(uint32_t));
+      if (rSeg.rgb_buf.IsExternal())
+      {
+        CHECK(rSeg.rgb_data.empty(),
+              "SegmentationCamera external buffer reply must omit inline rgb_data");
+        CHECK(resolveExternal(rSeg.rgb_buf, segRgbLease),
+              "Failed to open/pin SegmentationCamera external RGB buffer");
+      }
+    }
+    else
+    {
+      CHECK(!expectExternal,
+            "Expected non-inline ExternalBufferDescriptor for SegmentationCamera");
+      segPtr = rSeg.semantic_id_data.data();
+      segN = rSeg.semantic_id_data.size();
+    }
+    CHECK(segPtr != nullptr && segN == 128u * 96u,
           "SegmentationCamera buffer size mismatch");
     size_t boxLabelHits = 0;
-    for (uint32_t lbl : rSeg.semantic_id_data)
-      if (lbl == 7u) ++boxLabelHits;
+    for (size_t i = 0; i < segN; ++i)
+      if (segPtr[i] == 7u) ++boxLabelHits;
     CHECK(boxLabelHits > 50,
           "SegmentationCamera expected pixels labeled 7 (target_box)");
 
-    std::cout << "[PASS] 8. SensorBatchQueryable (5 sensors in 1 RPC: "
-              << "Cam=" << rCam.render_ms << "ms, "
+    std::cout << "[PASS] 8. SensorBatchQueryable (5 sensors in 1 RPC, ext_planes="
+              << extPlaneCount << ", kind=" << static_cast<int>(observedExtKind)
+              << ": Cam=" << rCam.render_ms << "ms, "
               << "RGBD=" << rRgbd.render_ms << "ms [" << finiteDepth
               << " depth hits], "
               << "Lidar=" << rLidar.render_ms << "ms [" << finiteRays
@@ -799,6 +980,153 @@ int main(int argc, char **argv)
           "World entities must survive GUI disconnect");
     std::cout << "[PASS] 10. ClientDisconnect GC (world intact: "
               << mrep.entries.size() << " entries)" << std::endl;
+  }
+
+  // 12. RemoteSensorBufferInterface E2E parity via gz::rendering remote engine
+  if (requireExternal ||
+      (authRep.backend_name.find("gz_remote_ogre2_server") != std::string::npos &&
+       proto::PreferredSensorBufferKind() != proto::BufferKind::InlineCpu))
+  {
+    std::map<std::string, std::string> rparams;
+    rparams["endpoint"] = endpoint;
+    rparams["session"] = session;
+    rparams["role"] = "overlay_client";
+    auto *rEngine = gz::rendering::engine("remote", rparams);
+    CHECK(rEngine != nullptr, "Failed to load gz-rendering remote engine");
+
+    gz::rendering::ScenePtr rScene;
+    struct EngineGuard
+    {
+      gz::rendering::RenderEngine *eng = nullptr;
+      gz::rendering::ScenePtr *scenePtr = nullptr;
+      ~EngineGuard()
+      {
+        if (eng && scenePtr && *scenePtr)
+        {
+          eng->DestroyScene(*scenePtr);
+          scenePtr->reset();
+        }
+        gz::rendering::unloadEngine("remote");
+      }
+    } engineGuard{rEngine, &rScene};
+
+    rScene = rEngine->CreateScene("smoke_ext_buf_scene");
+    CHECK(rScene != nullptr, "Failed to create RemoteScene");
+
+    auto rCam = rScene->CreateCamera("ext_rgb_cam");
+    CHECK(rCam != nullptr, "Failed to create RemoteCamera");
+    rCam->SetImageWidth(160);
+    rCam->SetImageHeight(120);
+    rCam->SetImageFormat(gz::rendering::PF_R8G8B8);
+    const gz::math::Pose3d camPose(
+        sensorPose.px, sensorPose.py, sensorPose.pz,
+        sensorPose.qw, sensorPose.qx, sensorPose.qy, sensorPose.qz);
+    rCam->SetLocalPose(camPose);
+    rScene->RootVisual()->AddChild(rCam);
+
+    auto rDepth = rScene->CreateDepthCamera("ext_rgbd_cam");
+    CHECK(rDepth != nullptr, "Failed to create RemoteDepthCamera");
+    rDepth->SetImageWidth(160);
+    rDepth->SetImageHeight(120);
+    rDepth->SetNearClipPlane(0.1);
+    rDepth->SetFarClipPlane(25.0);
+    rDepth->SetLocalPose(camPose);
+    rScene->RootVisual()->AddChild(rDepth);
+
+    auto rLidar = rScene->CreateGpuRays("ext_gpu_lidar");
+    CHECK(rLidar != nullptr, "Failed to create RemoteGpuRays");
+    rLidar->SetNearClipPlane(0.1);
+    rLidar->SetFarClipPlane(25.0);
+    rLidar->SetAngleMin(-0.8);
+    rLidar->SetAngleMax(0.8);
+    rLidar->SetVerticalAngleMin(-0.25);
+    rLidar->SetVerticalAngleMax(0.25);
+    rLidar->SetRayCount(64);
+    rLidar->SetVerticalRayCount(8);
+    rLidar->SetLocalPose(camPose);
+    rScene->RootVisual()->AddChild(rLidar);
+
+    std::vector<float> cbDepth;
+    auto depthConn = rDepth->ConnectNewDepthFrame(
+        [&cbDepth](const float *_scan, unsigned int _w, unsigned int _h,
+                   unsigned int, const std::string &) {
+          cbDepth.assign(_scan, _scan + static_cast<size_t>(_w) * _h);
+        });
+    std::vector<float> cbLidar;
+    auto lidarConn = rLidar->ConnectNewGpuRaysFrame(
+        [&cbLidar](const float *_scan, unsigned int _w, unsigned int _h,
+                   unsigned int _ch, const std::string &) {
+          cbLidar.assign(_scan, _scan + static_cast<size_t>(_w) * _h * _ch);
+        });
+
+    rScene->PreRender();
+
+    auto camImg = rCam->CreateImage();
+    rCam->Capture(camImg);
+    rDepth->Render();
+    rDepth->PostRender();
+    rLidar->Render();
+    rLidar->PostRender();
+
+    auto camIface = std::dynamic_pointer_cast<proto::RemoteSensorBufferInterface>(rCam);
+    auto depthIface = std::dynamic_pointer_cast<proto::RemoteSensorBufferInterface>(rDepth);
+    auto lidarIface = std::dynamic_pointer_cast<proto::RemoteSensorBufferInterface>(rLidar);
+    CHECK(camIface && depthIface && lidarIface,
+          "Remote sensors must implement RemoteSensorBufferInterface");
+
+    CHECK(camIface->HasExternalBuffer(proto::SensorPlane::Rgb),
+          "RemoteCamera must report HasExternalBuffer(Rgb)");
+    proto::RemoteSensorBufferLease camLease;
+    CHECK(camIface->LatestExternalBuffer(proto::SensorPlane::Rgb, camLease) &&
+              camLease.Valid() &&
+              camLease.Kind() != proto::BufferKind::InlineCpu &&
+              camLease.ByteLength() == 160u * 120u * 3u,
+          "RemoteCamera LatestExternalBuffer(Rgb) invalid");
+    CHECK(std::memcmp(camLease.Data(), camImg.Data(), camLease.ByteLength()) == 0,
+          "RemoteCamera external buffer bytes differ from Camera::Copy(Image)");
+    CHECK(HasNonUniformPixels(camLease.Data(), 160, 120, 160 * 3, 3),
+          "RemoteCamera external RGB image looks blank");
+
+    CHECK(depthIface->HasExternalBuffer(proto::SensorPlane::Depth),
+          "RemoteDepthCamera must report HasExternalBuffer(Depth)");
+    proto::RemoteSensorBufferLease depthLease;
+    CHECK(depthIface->LatestExternalBuffer(proto::SensorPlane::Depth, depthLease) &&
+              depthLease.Valid() &&
+              depthLease.Kind() != proto::BufferKind::InlineCpu &&
+              depthLease.ByteLength() == 160u * 120u * sizeof(float),
+          "RemoteDepthCamera LatestExternalBuffer(Depth) invalid");
+    CHECK(cbDepth.size() == 160u * 120u &&
+              std::memcmp(depthLease.Data(), cbDepth.data(),
+                          depthLease.ByteLength()) == 0,
+          "RemoteDepthCamera external depth bytes differ from callback");
+
+    CHECK(lidarIface->HasExternalBuffer(proto::SensorPlane::Depth),
+          "RemoteGpuRays must report HasExternalBuffer(Depth)");
+    proto::RemoteSensorBufferLease lidarLease;
+    CHECK(lidarIface->LatestExternalBuffer(proto::SensorPlane::Depth, lidarLease) &&
+              lidarLease.Valid() &&
+              lidarLease.Kind() != proto::BufferKind::InlineCpu &&
+              lidarLease.ByteLength() == 64u * 8u * sizeof(float),
+          "RemoteGpuRays LatestExternalBuffer(Depth) invalid");
+    CHECK(cbLidar.size() == 64u * 8u * 3u, "RemoteGpuRays callback size mismatch");
+    const float *extRanges = reinterpret_cast<const float *>(lidarLease.Data());
+    for (size_t i = 0; i < 64u * 8u; ++i)
+    {
+      CHECK(std::memcmp(&extRanges[i], &cbLidar[i * 3u], sizeof(float)) == 0,
+            "RemoteGpuRays external range differs from callback");
+    }
+
+    const int kindInt = static_cast<int>(camLease.Kind());
+    const uint32_t ioId = camLease.IosurfaceId();
+    camLease.Release();
+    depthLease.Release();
+    lidarLease.Release();
+    depthConn.reset();
+    lidarConn.reset();
+
+    std::cout << "[PASS] 11. RemoteSensorBufferInterface E2E parity (kind="
+              << kindInt << ", cam_iosurface_id=" << ioId
+              << ", Cam+Depth+Lidar byte-exact)" << std::endl;
   }
 
   std::cout << "[ALL PASS] gz_remote_ogre2_server Wire Protocol v2 smoke test "

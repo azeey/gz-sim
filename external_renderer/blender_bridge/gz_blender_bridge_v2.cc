@@ -343,21 +343,32 @@ void FinalizeViewportPublish(
     float _renderMs)
 {
   const auto now = Clock::now();
+  const double clampedRenderMs = std::max<double>(_renderMs, 1.0);
   if (_vp.has_prev_frame)
   {
     const double dtMs =
         std::chrono::duration<double, std::milli>(now - _vp.last_frame_time).count();
-    if (dtMs > 0.1 && dtMs < 5000.0)
+    if (dtMs > 0.1 && dtMs < 400.0)
     {
+      // Continuous stream: track true wall-clock frame cadence
+      const double sampleMs = std::max(dtMs, clampedRenderMs);
       _vp.ema_frame_ms = (_vp.ema_frame_ms > 0.0)
-                             ? (_vp.ema_frame_ms * 0.85 + dtMs * 0.15)
-                             : dtMs;
+                             ? (_vp.ema_frame_ms * 0.75 + sampleMs * 0.25)
+                             : sampleMs;
+    }
+    else
+    {
+      // Waking from idle STAGE_DONE sleep or long one-shot refinement:
+      // never poison FPS with idle sleep duration; blend with actual render time.
+      _vp.ema_frame_ms = (_vp.ema_frame_ms > 0.0)
+                             ? (_vp.ema_frame_ms * 0.5 + clampedRenderMs * 0.5)
+                             : clampedRenderMs;
     }
   }
   else
   {
     _vp.has_prev_frame = true;
-    _vp.ema_frame_ms = std::max<double>(_renderMs, 1.0);
+    _vp.ema_frame_ms = clampedRenderMs;
   }
   _vp.last_frame_time = now;
 

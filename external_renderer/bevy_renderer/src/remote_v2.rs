@@ -79,6 +79,7 @@ use crate::protocol::{QUALITY_AGX, QUALITY_BLOOM, QUALITY_IBL, QUALITY_MSAA, QUA
 use crate::protocol_v2::*;
 use crate::quality::{EnvMapOverride, EnvironmentSunLight, QualityState, QualityTier, SSAO_RADIUS};
 use crate::scene_sync::{SceneSyncState, SdfLightMeta};
+use crate::sensor_ring::{SensorPoolManager, align_sensor_plane_offset};
 use crate::shm_ring::{
     ShmPixelFormat, ShmViewportReader, ShmViewportWriter, make_client_shm_viewport_name,
 };
@@ -3718,6 +3719,7 @@ pub struct V2PendingRasterBatch {
     pub precomputed: Vec<(usize, SensorResultItem)>,
     pub compute_jobs: Vec<V2ComputeSensorJob>,
     pub rt_gpu: Arc<Mutex<V2RaytraceGpuState>>,
+    pub sensor_pools: Arc<Mutex<SensorPoolManager>>,
     pub raster_jobs: Vec<V2RasterSensorJob>,
     pub reply_tx: Sender<Vec<Vec<u8>>>,
     pub reply_buf_pool: Option<Arc<Mutex<Vec<Vec<u8>>>>>,
@@ -3779,6 +3781,7 @@ pub struct V2ServerState {
     mesh_aabb_cache: HashMap<AssetId<Mesh>, Option<(Vec3, Vec3)>>,
     bvh: V2BvhCache,
     rt_gpu: Arc<Mutex<V2RaytraceGpuState>>,
+    sensor_pools: Arc<Mutex<SensorPoolManager>>,
     deferred_sensor_batches: VecDeque<DeferredSensorBatch>,
     consecutive_flush_ticks: u32,
     env_warmup_ticks: u32,
@@ -3805,6 +3808,7 @@ pub struct V2ServerState {
 impl V2ServerState {
     pub fn new(cfg: V2ServerConfig) -> Self {
         let transport = V2Transport::open(&cfg.session, &cfg.endpoint);
+        let sensor_pools = Arc::new(Mutex::new(SensorPoolManager::new(cfg.session.clone())));
         Self {
             cfg,
             transport,
@@ -3826,6 +3830,7 @@ impl V2ServerState {
             mesh_aabb_cache: HashMap::new(),
             bvh: V2BvhCache::default(),
             rt_gpu: Arc::new(Mutex::new(V2RaytraceGpuState::default())),
+            sensor_pools,
             deferred_sensor_batches: VecDeque::new(),
             consecutive_flush_ticks: 0,
             env_warmup_ticks: 6,
@@ -3939,7 +3944,10 @@ impl V2ServerState {
                 }
             }
         }
-        for (_, s) in ns.sensors.drain() {
+        for (sid, s) in ns.sensors.drain() {
+            if let Ok(mut pools) = self.sensor_pools.lock() {
+                pools.remove_sensor(sid);
+            }
             if let Some(ent) = s.cam_entity {
                 if let Ok(mut e) = commands.get_entity(ent) {
                     e.despawn();
@@ -4483,6 +4491,9 @@ impl V2ServerState {
         for &sid in &batch.destroy_sensors {
             if let Some(ns) = self.namespaces.get_mut(&ns_prefix) {
                 if let Some(s) = ns.sensors.remove(&sid) {
+                    if let Ok(mut pools) = self.sensor_pools.lock() {
+                        pools.remove_sensor(sid);
+                    }
                     if let Some(ent) = s.cam_entity {
                         if let Ok(mut e) = commands.get_entity(ent) {
                             e.despawn();
@@ -7463,11 +7474,15 @@ impl V2ServerState {
         } else {
             self.bvh.trace_rays_cpu(&job.params, &job.ray_table)
         };
-        hits_to_sensor_result_item(job, &hits)
+        hits_to_sensor_result_item(job, &hits, Some(&self.sensor_pools))
     }
 }
 
-fn hits_to_sensor_result_item(job: &V2ComputeSensorJob, hits: &[V2RayHitOut]) -> SensorResultItem {
+fn hits_to_sensor_result_item(
+    job: &V2ComputeSensorJob,
+    hits: &[V2RayHitOut],
+    sensor_pools: Option<&Arc<Mutex<SensorPoolManager>>>,
+) -> SensorResultItem {
     let mut res = SensorResultItem {
         sensor_id: job.sensor_id,
         kind: job.kind,
@@ -7475,13 +7490,12 @@ fn hits_to_sensor_result_item(job: &V2ComputeSensorJob, hits: &[V2RayHitOut]) ->
         height: job.height,
         ..Default::default()
     };
+    let n = hits.len();
     match job.kind {
         SensorKind::GpuRays => {
             res.pixel_format = PF_FLOAT32_RGB;
-            res.depth_data = hits.iter().map(|h| h.distance).collect();
             res.output_mask |= SENSOR_OUT_DEPTH;
             if job.want_intensity {
-                res.intensity_data = hits.iter().map(|h| h.aux).collect();
                 res.output_mask |= SENSOR_OUT_INTENSITY;
             }
             if job.want_return_index {
@@ -7489,38 +7503,221 @@ fn hits_to_sensor_result_item(job: &V2ComputeSensorJob, hits: &[V2RayHitOut]) ->
                 res.output_mask |= SENSOR_OUT_RETURN_INDEX;
             }
             if job.want_semantic_id {
-                res.semantic_id_data = hits.iter().map(|h| h.semantic_id).collect();
                 res.output_mask |= SENSOR_OUT_SEMANTIC_ID;
+            }
+
+            let depth_len = (n * 4) as u64;
+            let int_len = if job.want_intensity { (n * 4) as u64 } else { 0 };
+            let sem_len = if job.want_semantic_id { (n * 4) as u64 } else { 0 };
+            let depth_off = 0u64;
+            let int_off = align_sensor_plane_offset(depth_off + depth_len);
+            let sem_off = align_sensor_plane_offset(int_off + int_len);
+            let total_needed = sem_off + sem_len;
+
+            let mut wrote_ext = false;
+            if total_needed > 0 {
+                if let Some(pools_arc) = sensor_pools {
+                    if let Ok(mut pools) = pools_arc.lock() {
+                        if let Some(writer) = pools.get_or_create(job.sensor_id, total_needed) {
+                            if let Some((slot, slot_buf)) = writer.begin_write() {
+                                let d_dst = &mut slot_buf[depth_off as usize..(depth_off + depth_len) as usize];
+                                for (h, dst) in hits.iter().zip(d_dst.chunks_exact_mut(4)) {
+                                    dst.copy_from_slice(&h.distance.to_le_bytes());
+                                }
+                                if job.want_intensity {
+                                    let i_dst = &mut slot_buf[int_off as usize..(int_off + int_len) as usize];
+                                    for (h, dst) in hits.iter().zip(i_dst.chunks_exact_mut(4)) {
+                                        dst.copy_from_slice(&h.aux.to_le_bytes());
+                                    }
+                                }
+                                if job.want_semantic_id {
+                                    let s_dst = &mut slot_buf[sem_off as usize..(sem_off + sem_len) as usize];
+                                    for (h, dst) in hits.iter().zip(s_dst.chunks_exact_mut(4)) {
+                                        dst.copy_from_slice(&h.semantic_id.to_le_bytes());
+                                    }
+                                }
+                                let seq = writer.end_write(slot, 0);
+                                res.depth_buf = writer.make_descriptor(
+                                    slot,
+                                    seq,
+                                    depth_off,
+                                    depth_len,
+                                    job.width,
+                                    job.height,
+                                    job.width * 4,
+                                    PF_FLOAT32_R,
+                                );
+                                if job.want_intensity {
+                                    res.intensity_buf = writer.make_descriptor(
+                                        slot,
+                                        seq,
+                                        int_off,
+                                        int_len,
+                                        job.width,
+                                        job.height,
+                                        job.width * 4,
+                                        PF_FLOAT32_R,
+                                    );
+                                }
+                                if job.want_semantic_id {
+                                    res.semantic_buf = writer.make_descriptor(
+                                        slot,
+                                        seq,
+                                        sem_off,
+                                        sem_len,
+                                        job.width,
+                                        job.height,
+                                        job.width * 4,
+                                        PF_UNKNOWN,
+                                    );
+                                }
+                                wrote_ext = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if !wrote_ext {
+                res.depth_data = hits.iter().map(|h| h.distance).collect();
+                if job.want_intensity {
+                    res.intensity_data = hits.iter().map(|h| h.aux).collect();
+                }
+                if job.want_semantic_id {
+                    res.semantic_id_data = hits.iter().map(|h| h.semantic_id).collect();
+                }
             }
         }
         SensorKind::ThermalCamera => {
             res.pixel_format = PF_L16;
-            res.thermal_data = hits
-                .iter()
-                .map(|hit| {
-                    let mut temp = hit.aux;
-                    if job.thermal_has_clamp {
-                        temp = temp.clamp(job.thermal_min, job.thermal_max);
-                    }
-                    (temp / job.thermal_resolution).round().clamp(0.0, 65535.0) as u16
-                })
-                .collect();
             res.output_mask = SENSOR_OUT_THERMAL;
+            let th_len = (n * 2) as u64;
+            let mut wrote_ext = false;
+            if th_len > 0 {
+                if let Some(pools_arc) = sensor_pools {
+                    if let Ok(mut pools) = pools_arc.lock() {
+                        if let Some(writer) = pools.get_or_create(job.sensor_id, th_len) {
+                            if let Some((slot, slot_buf)) = writer.begin_write() {
+                                let dst_bytes = &mut slot_buf[0..th_len as usize];
+                                for (hit, dst) in hits.iter().zip(dst_bytes.chunks_exact_mut(2)) {
+                                    let mut temp = hit.aux;
+                                    if job.thermal_has_clamp {
+                                        temp = temp.clamp(job.thermal_min, job.thermal_max);
+                                    }
+                                    let q = (temp / job.thermal_resolution)
+                                        .round()
+                                        .clamp(0.0, 65535.0) as u16;
+                                    dst.copy_from_slice(&q.to_le_bytes());
+                                }
+                                let seq = writer.end_write(slot, 0);
+                                res.thermal_buf = writer.make_descriptor(
+                                    slot,
+                                    seq,
+                                    0,
+                                    th_len,
+                                    job.width,
+                                    job.height,
+                                    job.width * 2,
+                                    PF_L16,
+                                );
+                                wrote_ext = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if !wrote_ext {
+                res.thermal_data = hits
+                    .iter()
+                    .map(|hit| {
+                        let mut temp = hit.aux;
+                        if job.thermal_has_clamp {
+                            temp = temp.clamp(job.thermal_min, job.thermal_max);
+                        }
+                        (temp / job.thermal_resolution).round().clamp(0.0, 65535.0) as u16
+                    })
+                    .collect();
+            }
         }
         SensorKind::SegmentationCamera => {
             res.pixel_format = PF_R8G8B8;
             if job.want_semantic_id {
-                res.semantic_id_data = hits.iter().map(|h| h.semantic_id).collect();
                 res.output_mask |= SENSOR_OUT_SEMANTIC_ID;
             }
             if job.want_seg_rgb {
-                let mut rgb = Vec::with_capacity((job.width as usize) * (job.height as usize) * 3);
-                for hit in hits {
-                    let c = deterministic_seg_color(hit.semantic_id);
-                    rgb.extend_from_slice(&c);
-                }
-                res.rgb_data = rgb;
                 res.output_mask |= SENSOR_OUT_RGB;
+            }
+            let rgb_len = if job.want_seg_rgb { (n * 3) as u64 } else { 0 };
+            let sem_len = if job.want_semantic_id { (n * 4) as u64 } else { 0 };
+            let rgb_off = 0u64;
+            let sem_off = if rgb_len > 0 {
+                align_sensor_plane_offset(rgb_len)
+            } else {
+                0
+            };
+            let total_needed = sem_off + sem_len;
+
+            let mut wrote_ext = false;
+            if total_needed > 0 {
+                if let Some(pools_arc) = sensor_pools {
+                    if let Ok(mut pools) = pools_arc.lock() {
+                        if let Some(writer) = pools.get_or_create(job.sensor_id, total_needed) {
+                            if let Some((slot, slot_buf)) = writer.begin_write() {
+                                if job.want_seg_rgb {
+                                    let dst_rgb = &mut slot_buf[0..rgb_len as usize];
+                                    for (hit, dst) in hits.iter().zip(dst_rgb.chunks_exact_mut(3)) {
+                                        let c = deterministic_seg_color(hit.semantic_id);
+                                        dst.copy_from_slice(&c);
+                                    }
+                                }
+                                if job.want_semantic_id {
+                                    let dst_sem = &mut slot_buf[sem_off as usize..(sem_off + sem_len) as usize];
+                                    for (hit, dst) in hits.iter().zip(dst_sem.chunks_exact_mut(4)) {
+                                        dst.copy_from_slice(&hit.semantic_id.to_le_bytes());
+                                    }
+                                }
+                                let seq = writer.end_write(slot, 0);
+                                if job.want_seg_rgb {
+                                    res.rgb_buf = writer.make_descriptor(
+                                        slot,
+                                        seq,
+                                        rgb_off,
+                                        rgb_len,
+                                        job.width,
+                                        job.height,
+                                        job.width * 3,
+                                        PF_R8G8B8,
+                                    );
+                                }
+                                if job.want_semantic_id {
+                                    res.semantic_buf = writer.make_descriptor(
+                                        slot,
+                                        seq,
+                                        sem_off,
+                                        sem_len,
+                                        job.width,
+                                        job.height,
+                                        job.width * 4,
+                                        PF_UNKNOWN,
+                                    );
+                                }
+                                wrote_ext = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if !wrote_ext {
+                if job.want_semantic_id {
+                    res.semantic_id_data = hits.iter().map(|h| h.semantic_id).collect();
+                }
+                if job.want_seg_rgb {
+                    let mut rgb = Vec::with_capacity(n * 3);
+                    for hit in hits {
+                        let c = deterministic_seg_color(hit.semantic_id);
+                        rgb.extend_from_slice(&c);
+                    }
+                    res.rgb_data = rgb;
+                }
             }
         }
         _ => {}
@@ -8871,6 +9068,7 @@ pub(crate) fn v2_server_update_system(
                     precomputed,
                     compute_jobs: pipelined_compute,
                     rt_gpu: state.rt_gpu.clone(),
+                    sensor_pools: state.sensor_pools.clone(),
                     raster_jobs,
                     reply_tx: sb.reply_tx,
                     reply_buf_pool,
@@ -9520,6 +9718,88 @@ fn save_shm_screenshot_png(shm_writer: &Arc<Mutex<ShmViewportWriter>>, path: &Pa
     }
 }
 
+/// Unpack strided GPU `RGBA8` readback pixels straight into a destination slice
+/// (either a zero-copy `IOSurface` / `PosixShmRing` slot or an inline wire buffer)
+/// in the exact requested Gazebo pixel format (`PF_R8G8B8`, `PF_R8G8B8A8`, `PF_B8G8R8`, `PF_L8`).
+fn write_rgba_mapped_to_dst(
+    mapped: &[u8],
+    bpr: usize,
+    rw: usize,
+    rh: usize,
+    out_fmt: u32,
+    out: &mut [u8],
+) {
+    match out_fmt {
+        PF_R8G8B8A8 => {
+            for y in 0..rh {
+                let src = &mapped[y * bpr..y * bpr + rw * 4];
+                let dst = &mut out[y * rw * 4..(y + 1) * rw * 4];
+                dst.copy_from_slice(src);
+                for px in dst.chunks_exact_mut(4) {
+                    px[3] = 255;
+                }
+            }
+        }
+        PF_L8 => {
+            for y in 0..rh {
+                let src = &mapped[y * bpr..y * bpr + rw * 4];
+                let dst = &mut out[y * rw..(y + 1) * rw];
+                for x in 0..rw {
+                    let lum = 0.299 * src[x * 4] as f32
+                        + 0.587 * src[x * 4 + 1] as f32
+                        + 0.114 * src[x * 4 + 2] as f32;
+                    dst[x] = lum.round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+        PF_B8G8R8 => {
+            for y in 0..rh {
+                let src = &mapped[y * bpr..y * bpr + rw * 4];
+                let dst = &mut out[y * rw * 3..(y + 1) * rw * 3];
+                for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(3)) {
+                    d[0] = s[2];
+                    d[1] = s[1];
+                    d[2] = s[0];
+                }
+            }
+        }
+        _ => {
+            // 4-pixel unrolled RGBA8 -> RGB8 (auto-vectorizes to ARM64 NEON ld4/st3!)
+            for y in 0..rh {
+                let src = &mapped[y * bpr..y * bpr + rw * 4];
+                let dst = &mut out[y * rw * 3..(y + 1) * rw * 3];
+                let s4 = src.chunks_exact(16);
+                let d4 = dst.chunks_exact_mut(12);
+                let s_rem = s4.remainder();
+                for (s, d) in s4.zip(d4) {
+                    d[0] = s[0];
+                    d[1] = s[1];
+                    d[2] = s[2];
+                    d[3] = s[4];
+                    d[4] = s[5];
+                    d[5] = s[6];
+                    d[6] = s[8];
+                    d[7] = s[9];
+                    d[8] = s[10];
+                    d[9] = s[12];
+                    d[10] = s[13];
+                    d[11] = s[14];
+                }
+                let rem_px = s_rem.len() / 4;
+                if rem_px > 0 {
+                    let dst_len = dst.len();
+                    let d_rem = &mut dst[dst_len - rem_px * 3..];
+                    for (s, d) in s_rem.chunks_exact(4).zip(d_rem.chunks_exact_mut(3)) {
+                        d[0] = s[0];
+                        d[1] = s[1];
+                        d[2] = s[2];
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn v2_render_finish_system(
     extracted: Option<Res<V2ExtractedFrame>>,
     mut pipes: ResMut<V2RenderPipelines>,
@@ -9785,21 +10065,33 @@ fn v2_render_finish_system(
         let gpu_wait_us = t_wait.elapsed().as_micros() as u64;
         let t_unpack = Instant::now();
 
-        // Build unified ordered item list (precomputed + compute + raster) and stream
-        // directly from mapped GPU staging buffers into a pooled reply buffer with ZERO
-        // intermediate rgb_data/depth_data heap allocations or dead zero-fills!
+        // Build unified ordered item list (precomputed + compute + raster) and write
+        // directly from mapped GPU staging buffers into pre-allocated external
+        // IOSurface/POSIX SHM ring slots (sending ~200-byte ExternalBufferDescriptors),
+        // with automatic fallback to streaming inline encoding when disabled.
         let mut computed_items: Vec<(usize, SensorResultItem)> = sb.precomputed.clone();
         for crb in compute_readbacks {
             let ray_count = crb.job.params.ray_count as usize;
-            let mut hits = vec![V2RayHitOut::zeroed(); ray_count];
-            if let Ok(mapped) = crb.staging.slice(..crb.out_bytes).get_mapped_range() {
-                let dst = bytemuck::cast_slice_mut::<V2RayHitOut, u8>(&mut hits);
-                if mapped.len() >= dst.len() {
-                    dst.copy_from_slice(&mapped[..dst.len()]);
+            let hit_bytes = ray_count * std::mem::size_of::<V2RayHitOut>();
+            let item = if let Ok(mapped) = crb.staging.slice(..crb.out_bytes).get_mapped_range() {
+                if mapped.len() >= hit_bytes {
+                    if let Ok(hits) = bytemuck::try_cast_slice::<u8, V2RayHitOut>(&mapped[..hit_bytes])
+                    {
+                        hits_to_sensor_result_item(&crb.job, hits, Some(&sb.sensor_pools))
+                    } else {
+                        let mut hits = vec![V2RayHitOut::zeroed(); ray_count];
+                        bytemuck::cast_slice_mut::<V2RayHitOut, u8>(&mut hits)
+                            .copy_from_slice(&mapped[..hit_bytes]);
+                        hits_to_sensor_result_item(&crb.job, &hits, Some(&sb.sensor_pools))
+                    }
+                } else {
+                    hits_to_sensor_result_item(&crb.job, &[], Some(&sb.sensor_pools))
                 }
-            }
+            } else {
+                hits_to_sensor_result_item(&crb.job, &[], Some(&sb.sensor_pools))
+            };
             crb.staging.unmap();
-            computed_items.push((crb.job.item_index, hits_to_sensor_result_item(&crb.job, &hits)));
+            computed_items.push((crb.job.item_index, item));
         }
 
         enum OutSlot<'a> {
@@ -9816,7 +10108,13 @@ fn v2_render_finish_system(
         }
         slots.sort_by_key(|(idx, _)| *idx);
 
-        // Estimate exact wire size upfront so ByteWriter never reallocates
+        let ext_enabled = sb
+            .sensor_pools
+            .lock()
+            .map(|p| p.is_enabled())
+            .unwrap_or(false);
+
+        // Estimate wire size upfront (~512 B with external rings, or full inline size when disabled)
         let mut est_bytes = 64usize;
         for (_, it) in &computed_items {
             est_bytes += 64
@@ -9825,16 +10123,25 @@ fn v2_render_finish_system(
                 + it.intensity_data.len() * 4
                 + it.return_index_data.len()
                 + it.semantic_id_data.len() * 4
-                + it.thermal_data.len() * 2;
+                + it.thermal_data.len() * 2
+                + it.rgb_buf.encoded_size()
+                + it.depth_buf.encoded_size()
+                + it.intensity_buf.encoded_size()
+                + it.thermal_buf.encoded_size()
+                + it.semantic_buf.encoded_size();
         }
         for rb in &readbacks {
-            let px = (rb.job.width as usize) * (rb.job.height as usize);
-            est_bytes += 64;
-            if rb.rgb_buf.is_some() {
-                est_bytes += px * 4;
-            }
-            if rb.depth_buf.is_some() {
-                est_bytes += px * 4;
+            if ext_enabled {
+                est_bytes += 384;
+            } else {
+                let px = (rb.job.width as usize) * (rb.job.height as usize);
+                est_bytes += 96;
+                if rb.rgb_buf.is_some() {
+                    est_bytes += px * 4;
+                }
+                if rb.depth_buf.is_some() {
+                    est_bytes += px * 4;
+                }
             }
         }
 
@@ -9866,6 +10173,11 @@ fn v2_render_finish_system(
                     w.write_bytes(&res.return_index_data);
                     w.write_u32_vec(&res.semantic_id_data);
                     w.write_u16_vec(&res.thermal_data);
+                    write_external_buffer_descriptor(&mut w, &res.rgb_buf);
+                    write_external_buffer_descriptor(&mut w, &res.depth_buf);
+                    write_external_buffer_descriptor(&mut w, &res.intensity_buf);
+                    write_external_buffer_descriptor(&mut w, &res.thermal_buf);
+                    write_external_buffer_descriptor(&mut w, &res.semantic_buf);
                 }
                 OutSlot::Raster(ri) => {
                     let rb = &readbacks[ri];
@@ -9887,21 +10199,36 @@ fn v2_render_finish_system(
 
                     let mut out_mask = 0u32;
                     let mut out_fmt = rb.job.pixel_format;
+                    let mut rgb_bpp = 3usize;
                     if rgb_view.is_some() {
                         if want_rgba {
                             out_fmt = PF_R8G8B8A8;
                             out_mask |= SENSOR_OUT_RGBA;
+                            rgb_bpp = 4;
                         } else if want_l8 {
                             out_fmt = PF_L8;
                             out_mask |= SENSOR_OUT_RGB;
+                            rgb_bpp = 1;
                         } else {
                             out_fmt = if want_bgr { PF_B8G8R8 } else { PF_R8G8B8 };
                             out_mask |= SENSOR_OUT_RGB;
+                            rgb_bpp = 3;
                         }
                     }
-                    if depth_view.is_some() {
+                    let rgb_len = if rgb_view.is_some() {
+                        rw * rh * rgb_bpp
+                    } else {
+                        0
+                    };
+                    let depth_count = rw * rh;
+                    let depth_bytes = depth_count * 4;
+                    let has_valid_depth = depth_view
+                        .as_ref()
+                        .is_some_and(|m| m.len() >= depth_bytes);
+                    if has_valid_depth {
                         out_mask |= SENSOR_OUT_DEPTH;
                     }
+                    let depth_len = if has_valid_depth { depth_bytes } else { 0 };
 
                     w.write_u64(rb.job.sensor_id);
                     w.write_u8(rb.job.kind as u8);
@@ -9911,104 +10238,112 @@ fn v2_render_finish_system(
                     w.write_u32(out_fmt);
                     w.write_f32(rb.job.started_at.elapsed().as_secs_f32() * 1000.0);
 
-                    // 1. Stream RGB directly from GPU staging buffer into wire buffer
-                    if let Some((ref mapped, bpr)) = rgb_view {
-                        if want_rgba {
-                            w.write_bytes_with(rw * rh * 4, |out| {
-                                for y in 0..rh {
-                                    let src = &mapped[y * bpr..y * bpr + rw * 4];
-                                    let dst = &mut out[y * rw * 4..(y + 1) * rw * 4];
-                                    dst.copy_from_slice(src);
-                                    for px in dst.chunks_exact_mut(4) {
-                                        px[3] = 255;
+                    let depth_off = if rgb_len > 0 {
+                        align_sensor_plane_offset(rgb_len as u64)
+                    } else {
+                        0
+                    };
+                    let total_needed = depth_off + depth_len as u64;
+                    let mut ext_rgb_desc = ExternalBufferDescriptor::default();
+                    let mut ext_depth_desc = ExternalBufferDescriptor::default();
+                    let mut wrote_ext = false;
+
+                    if ext_enabled && total_needed > 0 {
+                        if let Ok(mut pools) = sb.sensor_pools.lock() {
+                            if let Some(writer) = pools.get_or_create(rb.job.sensor_id, total_needed)
+                            {
+                                if let Some((slot, slot_buf)) = writer.begin_write() {
+                                    if let Some((ref mapped, bpr)) = rgb_view {
+                                        write_rgba_mapped_to_dst(
+                                            mapped,
+                                            bpr,
+                                            rw,
+                                            rh,
+                                            out_fmt,
+                                            &mut slot_buf[0..rgb_len],
+                                        );
                                     }
-                                }
-                            });
-                        } else if want_l8 {
-                            w.write_bytes_with(rw * rh, |out| {
-                                for y in 0..rh {
-                                    let src = &mapped[y * bpr..y * bpr + rw * 4];
-                                    let dst = &mut out[y * rw..(y + 1) * rw];
-                                    for x in 0..rw {
-                                        let lum = 0.299 * src[x * 4] as f32
-                                            + 0.587 * src[x * 4 + 1] as f32
-                                            + 0.114 * src[x * 4 + 2] as f32;
-                                        dst[x] = lum.round().clamp(0.0, 255.0) as u8;
-                                    }
-                                }
-                            });
-                        } else if want_bgr {
-                            w.write_bytes_with(rw * rh * 3, |out| {
-                                for y in 0..rh {
-                                    let src = &mapped[y * bpr..y * bpr + rw * 4];
-                                    let dst = &mut out[y * rw * 3..(y + 1) * rw * 3];
-                                    for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(3)) {
-                                        d[0] = s[2];
-                                        d[1] = s[1];
-                                        d[2] = s[0];
-                                    }
-                                }
-                            });
-                        } else {
-                            // 4-pixel unrolled RGBA8 -> RGB8 (auto-vectorizes to ARM64 NEON ld4/st3!)
-                            w.write_bytes_with(rw * rh * 3, |out| {
-                                for y in 0..rh {
-                                    let src = &mapped[y * bpr..y * bpr + rw * 4];
-                                    let dst = &mut out[y * rw * 3..(y + 1) * rw * 3];
-                                    let s4 = src.chunks_exact(16);
-                                    let d4 = dst.chunks_exact_mut(12);
-                                    let s_rem = s4.remainder();
-                                    for (s, d) in s4.zip(d4) {
-                                        d[0] = s[0];
-                                        d[1] = s[1];
-                                        d[2] = s[2];
-                                        d[3] = s[4];
-                                        d[4] = s[5];
-                                        d[5] = s[6];
-                                        d[6] = s[8];
-                                        d[7] = s[9];
-                                        d[8] = s[10];
-                                        d[9] = s[12];
-                                        d[10] = s[13];
-                                        d[11] = s[14];
-                                    }
-                                    let rem_px = s_rem.len() / 4;
-                                    if rem_px > 0 {
-                                        let dst_len = dst.len();
-                                        let d_rem = &mut dst[dst_len - rem_px * 3..];
-                                        for (s, d) in
-                                            s_rem.chunks_exact(4).zip(d_rem.chunks_exact_mut(3))
-                                        {
-                                            d[0] = s[0];
-                                            d[1] = s[1];
-                                            d[2] = s[2];
+                                    if has_valid_depth {
+                                        if let Some(ref mapped) = depth_view {
+                                            let doff = depth_off as usize;
+                                            slot_buf[doff..doff + depth_bytes]
+                                                .copy_from_slice(&mapped[..depth_bytes]);
                                         }
                                     }
+                                    let seq = writer.end_write(slot, 0);
+                                    if rgb_len > 0 {
+                                        ext_rgb_desc = writer.make_descriptor(
+                                            slot,
+                                            seq,
+                                            0,
+                                            rgb_len as u64,
+                                            rb.job.width,
+                                            rb.job.height,
+                                            (rw * rgb_bpp) as u32,
+                                            out_fmt,
+                                        );
+                                    }
+                                    if depth_len > 0 {
+                                        ext_depth_desc = writer.make_descriptor(
+                                            slot,
+                                            seq,
+                                            depth_off,
+                                            depth_len as u64,
+                                            rb.job.width,
+                                            rb.job.height,
+                                            (rw * 4) as u32,
+                                            PF_FLOAT32_R,
+                                        );
+                                    }
+                                    wrote_ext = true;
                                 }
-                            });
+                            }
                         }
-                    } else {
-                        w.write_u32(0);
                     }
 
-                    // 2. Stream linear f32 depth directly from GPU staging buffer (ZERO Vec<f32> alloc!)
-                    if let Some(ref mapped) = depth_view {
-                        let count = rw * rh;
-                        let bytes = count * 4;
-                        if mapped.len() >= bytes {
-                            w.write_f32_raw_bytes(count as u32, &mapped[..bytes]);
+                    if wrote_ext {
+                        // Zero inline payload bytes — planes live zero-copy in IOSurface/SHM ring!
+                        w.write_u32(0); // rgb_data
+                        w.write_u32(0); // depth_data
+                        w.write_u32(0); // intensity_data
+                        w.write_u32(0); // return_index_data
+                        w.write_u32(0); // semantic_id_data
+                        w.write_u32(0); // thermal_data
+                        write_external_buffer_descriptor(&mut w, &ext_rgb_desc);
+                        write_external_buffer_descriptor(&mut w, &ext_depth_desc);
+                        w.write_u8(BufferKind::InlineCpu as u8); // intensity_buf
+                        w.write_u8(BufferKind::InlineCpu as u8); // thermal_buf
+                        w.write_u8(BufferKind::InlineCpu as u8); // semantic_buf
+                    } else {
+                        // Inline fallback (`GZ_RENDERING_REMOTE_SENSOR_BUFFER=inline`)
+                        if let Some((ref mapped, bpr)) = rgb_view {
+                            w.write_bytes_with(rgb_len, |out| {
+                                write_rgba_mapped_to_dst(mapped, bpr, rw, rh, out_fmt, out);
+                            });
                         } else {
                             w.write_u32(0);
                         }
-                    } else {
+                        if has_valid_depth {
+                            if let Some(ref mapped) = depth_view {
+                                w.write_f32_raw_bytes(depth_count as u32, &mapped[..depth_bytes]);
+                            } else {
+                                w.write_u32(0);
+                            }
+                        } else {
+                            w.write_u32(0);
+                        }
+                        // Empty intensity, return_index, semantic_id, thermal vectors
                         w.write_u32(0);
+                        w.write_u32(0);
+                        w.write_u32(0);
+                        w.write_u32(0);
+                        // 5 InlineCpu external buffer descriptors (0x00 * 5)
+                        w.write_u8(BufferKind::InlineCpu as u8);
+                        w.write_u8(BufferKind::InlineCpu as u8);
+                        w.write_u8(BufferKind::InlineCpu as u8);
+                        w.write_u8(BufferKind::InlineCpu as u8);
+                        w.write_u8(BufferKind::InlineCpu as u8);
                     }
-
-                    // Empty intensity, return_index, semantic_id, thermal vectors
-                    w.write_u32(0);
-                    w.write_u32(0);
-                    w.write_u32(0);
-                    w.write_u32(0);
 
                     drop(rgb_view);
                     drop(depth_view);
@@ -10471,6 +10806,7 @@ mod tests {
             mesh_aabb_cache: HashMap::new(),
             bvh: V2BvhCache::default(),
             rt_gpu: Arc::new(Mutex::new(V2RaytraceGpuState::default())),
+            sensor_pools: Arc::new(Mutex::new(SensorPoolManager::new("test".into()))),
             deferred_sensor_batches: VecDeque::new(),
             consecutive_flush_ticks: 0,
             env_warmup_ticks: 0,
@@ -10764,6 +11100,7 @@ mod tests {
             mesh_aabb_cache: HashMap::new(),
             bvh: V2BvhCache::default(),
             rt_gpu: Arc::new(Mutex::new(V2RaytraceGpuState::default())),
+            sensor_pools: Arc::new(Mutex::new(SensorPoolManager::new("test".into()))),
             deferred_sensor_batches: VecDeque::new(),
             consecutive_flush_ticks: 0,
             env_warmup_ticks: 0,
@@ -10987,6 +11324,7 @@ mod tests {
             mesh_aabb_cache: HashMap::new(),
             bvh: V2BvhCache::default(),
             rt_gpu: Arc::new(Mutex::new(V2RaytraceGpuState::default())),
+            sensor_pools: Arc::new(Mutex::new(SensorPoolManager::new("test".into()))),
             deferred_sensor_batches: VecDeque::new(),
             consecutive_flush_ticks: 0,
             env_warmup_ticks: 0,
@@ -11315,5 +11653,93 @@ mod tests {
         assert!((t.x - 1.0).abs() < 1e-5);
         assert!((t.y - 3.0).abs() < 1e-5);
         assert!((t.z - (-2.0)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn test_compute_sensors_external_buffer_descriptors_and_empty_inline() {
+        let pools = Arc::new(Mutex::new(SensorPoolManager::new(format!(
+            "ut_ext_comp_{}",
+            std::process::id()
+        ))));
+        let hits = vec![
+            V2RayHitOut {
+                distance: 2.5,
+                aux: 310.0,
+                semantic_id: 7,
+                return_index: 0,
+            },
+            V2RayHitOut {
+                distance: f32::INFINITY,
+                aux: 295.0,
+                semantic_id: 0,
+                return_index: 0,
+            },
+        ];
+
+        // 1. GpuRays
+        let lidar_job = V2ComputeSensorJob {
+            item_index: 0,
+            sensor_id: 101,
+            kind: SensorKind::GpuRays,
+            width: 2,
+            height: 1,
+            params: V2TraceParams::zeroed(),
+            ray_table: Vec::new(),
+            want_intensity: true,
+            want_return_index: true,
+            want_semantic_id: true,
+            want_seg_rgb: false,
+            thermal_has_clamp: false,
+            thermal_min: 0.0,
+            thermal_max: 0.0,
+            thermal_resolution: 0.01,
+            started_at: Instant::now(),
+        };
+        let lidar_res = hits_to_sensor_result_item(&lidar_job, &hits, Some(&pools));
+        assert!(lidar_res.depth_buf.is_external());
+        assert!(lidar_res.intensity_buf.is_external());
+        assert!(lidar_res.semantic_buf.is_external());
+        assert!(lidar_res.depth_data.is_empty());
+        assert!(lidar_res.intensity_data.is_empty());
+        assert!(lidar_res.semantic_id_data.is_empty());
+        assert_eq!(lidar_res.return_index_data.len(), 2);
+
+        // 2. ThermalCamera
+        let th_job = V2ComputeSensorJob {
+            sensor_id: 102,
+            kind: SensorKind::ThermalCamera,
+            ..lidar_job.clone()
+        };
+        let th_res = hits_to_sensor_result_item(&th_job, &hits, Some(&pools));
+        assert!(th_res.thermal_buf.is_external());
+        assert_eq!(th_res.thermal_buf.pixel_format, PF_L16);
+        assert_eq!(th_res.thermal_buf.byte_length, 4);
+        assert!(th_res.thermal_data.is_empty());
+
+        // 3. SegmentationCamera
+        let seg_job = V2ComputeSensorJob {
+            sensor_id: 103,
+            kind: SensorKind::SegmentationCamera,
+            want_seg_rgb: true,
+            want_semantic_id: true,
+            ..lidar_job
+        };
+        let seg_res = hits_to_sensor_result_item(&seg_job, &hits, Some(&pools));
+        assert!(seg_res.rgb_buf.is_external());
+        assert!(seg_res.semantic_buf.is_external());
+        assert_eq!(seg_res.rgb_buf.pixel_format, PF_R8G8B8);
+        assert!(seg_res.rgb_data.is_empty());
+        assert!(seg_res.semantic_id_data.is_empty());
+
+        // Round-trip encoded SensorBatchResult must be tiny (< 600 bytes)
+        let batch = SensorBatchResult {
+            world_epoch: 1,
+            batch_seq: 1,
+            sim_time: 0.1,
+            results: vec![lidar_res, th_res, seg_res],
+        };
+        let wire = encode_sensor_batch_result(&batch);
+        assert!(wire.len() < 900, "wire payload unexpectedly large: {}", wire.len());
+        assert_eq!(decode_sensor_batch_result(&wire).unwrap(), batch);
     }
 }

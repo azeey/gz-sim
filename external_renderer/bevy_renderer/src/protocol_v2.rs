@@ -1133,6 +1133,88 @@ pub struct SensorBatchTrigger {
     pub items: Vec<SensorTriggerItem>,
 }
 
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum BufferKind {
+    #[default]
+    InlineCpu = 0,
+    PosixShmRing = 1,
+    IosurfaceRing = 2,
+    DmaBufRing = 3,
+    CudaIpcRing = 4,
+}
+
+impl BufferKind {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::PosixShmRing,
+            2 => Self::IosurfaceRing,
+            3 => Self::DmaBufRing,
+            4 => Self::CudaIpcRing,
+            _ => Self::InlineCpu,
+        }
+    }
+}
+
+/// Zero-copy external sensor plane descriptor matching
+/// `gz::rendering::remote::ExternalBufferDescriptor` byte-for-byte.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExternalBufferDescriptor {
+    pub kind: BufferKind,
+    pub pool_id: u32,
+    pub slot_index: u32,
+    pub generation: u32,
+    pub frame_seq: u64,
+    pub byte_offset: u64,
+    pub byte_length: u64,
+    pub width: u32,
+    pub height: u32,
+    pub stride_bytes: u32,
+    pub pixel_format: u32,
+    pub iosurface_id: u32,
+    pub dma_buf_fd: i32,
+    pub sync_timeline_val: u64,
+    pub pool_name: String,
+}
+
+impl Default for ExternalBufferDescriptor {
+    fn default() -> Self {
+        Self {
+            kind: BufferKind::InlineCpu,
+            pool_id: 0,
+            slot_index: 0,
+            generation: 0,
+            frame_seq: 0,
+            byte_offset: 0,
+            byte_length: 0,
+            width: 0,
+            height: 0,
+            stride_bytes: 0,
+            pixel_format: 0,
+            iosurface_id: 0,
+            dma_buf_fd: -1,
+            sync_timeline_val: 0,
+            pool_name: String::new(),
+        }
+    }
+}
+
+impl ExternalBufferDescriptor {
+    #[inline]
+    pub fn is_external(&self) -> bool {
+        self.kind != BufferKind::InlineCpu
+    }
+
+    #[inline]
+    pub fn encoded_size(&self) -> usize {
+        if self.kind == BufferKind::InlineCpu {
+            1
+        } else {
+            73 + self.pool_name.len()
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct SensorResultItem {
     pub sensor_id: u64,
@@ -1148,6 +1230,11 @@ pub struct SensorResultItem {
     pub return_index_data: Vec<u8>,
     pub semantic_id_data: Vec<u32>,
     pub thermal_data: Vec<u16>,
+    pub rgb_buf: ExternalBufferDescriptor,
+    pub depth_buf: ExternalBufferDescriptor,
+    pub intensity_buf: ExternalBufferDescriptor,
+    pub thermal_buf: ExternalBufferDescriptor,
+    pub semantic_buf: ExternalBufferDescriptor,
 }
 
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -2769,16 +2856,80 @@ pub fn decode_sensor_batch_trigger(data: &[u8]) -> Option<SensorBatchTrigger> {
     })
 }
 
+pub fn write_external_buffer_descriptor(w: &mut ByteWriter, d: &ExternalBufferDescriptor) {
+    w.write_u8(d.kind as u8);
+    if d.kind == BufferKind::InlineCpu {
+        return;
+    }
+    w.write_u32(d.pool_id);
+    w.write_u32(d.slot_index);
+    w.write_u32(d.generation);
+    w.write_u64(d.frame_seq);
+    w.write_u64(d.byte_offset);
+    w.write_u64(d.byte_length);
+    w.write_u32(d.width);
+    w.write_u32(d.height);
+    w.write_u32(d.stride_bytes);
+    w.write_u32(d.pixel_format);
+    w.write_u32(d.iosurface_id);
+    w.write_u32(d.dma_buf_fd as u32);
+    w.write_u64(d.sync_timeline_val);
+    w.write_string(&d.pool_name);
+}
+
+pub fn read_external_buffer_descriptor(r: &mut ByteReader) -> Option<ExternalBufferDescriptor> {
+    let kind = BufferKind::from_u8(r.read_u8()?);
+    if kind == BufferKind::InlineCpu {
+        return Some(ExternalBufferDescriptor::default());
+    }
+    let pool_id = r.read_u32()?;
+    let slot_index = r.read_u32()?;
+    let generation = r.read_u32()?;
+    let frame_seq = r.read_u64()?;
+    let byte_offset = r.read_u64()?;
+    let byte_length = r.read_u64()?;
+    let width = r.read_u32()?;
+    let height = r.read_u32()?;
+    let stride_bytes = r.read_u32()?;
+    let pixel_format = r.read_u32()?;
+    let iosurface_id = r.read_u32()?;
+    let dma_buf_fd = r.read_u32()? as i32;
+    let sync_timeline_val = r.read_u64()?;
+    let pool_name = r.read_string()?;
+    Some(ExternalBufferDescriptor {
+        kind,
+        pool_id,
+        slot_index,
+        generation,
+        frame_seq,
+        byte_offset,
+        byte_length,
+        width,
+        height,
+        stride_bytes,
+        pixel_format,
+        iosurface_id,
+        dma_buf_fd,
+        sync_timeline_val,
+        pool_name,
+    })
+}
+
 pub fn encode_sensor_batch_result(m: &SensorBatchResult) -> Vec<u8> {
-    let mut est = 64usize;
+    let mut est = 44usize;
     for res in &m.results {
-        est += 64
+        est += 53
             + res.rgb_data.len()
             + res.depth_data.len() * 4
             + res.intensity_data.len() * 4
             + res.return_index_data.len()
             + res.semantic_id_data.len() * 4
-            + res.thermal_data.len() * 2;
+            + res.thermal_data.len() * 2
+            + res.rgb_buf.encoded_size()
+            + res.depth_buf.encoded_size()
+            + res.intensity_buf.encoded_size()
+            + res.thermal_buf.encoded_size()
+            + res.semantic_buf.encoded_size();
     }
     let mut w = ByteWriter::with_capacity(est);
     w.begin_msg(MsgType::SensorBatchResult, 0);
@@ -2800,6 +2951,11 @@ pub fn encode_sensor_batch_result(m: &SensorBatchResult) -> Vec<u8> {
         w.write_bytes(&res.return_index_data);
         w.write_u32_vec(&res.semantic_id_data);
         w.write_u16_vec(&res.thermal_data);
+        write_external_buffer_descriptor(&mut w, &res.rgb_buf);
+        write_external_buffer_descriptor(&mut w, &res.depth_buf);
+        write_external_buffer_descriptor(&mut w, &res.intensity_buf);
+        write_external_buffer_descriptor(&mut w, &res.thermal_buf);
+        write_external_buffer_descriptor(&mut w, &res.semantic_buf);
     }
     w.finish_msg()
 }
@@ -2833,6 +2989,11 @@ pub fn decode_sensor_batch_result(data: &[u8]) -> Option<SensorBatchResult> {
             return_index_data: r.read_bytes()?,
             semantic_id_data: r.read_u32_vec()?,
             thermal_data: r.read_u16_vec()?,
+            rgb_buf: read_external_buffer_descriptor(&mut r)?,
+            depth_buf: read_external_buffer_descriptor(&mut r)?,
+            intensity_buf: read_external_buffer_descriptor(&mut r)?,
+            thermal_buf: read_external_buffer_descriptor(&mut r)?,
+            semantic_buf: read_external_buffer_descriptor(&mut r)?,
         });
     }
     Some(SensorBatchResult {
@@ -3422,12 +3583,54 @@ mod tests {
                 return_index_data: vec![0, 0],
                 semantic_id_data: vec![7, 0],
                 thermal_data: vec![30000, 34000],
+                rgb_buf: ExternalBufferDescriptor {
+                    kind: BufferKind::IosurfaceRing,
+                    pool_id: 42,
+                    slot_index: 2,
+                    generation: 3,
+                    frame_seq: 99,
+                    byte_offset: 16384,
+                    byte_length: 640 * 480 * 3,
+                    width: 640,
+                    height: 480,
+                    stride_bytes: 640 * 3,
+                    pixel_format: PF_R8G8B8,
+                    iosurface_id: 12345,
+                    dma_buf_fd: -1,
+                    sync_timeline_val: 99,
+                    pool_name: String::new(),
+                },
+                depth_buf: ExternalBufferDescriptor {
+                    kind: BufferKind::PosixShmRing,
+                    pool_id: 43,
+                    slot_index: 1,
+                    generation: 1,
+                    frame_seq: 100,
+                    byte_offset: 32768,
+                    byte_length: 640 * 480 * 4,
+                    width: 640,
+                    height: 480,
+                    stride_bytes: 640 * 4,
+                    pixel_format: PF_FLOAT32_R,
+                    iosurface_id: 0,
+                    dma_buf_fd: -1,
+                    sync_timeline_val: 100,
+                    pool_name: "/gz_sb_deadbeef_30_1".into(),
+                },
+                intensity_buf: ExternalBufferDescriptor::default(),
+                thermal_buf: ExternalBufferDescriptor::default(),
+                semantic_buf: ExternalBufferDescriptor::default(),
             }],
         };
+        let encoded_sbr = encode_sensor_batch_result(&sbr);
+        // Verify exact EncodedSize parity with RemoteProtocol.hh (1 byte InlineCpu, 73 + name bytes External)
+        assert_eq!(sbr.results[0].rgb_buf.encoded_size(), 73);
         assert_eq!(
-            decode_sensor_batch_result(&encode_sensor_batch_result(&sbr)).unwrap(),
-            sbr
+            sbr.results[0].depth_buf.encoded_size(),
+            73 + "/gz_sb_deadbeef_30_1".len()
         );
+        assert_eq!(sbr.results[0].intensity_buf.encoded_size(), 1);
+        assert_eq!(decode_sensor_batch_result(&encoded_sbr).unwrap(), sbr);
 
         let vp_cfg = ViewportConfig {
             client_id: 2,
