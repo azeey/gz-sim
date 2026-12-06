@@ -205,28 +205,66 @@ pub fn generate_texture_mipmaps_system(
             continue;
         }
 
-        let mut mip_count = 1u32;
         let mut cur_w = w;
         let mut cur_h = h;
-        let mut prev_level = data.clone();
-        // Reserve ~33% extra for full mip pyramid
+
+        // On wasm32, cap 2D material textures at 1024x1024 before building the mip
+        // pyramid (e.g. thor_table.glb's 6x 4096x4096 + 4x 2048x2048 maps drop from
+        // 596 MB -> 53 MB with zero visible loss on a 1280x720 browser canvas).
+        #[cfg(target_arch = "wasm32")]
+        {
+            const WASM_MAX_TEX_DIM: usize = 1024;
+            if cur_w > WASM_MAX_TEX_DIM || cur_h > WASM_MAX_TEX_DIM {
+                let mut resized = std::mem::take(data);
+                while cur_w > WASM_MAX_TEX_DIM || cur_h > WASM_MAX_TEX_DIM {
+                    let (next_level, nw, nh) = match kind {
+                        Kind::Rgba8Srgb => downsample_rgba8(&resized, cur_w, cur_h, true),
+                        Kind::Rgba8Unorm => downsample_rgba8(&resized, cur_w, cur_h, false),
+                        Kind::Rg8Unorm => downsample_nchan_unorm(&resized, cur_w, cur_h, 2),
+                        Kind::R8Unorm => downsample_nchan_unorm(&resized, cur_w, cur_h, 1),
+                    };
+                    resized = next_level;
+                    cur_w = nw;
+                    cur_h = nh;
+                }
+                *data = resized;
+                img.texture_descriptor.size.width = cur_w as u32;
+                img.texture_descriptor.size.height = cur_h as u32;
+            }
+        }
+
+        let mut mip_count = 1u32;
+        // Reserve ~33% extra for full mip pyramid without cloning level 0
         data.reserve(data.len() / 3 + 64);
 
+        let mut prev_level: Option<Vec<u8>> = None;
         while cur_w > 1 || cur_h > 1 {
+            let src: &[u8] = match prev_level.as_deref() {
+                Some(p) => p,
+                None => data.as_slice(),
+            };
             let (next_level, nw, nh) = match kind {
-                Kind::Rgba8Srgb => downsample_rgba8(&prev_level, cur_w, cur_h, true),
-                Kind::Rgba8Unorm => downsample_rgba8(&prev_level, cur_w, cur_h, false),
-                Kind::Rg8Unorm => downsample_nchan_unorm(&prev_level, cur_w, cur_h, 2),
-                Kind::R8Unorm => downsample_nchan_unorm(&prev_level, cur_w, cur_h, 1),
+                Kind::Rgba8Srgb => downsample_rgba8(src, cur_w, cur_h, true),
+                Kind::Rgba8Unorm => downsample_rgba8(src, cur_w, cur_h, false),
+                Kind::Rg8Unorm => downsample_nchan_unorm(src, cur_w, cur_h, 2),
+                Kind::R8Unorm => downsample_nchan_unorm(src, cur_w, cur_h, 1),
             };
             data.extend_from_slice(&next_level);
-            prev_level = next_level;
+            prev_level = Some(next_level);
             cur_w = nw;
             cur_h = nh;
             mip_count += 1;
         }
 
         img.texture_descriptor.mip_level_count = mip_count;
+
+        // On wasm32, hand 2D PBR material texture pixels zero-copy to WebGPU during
+        // ExtractSchedule so 350+ MB of decoded RGBA buffers are immediately freed
+        // from wasm32 linear memory after GPU upload.
+        #[cfg(target_arch = "wasm32")]
+        {
+            img.asset_usage = bevy::asset::RenderAssetUsages::RENDER_WORLD;
+        }
 
         // Ensure trilinear + tier-configured anisotropic filtering on the sampler
         match &mut img.sampler {

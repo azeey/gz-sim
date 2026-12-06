@@ -64,6 +64,7 @@ enum WebCmd {
     SetFeature { mask: u32, values: u32 },
     SetExposureEv(f32),
     SetIblIntensity(f32),
+    SetEnvMap(String),
     ResetDefaults,
     SetCameraPose {
         pos_gz: Vec3,
@@ -290,6 +291,7 @@ struct WebOverlayState {
     cached_meta_geom_ver: u64,
     cached_meta_mesh_count: usize,
     meta_refresh_countdown: u32,
+    geom_refresh_cooldown: u32,
     last_frame_at: Instant,
     ema_frame_ms: f32,
 }
@@ -310,6 +312,7 @@ impl Default for WebOverlayState {
             cached_meta_geom_ver: u64::MAX,
             cached_meta_mesh_count: usize::MAX,
             meta_refresh_countdown: 0,
+            geom_refresh_cooldown: 0,
             last_frame_at: Instant::now(),
             ema_frame_ms: 16.6,
         }
@@ -534,6 +537,7 @@ fn web_bridge_input_system(
     mut quality: ResMut<QualityState>,
     mut gi: ResMut<GiBakeState>,
     mut images: ResMut<Assets<Image>>,
+    mut web_assets: ResMut<WebAssetQueue>,
     mut orbit: ResMut<OrbitCameraState>,
     mut overlay: ResMut<WebOverlayState>,
     mut cam_q: Query<(&mut Transform, &mut Projection), With<MainViewportCamera>>,
@@ -583,6 +587,9 @@ fn web_bridge_input_system(
                     ..Default::default()
                 };
                 let _ = state.apply_renderer_settings_req(&req, &mut quality, &mut gi, &mut images);
+            }
+            WebCmd::SetEnvMap(url) => {
+                state.set_web_env_map(&url, &mut quality, &mut images, &mut web_assets);
             }
             WebCmd::ResetDefaults => {
                 let req = RendererSettingsRequest {
@@ -688,10 +695,17 @@ fn web_bridge_publish_and_overlay_system(
         .unwrap_or_else(|_| bevy_camera_transform_to_gz_pose(&orbit.compute_transform()));
     let cam_pose_json = format_camera_pose_json(&cam_pose, orbit.hfov_rad as f64, width, height);
 
-    // 2. Refresh SceneMeta + two-level SAH BVH when geometry changes or meshes finish streaming
+    // 2. Refresh SceneMeta + two-level SAH BVH when geometry changes or meshes finish streaming.
+    // Immediate when mesh count changes, selection wireframe is active, or cache is empty;
+    // gently throttled to ~15 Hz during steady-state dynamic motion so 171-mesh worlds stay 60 FPS.
     let mesh_count = mesh_inst_q.iter().count();
-    let need_meta_refresh = overlay.cached_meta_geom_ver != sync.geometry_version
-        || overlay.cached_meta_mesh_count != mesh_count
+    let geom_changed = overlay.cached_meta_geom_ver != sync.geometry_version;
+    let urgent_refresh = overlay.cached_meta_mesh_count != mesh_count
+        || overlay.cached_entries.is_empty()
+        || (geom_changed && overlay.selected_entity_id.is_some());
+    let throttled_geom_refresh = geom_changed && overlay.geom_refresh_cooldown == 0;
+    let need_meta_refresh = urgent_refresh
+        || throttled_geom_refresh
         || overlay.meta_refresh_countdown == 0;
 
     let mut new_entities_json: Option<String> = None;
@@ -728,9 +742,11 @@ fn web_bridge_publish_and_overlay_system(
         }
         overlay.cached_meta_geom_ver = sync.geometry_version;
         overlay.cached_meta_mesh_count = mesh_count;
-        overlay.meta_refresh_countdown = 15; // periodic refresh while async glTFs finish loading
+        overlay.meta_refresh_countdown = 30;
+        overlay.geom_refresh_cooldown = 4;
     } else {
         overlay.meta_refresh_countdown = overlay.meta_refresh_countdown.saturating_sub(1);
+        overlay.geom_refresh_cooldown = overlay.geom_refresh_cooldown.saturating_sub(1);
     }
 
     // 3. Update Selection AABB Wireframe overlay
@@ -891,9 +907,10 @@ fn launch_bevy_v2_app(
     let mut quality = QualityState::default();
     quality.tier = initial_tier;
     quality.flags = initial_tier.default_flags();
-    quality.world_has_sky = !env_map_url.trim().is_empty()
-        && !env_map_url.trim().eq_ignore_ascii_case("none")
-        && !env_map_url.trim().eq_ignore_ascii_case("off");
+    // Driven authoritatively by SDF `<sky>` (`SceneConfigDelta::sky_enabled`) so interior
+    // worlds like `warehouse_intralogistics` keep `world_has_sky = false` while outdoor/studio
+    // worlds like `damaged_helmet` render the visible HDRI Skybox.
+    quality.world_has_sky = false;
 
     let aniso = initial_tier.anisotropy();
     let mut default_sampler = ImageSamplerDescriptor::linear();
@@ -1053,6 +1070,7 @@ pub fn start_bevy_v2_sab(
     if APP_STARTED.set(()).is_err() {
         info!("[bevy-v2-sab] Re-attaching SharedArrayBuffer transport to running Bevy app");
         push_cmd(WebCmd::ReattachSab);
+        push_cmd(WebCmd::SetEnvMap(env_map_url.to_string()));
         return;
     }
 
@@ -1063,6 +1081,11 @@ pub fn start_bevy_v2_sab(
         env_map_url,
         quality_str,
     );
+}
+
+#[wasm_bindgen]
+pub fn set_env_map(url: &str) {
+    push_cmd(WebCmd::SetEnvMap(url.to_string()));
 }
 
 #[wasm_bindgen]

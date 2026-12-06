@@ -638,7 +638,7 @@ mod wasm_impl {
         in_flight_gltf: HashSet<String>,
         in_flight_mesh: HashSet<String>,
         in_flight_tex: HashSet<(String, bool)>,
-        in_flight_hdr: HashSet<String>,
+        in_flight_hdr: Arc<Mutex<HashSet<String>>>,
     }
 
     impl WebAssetQueue {
@@ -666,7 +666,7 @@ mod wasm_impl {
                 in_flight_gltf: HashSet::new(),
                 in_flight_mesh: HashSet::new(),
                 in_flight_tex: HashSet::new(),
-                in_flight_hdr: HashSet::new(),
+                in_flight_hdr: Arc::new(Mutex::new(HashSet::new())),
             }
         }
 
@@ -762,14 +762,21 @@ mod wasm_impl {
             if trimmed.is_empty() {
                 return;
             }
-            if !self.in_flight_hdr.insert(trimmed.to_string()) {
-                return;
+            if let Ok(mut g) = self.in_flight_hdr.lock() {
+                if !g.insert(trimmed.to_string()) {
+                    return;
+                }
             }
             let url = build_asset_resolve_url(&self.asset_base_url, trimmed, false);
             let label = trimmed.to_string();
             let tx = self.tx.clone();
+            let in_flight = self.in_flight_hdr.clone();
             wasm_bindgen_futures::spawn_local(async move {
-                match fetch_bytes(&url).await {
+                let res = fetch_bytes(&url).await;
+                if let Ok(mut g) = in_flight.lock() {
+                    g.remove(&label);
+                }
+                match res {
                     Ok((_, bytes)) => {
                         let _ = tx.send(WebAssetEvent::HdrBytes {
                             label,

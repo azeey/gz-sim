@@ -3126,8 +3126,10 @@ pub fn apply_rolling_shutter_compensation(
 pub(crate) struct V2BvhCache {
     blas_cache: HashMap<AssetId<Mesh>, BlasEntry>,
     blas_empty: HashSet<AssetId<Mesh>>,
-    blas_nodes: Vec<V2BvhNode>,
-    blas_tris: Vec<V2Tri>,
+    /// Arc-wrapped so cloning `V2BvhCache` snapshots for Wasm picking / async WebGPU
+    /// sensor batches is O(1) (0 bytes copied on 487k-tri BLAS arrays!).
+    blas_nodes: Arc<Vec<V2BvhNode>>,
+    blas_tris: Arc<Vec<V2Tri>>,
     blas_version: u64,
     tlas_nodes: Vec<V2BvhNode>,
     #[allow(dead_code)]
@@ -3138,6 +3140,21 @@ pub(crate) struct V2BvhCache {
 }
 
 impl V2BvhCache {
+    /// Free all BLAS/TLAS arrays on full world reset while strictly advancing
+    /// `blas_version` and `tlas_version` so cached GPU buffers never alias stale versions.
+    pub(crate) fn reset_preserving_versions(&mut self) {
+        self.blas_cache.clear();
+        self.blas_empty.clear();
+        self.blas_nodes = Arc::new(Vec::new());
+        self.blas_tris = Arc::new(Vec::new());
+        self.blas_version = self.blas_version.wrapping_add(1).max(1);
+        self.tlas_nodes.clear();
+        self.tlas_gpu_instances.clear();
+        self.tlas_cpu_instances.clear();
+        self.tlas_version = self.tlas_version.wrapping_add(1).max(1);
+        self.tlas_cache_key = None;
+    }
+
     fn ensure_blas(&mut self, mesh_id: AssetId<Mesh>, meshes: &Assets<Mesh>) -> Option<BlasEntry> {
         if let Some(&entry) = self.blas_cache.get(&mesh_id) {
             return Some(entry);
@@ -3170,11 +3187,14 @@ impl V2BvhCache {
             });
         }
         let (nodes, ordered) = build_flat_bvh(&mut prims, 4);
-        let node_offset = self.blas_nodes.len() as u32;
-        let tri_offset = self.blas_tris.len() as u32;
-        self.blas_nodes.extend(nodes);
+        let blas_nodes_mut = Arc::make_mut(&mut self.blas_nodes);
+        let blas_tris_mut = Arc::make_mut(&mut self.blas_tris);
+        let node_offset = blas_nodes_mut.len() as u32;
+        let tri_offset = blas_tris_mut.len() as u32;
+        blas_nodes_mut.extend(nodes);
+        blas_tris_mut.reserve(ordered.len());
         for orig_idx in ordered {
-            self.blas_tris.push(raw_tris[orig_idx]);
+            blas_tris_mut.push(raw_tris[orig_idx]);
         }
         let entry = BlasEntry {
             node_offset,
@@ -4214,6 +4234,15 @@ struct PendingWebGltf {
 }
 
 #[cfg(target_arch = "wasm32")]
+#[derive(Clone)]
+struct CachedWebHdr {
+    ibl_cubemap: Handle<Image>,
+    sky_cubemap: Handle<Image>,
+    sun: Option<crate::env_map::ExtractedSun>,
+    sky: Arc<crate::env_map::SkyEquirect>,
+}
+
+#[cfg(target_arch = "wasm32")]
 struct PendingWebMesh {
     ns_prefix: String,
     node_id: u64,
@@ -4269,6 +4298,8 @@ pub struct V2ServerState {
     pending_web_meshes: HashMap<String, Vec<PendingWebMesh>>,
     #[cfg(target_arch = "wasm32")]
     pending_web_textures: HashMap<(String, bool), Vec<PendingWebTexture>>,
+    #[cfg(target_arch = "wasm32")]
+    web_hdr_cache: HashMap<String, CachedWebHdr>,
     bvh: V2BvhCache,
     #[cfg(not(target_arch = "wasm32"))]
     rt_gpu: Arc<Mutex<V2RaytraceGpuState>>,
@@ -4366,6 +4397,8 @@ impl V2ServerState {
             pending_web_meshes: HashMap::new(),
             #[cfg(target_arch = "wasm32")]
             pending_web_textures: HashMap::new(),
+            #[cfg(target_arch = "wasm32")]
+            web_hdr_cache: HashMap::new(),
             bvh: V2BvhCache::default(),
             #[cfg(not(target_arch = "wasm32"))]
             rt_gpu: Arc::new(Mutex::new(V2RaytraceGpuState::default())),
@@ -4562,6 +4595,9 @@ impl V2ServerState {
                     e.despawn();
                 }
             }
+        }
+        if ns_prefix == "world" {
+            self.bvh.reset_preserving_versions();
         }
     }
 
@@ -4886,7 +4922,11 @@ impl V2ServerState {
             quality.ambient_brightness = 280.0;
         }
         if cfg.has_sky {
-            quality.world_has_sky = cfg.sky_enabled != 0;
+            let new_sky = cfg.sky_enabled != 0;
+            if quality.world_has_sky != new_sky {
+                quality.world_has_sky = new_sky;
+                quality.env_map_dirty = true;
+            }
         }
 
         // Photorealism PropertyKV extensions for environment / camera
@@ -4969,12 +5009,25 @@ impl V2ServerState {
                 }
                 #[cfg(target_arch = "wasm32")]
                 {
-                    // Provide immediate studio IBL while the real HDRI downloads over HTTP.
-                    let studio = crate::env_map::synthesize_studio_environment(amb_arr, bg_arr, 128);
-                    quality.env_map_cubemap = Some(images.add(studio));
-                    quality.env_map_is_default = true;
-                    if let Some(ref hdr_uri) = target_key {
-                        web_assets.request_hdr_bytes(hdr_uri, false);
+                    if let Some(cached) = target_key
+                        .as_deref()
+                        .and_then(|u| self.web_hdr_cache.get(u))
+                        .cloned()
+                    {
+                        quality.env_map_cubemap = Some(cached.ibl_cubemap);
+                        quality.env_sky_cubemap = Some(cached.sky_cubemap);
+                        quality.env_sun = cached.sun;
+                        quality.env_sky = Some(cached.sky);
+                        quality.env_map_is_default = false;
+                    } else {
+                        // Provide immediate studio IBL while the real HDRI downloads over HTTP.
+                        let studio =
+                            crate::env_map::synthesize_studio_environment(amb_arr, bg_arr, 128);
+                        quality.env_map_cubemap = Some(images.add(studio));
+                        quality.env_map_is_default = true;
+                        if let Some(ref hdr_uri) = target_key {
+                            web_assets.request_hdr_bytes(hdr_uri, false);
+                        }
                     }
                 }
             }
@@ -8110,6 +8163,83 @@ impl V2ServerState {
             self.last_sensor_batch_seq,
             is_sab,
         )
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn set_web_env_map(
+        &mut self,
+        url: &str,
+        quality: &mut QualityState,
+        images: &mut Assets<Image>,
+        web_assets: &mut WebAssetQueue,
+    ) {
+        let trimmed = url.trim();
+        let amb_arr = if self.has_world_scene_config && self.last_world_scene_config.has_ambient {
+            self.last_world_scene_config.ambient
+        } else {
+            [0.4, 0.4, 0.4, 1.0]
+        };
+        let bg_arr = if self.has_world_scene_config && self.last_world_scene_config.has_background {
+            self.last_world_scene_config.background
+        } else {
+            [0.2, 0.2, 0.2, 1.0]
+        };
+
+        if trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("off") {
+            quality.env_map_override = EnvMapOverride::Disabled;
+            quality.env_map_path = None;
+            quality.env_map_cubemap = None;
+            quality.env_sky_cubemap = None;
+            quality.env_sun = None;
+            quality.env_sky = None;
+            quality.env_map_is_default = false;
+        } else if trimmed.is_empty() {
+            let key = format!(
+                "__default_studio__:{:.3},{:.3},{:.3}|{:.3},{:.3},{:.3}",
+                amb_arr[0], amb_arr[1], amb_arr[2], bg_arr[0], bg_arr[1], bg_arr[2]
+            );
+            let studio = crate::env_map::synthesize_studio_environment(amb_arr, bg_arr, 128);
+            quality.env_map_override = EnvMapOverride::Auto;
+            quality.env_map_path = Some(key);
+            quality.env_map_cubemap = Some(images.add(studio));
+            quality.env_sky_cubemap = None;
+            quality.env_sun = None;
+            quality.env_sky = None;
+            quality.env_map_is_default = true;
+            if quality.ibl_intensity_override.is_none() {
+                quality.env_map_intensity = crate::env_map::default_studio_ibl_intensity(amb_arr);
+            }
+        } else {
+            quality.env_map_override = EnvMapOverride::Path(trimmed.to_string());
+            if let Some(cached) = self.web_hdr_cache.get(trimmed).cloned() {
+                quality.env_map_cubemap = Some(cached.ibl_cubemap);
+                quality.env_sky_cubemap = Some(cached.sky_cubemap);
+                quality.env_sun = cached.sun;
+                quality.env_sky = Some(cached.sky);
+                quality.env_map_path = Some(trimmed.to_string());
+                quality.env_map_is_default = false;
+            } else {
+                // Immediate studio fallback while the new HDRI downloads over HTTP.
+                let studio = crate::env_map::synthesize_studio_environment(amb_arr, bg_arr, 128);
+                quality.env_map_cubemap = Some(images.add(studio));
+                quality.env_sky_cubemap = None;
+                quality.env_sun = None;
+                quality.env_sky = None;
+                quality.env_map_path = Some(trimmed.to_string());
+                quality.env_map_is_default = true;
+                web_assets.request_hdr_bytes(trimmed, false);
+            }
+            if let Some(inten) = quality.ibl_intensity_override {
+                quality.env_map_intensity = inten;
+            }
+        }
+        if let Some(ref mut defs) = self.initial_defaults {
+            defs.env_map_override = quality.env_map_override.clone();
+        }
+        quality.env_map_dirty = true;
+        quality.dirty = true;
+        self.quality_sync_ver = self.quality_sync_ver.wrapping_add(1);
+        self.env_warmup_ticks = self.env_warmup_ticks.max(4);
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -11440,32 +11570,52 @@ pub(crate) fn drain_web_assets_system(
             WebAssetEvent::HdrBytes {
                 label,
                 bytes,
-                is_startup_override,
+                is_startup_override: _,
             } => {
                 if let Some(env) = crate::env_map::load_environment_from_bytes(&label, &bytes, 256)
                 {
                     let ibl = images.add(env.ibl_cubemap);
-                    quality.env_sky_cubemap =
-                        Some(env.sky_cubemap.map_or_else(|| ibl.clone(), |s| images.add(s)));
-                    quality.env_map_cubemap = Some(ibl);
-                    quality.env_sun = env.sun;
-                    quality.env_sky = Some(env.sky);
-                    quality.env_map_path = Some(label.clone());
-                    quality.env_map_is_default = false;
-                    if is_startup_override {
-                        quality.world_has_sky = true;
+                    let sky_cubemap = env
+                        .sky_cubemap
+                        .map_or_else(|| ibl.clone(), |s| images.add(s));
+                    let cached = CachedWebHdr {
+                        ibl_cubemap: ibl,
+                        sky_cubemap,
+                        sun: env.sun,
+                        sky: env.sky,
+                    };
+                    state.web_hdr_cache.insert(label.clone(), cached.clone());
+
+                    // Only apply onto active QualityState if this HDRI is still the active
+                    // requested target (prevents stale async fetches from clobbering hot switches).
+                    let still_requested = matches!(
+                        &quality.env_map_override,
+                        EnvMapOverride::Path(p) if p == &label
+                    ) || quality.env_map_path.as_deref() == Some(label.as_str());
+
+                    if still_requested {
+                        quality.env_map_cubemap = Some(cached.ibl_cubemap);
+                        quality.env_sky_cubemap = Some(cached.sky_cubemap);
+                        quality.env_sun = cached.sun;
+                        quality.env_sky = Some(cached.sky);
+                        quality.env_map_path = Some(label.clone());
+                        quality.env_map_is_default = false;
+                        if let Some(inten) = quality.ibl_intensity_override {
+                            quality.env_map_intensity = inten;
+                        }
+                        quality.env_map_dirty = true;
+                        quality.dirty = true;
+                        state.quality_sync_ver = state.quality_sync_ver.wrapping_add(1);
+                        state.env_warmup_ticks = state.env_warmup_ticks.max(4);
+                        info!(
+                            "[bevy-v2-web] Loaded HDR environment '{label}' (intensity={:.1}, sky={})",
+                            quality.env_map_intensity, quality.world_has_sky
+                        );
+                    } else {
+                        info!(
+                            "[bevy-v2-web] Cached HDR environment '{label}' for future hot switches"
+                        );
                     }
-                    if let Some(inten) = quality.ibl_intensity_override {
-                        quality.env_map_intensity = inten;
-                    }
-                    quality.env_map_dirty = true;
-                    quality.dirty = true;
-                    state.quality_sync_ver = state.quality_sync_ver.wrapping_add(1);
-                    state.env_warmup_ticks = state.env_warmup_ticks.max(4);
-                    info!(
-                        "[bevy-v2-web] Loaded HDR environment '{label}' (intensity={:.1})",
-                        quality.env_map_intensity
-                    );
                 } else {
                     warn!("[bevy-v2-web] Failed to decode HDR environment '{label}'");
                 }
@@ -13232,8 +13382,11 @@ impl WasmSensorGpuState {
         dev: &wgpu::Device,
         queue: &wgpu::Queue,
         bvh: &V2BvhCache,
-    ) {
+    ) -> bool {
         self.ensure_rt(dev);
+
+        let limits = dev.limits();
+        let max_bind = (limits.max_storage_buffer_binding_size as u64).min(limits.max_buffer_size);
 
         if self.blas_nodes_buf.is_none() || self.blas_version != bvh.blas_version {
             let dummy_node = [V2BvhNode::zeroed()];
@@ -13248,16 +13401,25 @@ impl WasmSensorGpuState {
             } else {
                 bytemuck::cast_slice(&bvh.blas_tris)
             };
+            let n_size = nbytes.len().max(32) as u64;
+            let t_size = tbytes.len().max(48) as u64;
+            if n_size > max_bind || t_size > max_bind {
+                warn!(
+                    "[bevy-v2-web] BLAS buffers ({} B nodes, {} B tris) exceed WebGPU storage limit ({} B); falling back to CPU BVH raytrace",
+                    n_size, t_size, max_bind
+                );
+                return false;
+            }
             let nb = dev.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("gz_v2_wasm_blas_nodes"),
-                size: nbytes.len().max(32) as u64,
+                size: n_size,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
             queue.write_buffer(&nb, 0, nbytes);
             let tb = dev.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("gz_v2_wasm_blas_tris"),
-                size: tbytes.len().max(48) as u64,
+                size: t_size,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
@@ -13281,8 +13443,12 @@ impl WasmSensorGpuState {
                 bytemuck::cast_slice(&bvh.tlas_gpu_instances)
             };
             let need_n = (nbytes.len().max(32)) as u64;
+            let need_i = (ibytes.len().max(144)) as u64;
+            if need_n > max_bind || need_i > max_bind {
+                return false;
+            }
             if self.tlas_nodes_buf.is_none() || self.tlas_nodes_cap < need_n {
-                let cap = need_n.next_power_of_two().max(1024);
+                let cap = need_n.next_power_of_two().max(1024).min(max_bind);
                 self.tlas_nodes_buf = Some(dev.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("gz_v2_wasm_tlas_nodes"),
                     size: cap,
@@ -13293,9 +13459,8 @@ impl WasmSensorGpuState {
             }
             queue.write_buffer(self.tlas_nodes_buf.as_ref().unwrap(), 0, nbytes);
 
-            let need_i = (ibytes.len().max(144)) as u64;
             if self.tlas_inst_buf.is_none() || self.tlas_inst_cap < need_i {
-                let cap = need_i.next_power_of_two().max(1024);
+                let cap = need_i.next_power_of_two().max(1024).min(max_bind);
                 self.tlas_inst_buf = Some(dev.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("gz_v2_wasm_tlas_insts"),
                     size: cap,
@@ -13307,6 +13472,7 @@ impl WasmSensorGpuState {
             queue.write_buffer(self.tlas_inst_buf.as_ref().unwrap(), 0, ibytes);
             self.tlas_version = bvh.tlas_version;
         }
+        true
     }
 
     /// Encode a single compute raytrace job using fresh per-job params/ray-table/output/staging
@@ -13794,16 +13960,23 @@ fn execute_wasm_compute_batch_async(
             Vec::with_capacity(compute_jobs.len());
         WASM_SENSOR_GPU.with(|cell| {
             let mut gpu = cell.borrow_mut();
-            gpu.upload_bvh_if_needed(dev, queue, bvh);
+            let uploaded = gpu.upload_bvh_if_needed(dev, queue, bvh);
             for job in compute_jobs {
-                if let Some((staging, out_bytes)) =
-                    gpu.encode_raytrace_fresh(dev, queue, &job.params, &job.ray_table, &mut encoder)
-                {
-                    encoded_jobs.push((job, staging, out_bytes));
-                } else {
-                    let item = wasm_hits_to_sensor_result_item(&job, &[]);
-                    precomputed.push((job.item_index, item));
+                if uploaded {
+                    if let Some((staging, out_bytes)) = gpu.encode_raytrace_fresh(
+                        dev,
+                        queue,
+                        &job.params,
+                        &job.ray_table,
+                        &mut encoder,
+                    ) {
+                        encoded_jobs.push((job, staging, out_bytes));
+                        continue;
+                    }
                 }
+                let hits = bvh.trace_rays_cpu(&job.params, &job.ray_table);
+                let item = wasm_hits_to_sensor_result_item(&job, &hits);
+                precomputed.push((job.item_index, item));
             }
         });
 
@@ -14015,20 +14188,23 @@ fn v2_wasm_render_finish_system(
         if let Some(ref bvh) = sb.bvh_snap {
             WASM_SENSOR_GPU.with(|cell| {
                 let mut gpu = cell.borrow_mut();
-                gpu.upload_bvh_if_needed(dev, queue, bvh);
+                let uploaded = gpu.upload_bvh_if_needed(dev, queue, bvh);
                 for cjob in sb.compute_jobs {
-                    if let Some((staging, out_bytes)) = gpu.encode_raytrace_fresh(
-                        dev,
-                        queue,
-                        &cjob.params,
-                        &cjob.ray_table,
-                        &mut encoder,
-                    ) {
-                        raw_compute.push((cjob, staging, out_bytes));
-                    } else {
-                        let item = wasm_hits_to_sensor_result_item(&cjob, &[]);
-                        precomputed.push((cjob.item_index, item));
+                    if uploaded {
+                        if let Some((staging, out_bytes)) = gpu.encode_raytrace_fresh(
+                            dev,
+                            queue,
+                            &cjob.params,
+                            &cjob.ray_table,
+                            &mut encoder,
+                        ) {
+                            raw_compute.push((cjob, staging, out_bytes));
+                            continue;
+                        }
                     }
+                    let hits = bvh.trace_rays_cpu(&cjob.params, &cjob.ray_table);
+                    let item = wasm_hits_to_sensor_result_item(&cjob, &hits);
+                    precomputed.push((cjob.item_index, item));
                 }
             });
         } else {
@@ -15748,5 +15924,50 @@ mod tests {
         let c2_after = world.get::<Cascades>(sun2).unwrap();
         assert_eq!(c2_after.cascades[&rgbd_cam].len(), 4);
         assert_eq!(c2_after.cascades[&depth_cam].len(), 0);
+    }
+
+    #[test]
+    fn test_bvh_cache_arc_shared_blas_and_reset_versions() {
+        let mut meshes = Assets::<Mesh>::default();
+        let box_h = meshes.add(Mesh::from(Cuboid::new(1.0, 1.0, 1.0)));
+        let box_id = box_h.id();
+
+        let make_snap = |tx: f32| MeshInstanceSnap {
+            mesh_id: box_id,
+            world_mat: Mat4::from_translation(Vec3::new(tx, 0.0, 0.0)),
+            visibility_mask: 0xFFFF_FFFF,
+            entity_id: 10,
+            visual_id: 100,
+            visual_name: "cube".to_string(),
+            label: 0,
+            instance_id: 1,
+            has_temperature: false,
+            temperature: 288.15,
+            reflectivity: 0.5,
+            lin_vel_bevy: Vec3::ZERO,
+            ang_vel_bevy: Vec3::ZERO,
+        };
+
+        let mut cache = V2BvhCache::default();
+        cache.rebuild_tlas_if_needed(1, &meshes, &[make_snap(0.0)]);
+        assert!(!cache.blas_nodes.is_empty());
+        assert!(!cache.blas_tris.is_empty());
+        let snap1 = cache.clone();
+
+        // Moving an existing instance rebuilds only TLAS while sharing BLAS Arcs with 0 bytes copied!
+        cache.rebuild_tlas_if_needed(2, &meshes, &[make_snap(3.0)]);
+        assert!(Arc::ptr_eq(&cache.blas_nodes, &snap1.blas_nodes));
+        assert!(Arc::ptr_eq(&cache.blas_tris, &snap1.blas_tris));
+        assert_ne!(cache.tlas_version, snap1.tlas_version);
+
+        // Resetting on world switch frees BLAS/TLAS memory while monotonically advancing versions.
+        let prev_blas_v = cache.blas_version;
+        let prev_tlas_v = cache.tlas_version;
+        cache.reset_preserving_versions();
+        assert!(cache.blas_nodes.is_empty());
+        assert!(cache.blas_tris.is_empty());
+        assert!(cache.tlas_nodes.is_empty());
+        assert!(cache.blas_version > prev_blas_v);
+        assert!(cache.tlas_version > prev_tlas_v);
     }
 }
