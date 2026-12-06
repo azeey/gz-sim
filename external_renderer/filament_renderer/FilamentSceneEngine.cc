@@ -641,11 +641,11 @@ bool FilamentSceneEngine::Init()
 
   this->activeBackend_ = filament::Engine::Backend::OPENGL;
   filament::Engine::Config cfg;
-  cfg.driverHandleArenaSizeMB = 16;
-  cfg.perRenderPassArenaSizeMB = 8;
-  cfg.perFrameCommandsSizeMB = 6;
-  cfg.minCommandBufferSizeMB = 2;
-  cfg.commandBufferSizeMB = 8;
+  cfg.driverHandleArenaSizeMB = 32;
+  cfg.perRenderPassArenaSizeMB = 16;
+  cfg.perFrameCommandsSizeMB = 12;
+  cfg.minCommandBufferSizeMB = 4;
+  cfg.commandBufferSizeMB = 12;
   cfg.enableMultipleDirectionalLights = true;
 
   this->engine_ = filament::Engine::Builder()
@@ -1385,12 +1385,13 @@ struct MiniJsonParser
 };
 
 void CollectGltfNormalOnlyBlobKeys(
-    const std::vector<uint8_t> &_gltfBytes,
+    const uint8_t *_gltfBytes,
+    size_t _gltfLen,
     const std::unordered_map<std::string, std::vector<uint8_t>> &_externalFiles,
     std::unordered_set<uint64_t> &_outKeys)
 {
   _outKeys.clear();
-  if (_gltfBytes.size() < 4u)
+  if (!_gltfBytes || _gltfLen < 4u)
     return;
 
   const char *jsonPtr = nullptr;
@@ -1398,36 +1399,36 @@ void CollectGltfNormalOnlyBlobKeys(
   const uint8_t *binPtr = nullptr;
   size_t binLen = 0u;
 
-  if (_gltfBytes.size() >= 20u &&
-      std::memcmp(_gltfBytes.data(), "glTF", 4) == 0)
+  if (_gltfLen >= 20u &&
+      std::memcmp(_gltfBytes, "glTF", 4) == 0)
   {
     auto rd32 = [&](size_t off) -> uint32_t {
       uint32_t v = 0;
-      std::memcpy(&v, _gltfBytes.data() + off, 4);
+      std::memcpy(&v, _gltfBytes + off, 4);
       return v;
     };
     const uint32_t jLen = rd32(12);
     const uint32_t jType = rd32(16);
-    if (jType != 0x4E4F534Au || 20u + jLen > _gltfBytes.size())
+    if (jType != 0x4E4F534Au || 20u + jLen > _gltfLen)
       return;
-    jsonPtr = reinterpret_cast<const char *>(_gltfBytes.data() + 20u);
+    jsonPtr = reinterpret_cast<const char *>(_gltfBytes + 20u);
     jsonLen = jLen;
     const size_t binOff = 20u + jLen;
-    if (binOff + 8u <= _gltfBytes.size())
+    if (binOff + 8u <= _gltfLen)
     {
       const uint32_t bLen = rd32(binOff);
       const uint32_t bType = rd32(binOff + 4u);
-      if (bType == 0x004E4942u && binOff + 8u + bLen <= _gltfBytes.size())
+      if (bType == 0x004E4942u && binOff + 8u + bLen <= _gltfLen)
       {
-        binPtr = _gltfBytes.data() + binOff + 8u;
+        binPtr = _gltfBytes + binOff + 8u;
         binLen = bLen;
       }
     }
   }
   else
   {
-    jsonPtr = reinterpret_cast<const char *>(_gltfBytes.data());
-    jsonLen = _gltfBytes.size();
+    jsonPtr = reinterpret_cast<const char *>(_gltfBytes);
+    jsonLen = _gltfLen;
   }
 
   MiniJson root;
@@ -1947,11 +1948,13 @@ void FilamentSceneEngine::ResetQualityDefaults()
 {
   this->quality_ = this->defaultQuality_;
   // Match Bevy (remote_v2.rs): preserve the loaded HDRI default intensity
-  // (1000 lux) unless an explicit CLI override was provided at startup.
+  // (e.g. 1000 lux on DamagedHelmet, 450 lux on Warehouse) unless an explicit
+  // CLI override was provided at startup.
   if (this->hasHdrSource_)
   {
-    this->quality_.iblIntensityLux =
-        this->hasCliIblOverride_ ? this->opts_.iblIntensityLux : 1000.0f;
+    this->quality_.iblIntensityLux = this->hasCliIblOverride_
+                                         ? this->opts_.iblIntensityLux
+                                         : this->hdrDefaultIblLux_;
   }
   this->opts_.hasIblIntensityOverride = true;
   this->RebuildColorGrading();
@@ -2317,6 +2320,8 @@ bool FilamentSceneEngine::LoadEnvironmentFromEquirect(
 
   this->loadedHdrPath_ = _cacheKey;
   this->hasHdrSource_ = true;
+  this->hdrDefaultIblLux_ =
+      (this->quality_.iblIntensityLux > 1.0f) ? this->quality_.iblIntensityLux : 1000.0f;
 
   this->hdrSkybox_ = filament::Skybox::Builder()
                          .environment(this->envCubeTex_)
@@ -2743,6 +2748,12 @@ bool FilamentSceneEngine::HasCachedGltf(const std::string &_cacheKey) const
   return this->gltfCache_.find(_cacheKey) != this->gltfCache_.end();
 }
 
+bool FilamentSceneEngine::HasCachedCpuMesh(const std::string &_cacheKey) const
+{
+  auto it = this->assimpMeshCache_.find(_cacheKey);
+  return it != this->assimpMeshCache_.end() && !it->second.empty();
+}
+
 filament::Texture *FilamentSceneEngine::LoadTexture2DFromMemory(
     const std::string &_cacheKey,
     const uint8_t *_bytes,
@@ -2802,6 +2813,11 @@ filament::Texture *FilamentSceneEngine::LoadTexture2DFromMemory(
                     filament::Texture::Type::UBYTE, &FreeArrayBuffer<uint8_t>));
   if (levels > 1u)
     tex->generateMipmaps(*this->engine_);
+#ifdef __EMSCRIPTEN__
+  // Upload immediately and release CPU RGBA buffer from Wasm linear memory.
+  this->engine_->flush();
+  this->engine_->execute();
+#endif
 
   this->textures_[key] = tex;
   return tex;
@@ -2865,6 +2881,11 @@ filament::Texture *FilamentSceneEngine::LoadTexture2D(
                     filament::Texture::Type::UBYTE, &FreeArrayBuffer<uint8_t>));
   if (levels > 1u)
     tex->generateMipmaps(*this->engine_);
+#ifdef __EMSCRIPTEN__
+  // Upload immediately and release CPU RGBA buffer from Wasm linear memory.
+  this->engine_->flush();
+  this->engine_->execute();
+#endif
 
   this->textures_[key] = tex;
   return tex;
@@ -3572,9 +3593,8 @@ bool FilamentSceneEngine::AttachGltfFromBytes(
     bool loadedOk = false;
     if (extOk)
     {
-      std::vector<uint8_t> tmpVec(_bytes, _bytes + _len);
       CollectGltfNormalOnlyBlobKeys(
-          tmpVec, loadedExt, this->gltfNormalBlobKeys_);
+          _bytes, _len, loadedExt, this->gltfNormalBlobKeys_);
       filament::gltfio::ResourceConfiguration rcfg{};
       rcfg.engine = this->engine_;
 #if defined(__clang__) || defined(__GNUC__)
@@ -3591,6 +3611,9 @@ bool FilamentSceneEngine::AttachGltfFromBytes(
       // On single-threaded Emscripten builds (!UTILS_HAS_THREADING), Filament's
       // StbProvider decodes only ONE texture per updateQueue() call and
       // ResourceLoader requires the async API so all textures finish decoding.
+      // Flush + execute after each texture upload so stbi_image_free() frees
+      // each decoded RGBA buffer before the next one is allocated (preventing
+      // >1 GB heap spikes on 70+ texture GLBs like simple_warehouse.glb).
       loadedOk = this->gltfResourceLoader_->asyncBeginLoad(asset);
       if (loadedOk)
       {
@@ -3600,9 +3623,13 @@ bool FilamentSceneEngine::AttachGltfFromBytes(
              ++iter)
         {
           this->gltfResourceLoader_->asyncUpdateLoad();
+          this->engine_->flush();
+          this->engine_->execute();
         }
         // Final drain pass so the last decoded texture is popped and bound.
         this->gltfResourceLoader_->asyncUpdateLoad();
+        this->engine_->flush();
+        this->engine_->execute();
       }
 #else
       loadedOk = this->gltfResourceLoader_->loadResources(asset);
@@ -3753,6 +3780,186 @@ bool FilamentSceneEngine::AttachMeshFromMemory(
 {
   return this->AttachGltfFromBytes(
       _vis, _cacheKey, _bytes, _len, _externalFiles, {}, _matOverride);
+}
+
+bool FilamentSceneEngine::AttachStlFromMemory(
+    FilamentVisualHandle &_vis,
+    const std::string &_cacheKey,
+    const uint8_t *_bytes,
+    size_t _len,
+    const MaterialParamsCache *_matOverride)
+{
+  if (!this->engine_ || _cacheKey.empty())
+    return false;
+
+  std::shared_ptr<SharedSubMeshGpu> gpu;
+  if (auto it = this->assimpMeshCache_.find(_cacheKey);
+      it != this->assimpMeshCache_.end() && !it->second.empty())
+  {
+    gpu = it->second.front();
+  }
+  else
+  {
+    if (!_bytes || _len < 16u)
+      return false;
+
+    CpuMeshData cpu;
+    bool isBinary = false;
+    if (_len >= 84u)
+    {
+      uint32_t triCount = 0u;
+      std::memcpy(&triCount, _bytes + 80u, 4u);
+      const uint64_t expectedLen = 84ull + static_cast<uint64_t>(triCount) * 50ull;
+      if (triCount > 0u && triCount <= 5000000u && expectedLen == _len)
+      {
+        isBinary = true;
+        cpu.positions.reserve(static_cast<size_t>(triCount) * 3u);
+        cpu.normals.reserve(static_cast<size_t>(triCount) * 3u);
+        cpu.uvs.reserve(static_cast<size_t>(triCount) * 6u);
+        cpu.indices.reserve(static_cast<size_t>(triCount) * 3u);
+
+        for (uint32_t t = 0u; t < triCount; ++t)
+        {
+          const uint8_t *rec = _bytes + 84u + static_cast<size_t>(t) * 50u;
+          float nf[3], v0[3], v1[3], v2[3];
+          std::memcpy(nf, rec + 0u, 12u);
+          std::memcpy(v0, rec + 12u, 12u);
+          std::memcpy(v1, rec + 24u, 12u);
+          std::memcpy(v2, rec + 36u, 12u);
+
+          BvhVec3 p0{v0[0], v0[1], v0[2]};
+          BvhVec3 p1{v1[0], v1[1], v1[2]};
+          BvhVec3 p2{v2[0], v2[1], v2[2]};
+          BvhVec3 fn{nf[0], nf[1], nf[2]};
+          const float fnLen2 = fn.x * fn.x + fn.y * fn.y + fn.z * fn.z;
+          if (!std::isfinite(fnLen2) || fnLen2 < 1e-8f)
+          {
+            fn = Cross(p1 - p0, p2 - p0);
+          }
+          const float fl = std::sqrt(fn.x * fn.x + fn.y * fn.y + fn.z * fn.z);
+          fn = (fl > 1e-8f) ? BvhVec3{fn.x / fl, fn.y / fl, fn.z / fl}
+                            : BvhVec3{0.0f, 0.0f, 1.0f};
+
+          const uint32_t base = static_cast<uint32_t>(cpu.positions.size());
+          cpu.positions.push_back(p0);
+          cpu.positions.push_back(p1);
+          cpu.positions.push_back(p2);
+          cpu.normals.push_back(fn);
+          cpu.normals.push_back(fn);
+          cpu.normals.push_back(fn);
+          cpu.uvs.push_back(p0.x); cpu.uvs.push_back(p0.y);
+          cpu.uvs.push_back(p1.x); cpu.uvs.push_back(p1.y);
+          cpu.uvs.push_back(p2.x); cpu.uvs.push_back(p2.y);
+          cpu.indices.push_back(base + 0u);
+          cpu.indices.push_back(base + 1u);
+          cpu.indices.push_back(base + 2u);
+        }
+      }
+    }
+
+    if (!isBinary)
+    {
+      // ASCII STL fallback
+      const char *p = reinterpret_cast<const char *>(_bytes);
+      const char *end = p + _len;
+      std::vector<BvhVec3> verts;
+      BvhVec3 curN{0.0f, 0.0f, 1.0f};
+      while (p < end)
+      {
+        while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n'))
+          ++p;
+        const char *lineEnd = p;
+        while (lineEnd < end && *lineEnd != '\n' && *lineEnd != '\r')
+          ++lineEnd;
+        const size_t lineLen = static_cast<size_t>(lineEnd - p);
+        if (lineLen >= 12u && std::strncmp(p, "facet normal", 12u) == 0)
+        {
+          float nx = 0.0f, ny = 0.0f, nz = 1.0f;
+          if (std::sscanf(p + 12u, "%f %f %f", &nx, &ny, &nz) == 3)
+            curN = {nx, ny, nz};
+        }
+        else if (lineLen >= 6u && std::strncmp(p, "vertex", 6u) == 0)
+        {
+          float x = 0.0f, y = 0.0f, z = 0.0f;
+          if (std::sscanf(p + 6u, "%f %f %f", &x, &y, &z) == 3)
+          {
+            verts.push_back({x, y, z});
+            if (verts.size() == 3u)
+            {
+              BvhVec3 fn = curN;
+              float fl = std::sqrt(fn.x * fn.x + fn.y * fn.y + fn.z * fn.z);
+              if (fl < 1e-8f)
+              {
+                fn = Cross(verts[1] - verts[0], verts[2] - verts[0]);
+                fl = std::sqrt(fn.x * fn.x + fn.y * fn.y + fn.z * fn.z);
+              }
+              fn = (fl > 1e-8f) ? BvhVec3{fn.x / fl, fn.y / fl, fn.z / fl}
+                                : BvhVec3{0.0f, 0.0f, 1.0f};
+              const uint32_t base = static_cast<uint32_t>(cpu.positions.size());
+              for (int k = 0; k < 3; ++k)
+              {
+                cpu.positions.push_back(verts[k]);
+                cpu.normals.push_back(fn);
+                cpu.uvs.push_back(verts[k].x);
+                cpu.uvs.push_back(verts[k].y);
+                cpu.indices.push_back(base + static_cast<uint32_t>(k));
+              }
+              verts.clear();
+            }
+          }
+        }
+        p = lineEnd;
+      }
+    }
+
+    if (cpu.positions.empty() || cpu.indices.empty())
+      return false;
+
+    gpu = this->BuildSharedGpuMesh(cpu, false);
+    if (!gpu)
+      return false;
+    this->assimpMeshCache_[_cacheKey] = {gpu};
+  }
+
+  MaterialParamsCache defMat;
+  const MaterialParamsCache &useMat = _matOverride ? *_matOverride : defMat;
+  filament::MaterialInstance *mi = this->CreatePbrMaterialInstance(useMat);
+  if (!mi)
+    return false;
+
+  const ::utils::Entity ent = ::utils::EntityManager::get().create();
+  auto &tm = this->engine_->getTransformManager();
+  tm.create(ent, tm.getInstance(_vis.rootEntity));
+
+  const uint8_t layer = this->AllocVisualLayer(_vis.visibilityFlags);
+  const filament::Box fbox = filament::Box().set(
+      {gpu->localAabb.bmin.x, gpu->localAabb.bmin.y, gpu->localAabb.bmin.z},
+      {gpu->localAabb.bmax.x, gpu->localAabb.bmax.y, gpu->localAabb.bmax.z});
+
+  filament::RenderableManager::Builder(1)
+      .boundingBox(fbox)
+      .geometry(0, filament::RenderableManager::PrimitiveType::TRIANGLES,
+                gpu->vb, gpu->ib, 0, gpu->indexCount)
+      .material(0, mi)
+      .culling(true)
+      .receiveShadows(useMat.receiveShadows)
+      .castShadows(_vis.castShadows && useMat.castShadows)
+      .layerMask(0xff, layer)
+      .build(*this->engine_, ent);
+
+  _vis.renderableEntities.push_back(ent);
+  _vis.primSlots.push_back({ent, 0, mi, nullptr, mi, true, false});
+  _vis.subMeshRefs.push_back(gpu);
+  _vis.unscaledLocalAabb.Expand(gpu->localAabb);
+  if (gpu->blas)
+    _vis.blasList.push_back(gpu->blas);
+
+  if (_vis.visible && this->scene_)
+  {
+    this->scene_->addEntity(ent);
+    _vis.inScene = true;
+  }
+  return true;
 }
 
 bool FilamentSceneEngine::AttachMeshFromFile(

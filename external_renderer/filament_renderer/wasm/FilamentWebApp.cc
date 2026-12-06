@@ -1041,12 +1041,15 @@ std::string FilamentWebApp::GetLiveStatsJson()
   const char *tier =
       this->engine_ ? QualityTierName(this->engine_->QualityState().tier) : "medium";
 
+  const size_t pendingAssets =
+      this->inflightById_.size() + this->completedFetches_.size();
   char buf[512];
   std::snprintf(
       buf, sizeof(buf),
       "{\"fps\":%.1f,\"frame_ms\":%.2f,\"visual_count\":%zu,\"mesh_count\":%zu,"
       "\"light_count\":%zu,\"node_count\":%zu,\"ws_connected\":%s,\"backend\":%s,"
-      "\"tier\":%s,\"width\":%u,\"height\":%u,\"deltas_received\":%llu}",
+      "\"tier\":%s,\"width\":%u,\"height\":%u,\"deltas_received\":%llu,"
+      "\"pending_assets\":%zu}",
       CleanNum(fps),
       CleanNum(this->emaFrameMs_),
       visualCount,
@@ -1058,7 +1061,8 @@ std::string FilamentWebApp::GetLiveStatsJson()
       JsonEscape(tier).c_str(),
       static_cast<unsigned>(this->viewportWidth_),
       static_cast<unsigned>(this->viewportHeight_),
-      static_cast<unsigned long long>(this->deltasReceived_));
+      static_cast<unsigned long long>(this->deltasReceived_),
+      pendingAssets);
   return std::string(buf);
 }
 
@@ -1746,6 +1750,15 @@ proto::SceneMetaReply FilamentWebApp::BuildSceneMetaReply()
     entry.world_pose = ToWirePose(wp);
     rep.entries.push_back(std::move(entry));
   }
+  std::sort(
+      rep.entries.begin(), rep.entries.end(),
+      [](const proto::SceneMetaEntry &_a, const proto::SceneMetaEntry &_b) {
+        if (_a.is_light != _b.is_light)
+          return !_a.is_light;
+        if (_a.is_visual != _b.is_visual)
+          return !_a.is_visual;
+        return _a.visual_id < _b.visual_id;
+      });
   return rep;
 }
 
@@ -2536,6 +2549,8 @@ void FilamentWebApp::ClearNamespace(const std::string &_nsPrefix)
   {
     this->ClearSelection();
     this->SetForceArrow(false, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+    this->sceneHasSkyConfig_ = false;
+    this->sceneSkyEnabled_ = true;
   }
   this->tlasDirty_ = true;
 }
@@ -2581,7 +2596,11 @@ void FilamentWebApp::ApplySceneConfig(const proto::SceneConfigDelta &_cfg)
         _cfg.background[0], _cfg.background[1], _cfg.background[2], _cfg.background[3]);
   }
   if (_cfg.has_sky)
+  {
+    this->sceneHasSkyConfig_ = true;
+    this->sceneSkyEnabled_ = _cfg.sky_enabled;
     this->engine_->SetSkyEnabled(_cfg.sky_enabled);
+  }
 
   for (const auto &kv : _cfg.properties)
   {
@@ -2742,7 +2761,23 @@ void FilamentWebApp::UpsertNode(
       if (!_n.mesh_asset.uri.empty())
       {
         const std::string &uri = _n.mesh_asset.uri;
-        if (this->engine_->HasCachedGltf(uri))
+        std::string low = uri;
+        for (char &c : low)
+          c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        const bool isStl = (low.size() >= 4u && low.compare(low.size() - 4u, 4u, ".stl") == 0);
+        if (isStl)
+        {
+          if (this->engine_->HasCachedCpuMesh(uri))
+          {
+            this->engine_->AttachStlFromMemory(*rec.visual, uri, nullptr, 0, matPtr);
+          }
+          else
+          {
+            rec.pendingMeshUri = uri;
+            this->RequestFetchStlMesh(uri);
+          }
+        }
+        else if (this->engine_->HasCachedGltf(uri))
         {
           const std::unordered_map<std::string, std::vector<uint8_t>> noExt;
           this->engine_->AttachMeshFromMemory(
@@ -3100,6 +3135,18 @@ void FilamentWebApp::RequestFetchGltfMesh(const std::string &_uri)
   js_fetch_gltf_bundle(id, url.c_str(), jsonUrl.c_str());
 }
 
+void FilamentWebApp::RequestFetchStlMesh(const std::string &_uri)
+{
+  const std::string key = "stl:" + _uri;
+  if (this->inflightKeys_.count(key) > 0 || this->failedKeys_.count(key) > 0)
+    return;
+  this->inflightKeys_.insert(key);
+  const uint32_t id = this->nextFetchId_++;
+  this->inflightById_[id] = {FetchKind::StlMesh, _uri};
+  const std::string url = this->BuildAssetResolveUrl(_uri, false);
+  js_fetch_single_asset(id, url.c_str());
+}
+
 void FilamentWebApp::RequestFetchTexture(const std::string &_uri, bool _srgb)
 {
   const std::string key = (_srgb ? "texs:" : "texl:") + _uri;
@@ -3124,7 +3171,8 @@ void FilamentWebApp::OnFetchedSingleAsset(
 
   const char *pfx =
       (meta.kind == FetchKind::Hdr) ? "hdr:"
-      : (meta.kind == FetchKind::TextureSrgb ? "texs:" : "texl:");
+      : (meta.kind == FetchKind::StlMesh ? "stl:"
+         : (meta.kind == FetchKind::TextureSrgb ? "texs:" : "texl:"));
   this->inflightKeys_.erase(std::string(pfx) + meta.cacheKey);
 
   CompletedFetch cf;
@@ -3174,8 +3222,16 @@ void FilamentWebApp::DrainCompletedFetches()
   if (!this->engine_ || this->completedFetches_.empty())
     return;
 
+  // Upload at most 1 heavy glTF/GLB per rAF tick so large multi-asset scenes
+  // (e.g., 487k-tri Warehouse) stream in progressively without stalling rAF.
+  bool processedHeavyGltf = false;
   while (!this->completedFetches_.empty())
   {
+    if (processedHeavyGltf &&
+        this->completedFetches_.front().kind == FetchKind::GltfMesh)
+    {
+      break;
+    }
     CompletedFetch cf = std::move(this->completedFetches_.front());
     this->completedFetches_.pop_front();
     if (!cf.ok || cf.mainBytes.empty())
@@ -3188,7 +3244,8 @@ void FilamentWebApp::DrainCompletedFetches()
         if (this->engine_->LoadEnvironmentHdrFromMemory(
                 cf.cacheKey, cf.mainBytes.data(), cf.mainBytes.size(), true))
         {
-          this->engine_->SetSkyEnabled(true);
+          this->engine_->SetSkyEnabled(
+              !this->sceneHasSkyConfig_ || this->sceneSkyEnabled_);
         }
       }
     }
@@ -3215,8 +3272,43 @@ void FilamentWebApp::DrainCompletedFetches()
         }
       }
     }
+    else if (cf.kind == FetchKind::StlMesh)
+    {
+      bool attachedAny = false;
+      for (auto &[nsName, ns] : this->namespaces_)
+      {
+        for (auto &[nid, rec] : ns.nodes)
+        {
+          if (rec.pendingMeshUri != cf.cacheKey || !rec.visual)
+            continue;
+          const fsrv::MaterialParamsCache *matPtr =
+              rec.hasCustomMaterial ? &rec.baseMaterial : nullptr;
+          if (this->engine_->AttachStlFromMemory(
+                  *rec.visual, cf.cacheKey, cf.mainBytes.data(),
+                  cf.mainBytes.size(), matPtr))
+          {
+            rec.pendingMeshUri.clear();
+            this->engine_->ApplyVisualVisualState(
+                *rec.visual, rec.spec.visible, rec.visual->visibilityFlags,
+                rec.spec.wireframe, rec.spec.cast_shadows,
+                rec.spec.depth_check_enabled, rec.visual->transparency);
+            const auto parentEnt = this->ResolveParentEntity(ns, rec.spec.parent_id);
+            const gz::math::Vector3d effScale(
+                rec.spec.local_scale.x * rec.geomScale.X(),
+                rec.spec.local_scale.y * rec.geomScale.Y(),
+                rec.spec.local_scale.z * rec.geomScale.Z());
+            this->engine_->SetVisualTransform(
+                *rec.visual, parentEnt, FromWirePose(rec.spec.local_pose), effScale);
+            attachedAny = true;
+          }
+        }
+      }
+      if (attachedAny)
+        this->tlasDirty_ = true;
+    }
     else if (cf.kind == FetchKind::GltfMesh)
     {
+      processedHeavyGltf = true;
       bool attachedAny = false;
       for (auto &[nsName, ns] : this->namespaces_)
       {
@@ -3249,6 +3341,9 @@ void FilamentWebApp::DrainCompletedFetches()
       if (attachedAny)
         this->tlasDirty_ = true;
     }
+    cf.mainBytes.clear();
+    cf.mainBytes.shrink_to_fit();
+    cf.extFiles.clear();
   }
 }
 

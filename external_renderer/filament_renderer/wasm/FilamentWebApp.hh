@@ -215,6 +215,7 @@ class FilamentWebApp
     GltfMesh = 1,
     TextureSrgb = 2,
     TextureLinear = 3,
+    StlMesh = 4,
   };
 
   struct FetchRequestMeta
@@ -276,6 +277,7 @@ class FilamentWebApp
   // Async HTTP asset streaming
   void RequestFetchHdr(const std::string &_uriOrUrl);
   void RequestFetchGltfMesh(const std::string &_uri);
+  void RequestFetchStlMesh(const std::string &_uri);
   void RequestFetchTexture(const std::string &_uri, bool _srgb);
   void DrainCompletedFetches();
   std::string BuildAssetResolveUrl(const std::string &_uri, bool _jsonMode = false) const;
@@ -329,6 +331,8 @@ class FilamentWebApp
   uint64_t worldLatestSeq_ = 0;
   proto::SceneConfigDelta lastWorldSceneConfig_;
   bool hasWorldSceneConfig_ = false;
+  bool sceneHasSkyConfig_ = false;
+  bool sceneSkyEnabled_ = true;
 
   // CPU BVH for 3D Lidar & interactive RayPick
   fsrv::SceneTlas tlas_;

@@ -329,6 +329,7 @@ class FilamentSceneEngine
       bool _srgb);
   bool HasCachedTexture(const std::string &_cacheKey, bool _srgb) const;
   bool HasCachedGltf(const std::string &_cacheKey) const;
+  bool HasCachedCpuMesh(const std::string &_cacheKey) const;
   filament::MaterialInstance *CreatePbrMaterialInstance(
       const MaterialParamsCache &_p,
       bool _forceTransparent = false,
@@ -361,6 +362,12 @@ class FilamentSceneEngine
       const uint8_t *_bytes,
       size_t _len,
       const std::unordered_map<std::string, std::vector<uint8_t>> &_externalFiles,
+      const MaterialParamsCache *_matOverride);
+  bool AttachStlFromMemory(
+      FilamentVisualHandle &_vis,
+      const std::string &_cacheKey,
+      const uint8_t *_bytes,
+      size_t _len,
       const MaterialParamsCache *_matOverride);
   void SetVisualTransform(
       FilamentVisualHandle &_vis,
@@ -547,6 +554,7 @@ class FilamentSceneEngine
   bool skyEnabled_ = false;
   std::string loadedHdrPath_;
   bool hasHdrSource_ = false;
+  float hdrDefaultIblLux_ = 1000.0f;
   filament::Texture *envCubeTex_ = nullptr;
   filament::Texture *iblReflectionsTex_ = nullptr;
   filament::Texture *iblIrradianceTex_ = nullptr;
