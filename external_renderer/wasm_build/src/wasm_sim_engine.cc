@@ -114,6 +114,19 @@ inline remote::AssetKind InferMeshAssetKind(const std::string &_uri)
   return remote::AssetKind::Unknown;
 }
 
+/// \brief Deterministic non-zero FNV-1a 64-bit hash of an asset URI so repeated
+/// instances of the same mesh or texture share one asset_id for GPU instancing.
+inline uint64_t HashUri64(const std::string &_uri)
+{
+  uint64_t h = 14695981039346656037ull;
+  for (unsigned char c : _uri)
+  {
+    h ^= static_cast<uint64_t>(c);
+    h *= 1099511628211ull;
+  }
+  return h == 0ull ? 1ull : h;
+}
+
 // ---------------------------------------------------------------------------
 // Minimal zero-dependency JSON field extractors (handles nested objects/arrays
 // emitted by gzweb Transport / MessagePort without pulling nlohmann_json).
@@ -754,23 +767,44 @@ bool WasmSimEngine::LoadSdfString(
               mu.roughness = static_cast<float>(wf->Roughness());
               if (!wf->AlbedoMap().empty())
               {
+                mu.albedo_map.asset_id = HashUri64(wf->AlbedoMap());
                 mu.albedo_map.uri = wf->AlbedoMap();
                 mu.albedo_map.kind = remote::AssetKind::Texture2D;
               }
               if (!wf->NormalMap().empty())
               {
+                mu.normal_map.asset_id = HashUri64(wf->NormalMap());
                 mu.normal_map.uri = wf->NormalMap();
                 mu.normal_map.kind = remote::AssetKind::Texture2D;
               }
               if (!wf->RoughnessMap().empty())
               {
+                mu.roughness_map.asset_id = HashUri64(wf->RoughnessMap());
                 mu.roughness_map.uri = wf->RoughnessMap();
                 mu.roughness_map.kind = remote::AssetKind::Texture2D;
               }
               if (!wf->MetalnessMap().empty())
               {
+                mu.metalness_map.asset_id = HashUri64(wf->MetalnessMap());
                 mu.metalness_map.uri = wf->MetalnessMap();
                 mu.metalness_map.kind = remote::AssetKind::Texture2D;
+              }
+              if (!wf->EmissiveMap().empty())
+              {
+                mu.emissive_map.asset_id = HashUri64(wf->EmissiveMap());
+                mu.emissive_map.uri = wf->EmissiveMap();
+                mu.emissive_map.kind = remote::AssetKind::Texture2D;
+              }
+              if (!wf->LightMap().empty())
+              {
+                mu.light_map.asset_id = HashUri64(wf->LightMap());
+                mu.light_map.uri = wf->LightMap();
+                mu.light_map.kind = remote::AssetKind::Texture2D;
+              }
+              if (!wf->AmbientOcclusionMap().empty())
+              {
+                mu.properties.push_back(
+                    remote::PropertyKV::String(remote::props::kAoMap, wf->AmbientOcclusionMap()));
               }
             }
           }
@@ -863,7 +897,7 @@ bool WasmSimEngine::LoadSdfString(
             if (const auto *m = geom->MeshShape())
             {
               vn.geom_kind = remote::GeometryKind::MeshUri;
-              vn.mesh_asset.asset_id = visNodeId;
+              vn.mesh_asset.asset_id = HashUri64(m->Uri() + "#" + m->Submesh());
               vn.mesh_asset.kind = InferMeshAssetKind(m->Uri());
               vn.mesh_asset.uri = m->Uri();
               vn.mesh_asset.submesh_name = m->Submesh();

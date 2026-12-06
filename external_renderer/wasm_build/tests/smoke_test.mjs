@@ -409,6 +409,7 @@ async function main() {
   const shapesXml = fs.readFileSync(path.join(WORLDS_DIR, "shapes.sdf"), "utf8");
   const helmetXml = fs.readFileSync(path.join(WORLDS_DIR, "damaged_helmet.sdf"), "utf8");
   const robotXml = fs.readFileSync(path.join(WORLDS_DIR, "mobile_robot_sensors.sdf"), "utf8");
+  const warehouseXml = fs.readFileSync(path.join(WORLDS_DIR, "warehouse_intralogistics.sdf"), "utf8");
 
   const sabControl = createSabControl(16 * 1024 * 1024);
   const sabSensorPool = new SharedArrayBuffer(64 * 1024 * 1024);
@@ -426,6 +427,8 @@ async function main() {
     sensorTriggers: 0,
     sensorReplies: 0,
     sawDamagedHelmetUri: false,
+    warehouseUrisSeen: new Set(),
+    warehouseLightsSeen: new Set(),
   };
 
   // Start non-blocking main-thread SAB poller (simulating Bevy WebGPU main thread)
@@ -442,6 +445,26 @@ async function main() {
         const ascii = Buffer.from(rec.payload).toString("latin1");
         if (ascii.includes("DamagedHelmet.glb")) {
           rendererStats.sawDamagedHelmetUri = true;
+        }
+        for (const u of [
+          "model://warehouse/simple_warehouse.glb",
+          "model://thor_table/thor_table.glb",
+          "model://cardboard_box/cardboard_box.glb",
+          "model://ur10/meshes/base.glb",
+          "model://ur10/meshes/wrist3.glb",
+          "model://dingo_d/meshes/diff_chassis.glb",
+          "model://dingo_d/meshes/wheel.stl",
+          "model://dingo_d/meshes/hokuyo_ust10.stl",
+          "model://blue_block/materials/textures/basic_block_blue1_BaseColor.png",
+          "model://red_block/materials/textures/basic_block_red1_BaseColor.png",
+        ]) {
+          if (ascii.includes(u)) rendererStats.warehouseUrisSeen.add(u);
+        }
+        for (const l of [
+          "hall_w0", "hall_e0", "hall_w1", "hall_e1", "hall_w2", "hall_e2",
+          "zone_workcell", "zone_forklift", "zone_racks_sw", "zone_pushcart",
+        ]) {
+          if (ascii.includes(l)) rendererStats.warehouseLightsSeen.add(l);
         }
       } else if (rec.msgType === 3 && rec.rpcKind === 1) {
         // HandshakeRequest
@@ -884,6 +907,100 @@ async function main() {
       for (const id of activeTimers) clearTimeout(id);
       activeTimers.clear();
     }
+
+    // -----------------------------------------------------------------------
+    // TEST 5: warehouse_intralogistics.sdf (487k-tri scene, 10 lights, 42
+    //         colliders, 7 cubes on ThorLabs table, 2 cardboard boxes, Dingo
+    //         DiffDrive + RGB-D + 3D Lidar)
+    // -----------------------------------------------------------------------
+    const rgbBeforeWh = portEvents.rgbFrames.length;
+    const depthBeforeWh = portEvents.depthFrames.length;
+    const lidarBeforeWh = portEvents.lidarFrames.length;
+    const loadWhP = waitWorkerMsg((m) => m && m.type === "cmd_done" && m.cmd === "load_world");
+    channel.port1.postMessage({
+      type: "load_world",
+      worldName: "warehouse_intralogistics",
+      sdfXml: warehouseXml,
+      paused: false,
+    });
+    const lwh = await loadWhP;
+    assert.equal(lwh.ok, 1, "warehouse_intralogistics.sdf failed to load");
+    await new Promise((r) => setTimeout(r, 30));
+
+    assert.equal(
+      rendererStats.warehouseLightsSeen.size,
+      10,
+      `Expected all 10 warehouse spot lights in GZR2, got ${rendererStats.warehouseLightsSeen.size}`
+    );
+    assert.equal(
+      rendererStats.warehouseUrisSeen.size,
+      10,
+      `Expected all 10 key warehouse mesh/texture URIs in GZR2, got ${[...rendererStats.warehouseUrisSeen]}`
+    );
+
+    // Step 125 MuJoCo steps (0.5s sim time) and verify cubes stay on ThorLabs table & cardboard boxes on floor
+    const whStep1 = await stepWorker(125, 0.5);
+    const whRtf = (125 * 0.004) / (whStep1.elapsedMs / 1000);
+    const cube0 = whStep1.poses.pose.find((p) => p.name === "blue_cube_0");
+    const box0 = whStep1.poses.pose.find((p) => p.name === "obstacle_box_0");
+    const dingo0 = whStep1.poses.pose.find((p) => p.scoped_name === "dingo_robot::chassis_link");
+    assert.ok(cube0 && cube0.position.z > 1.19 && cube0.position.z < 1.24, `blue_cube_0 should rest on ThorLabs table (~1.2135m), got z=${cube0?.position.z}`);
+    assert.ok(box0 && box0.position.z > -0.02 && box0.position.z < 0.05, `obstacle_box_0 should rest on floor (~0.0m), got z=${box0?.position.z}`);
+    assert.ok(dingo0 && dingo0.position.z > -0.02 && dingo0.position.z < 0.08, `dingo_robot should rest on floor (~0.015m), got z=${dingo0?.position.z}`);
+
+    // Drag blue_cube_0 + obstacle_box_0 via EntityWrench & drive Dingo via /cmd_vel
+    const cubeX0 = cube0.position.x;
+    const boxX0 = box0.position.x;
+    const dingoX0 = dingo0.position.x;
+    const dingoY0 = dingo0.position.y;
+    channel.port1.postMessage({
+      type: "pub",
+      topic: "/world/warehouse_intralogistics/wrench",
+      msg_type: "gz.msgs.EntityWrench",
+      data: { entity_name: "blue_cube_0", force: [12, 0, 0], torque: [0, 0, 0], persistent: true },
+    });
+    channel.port1.postMessage({
+      type: "pub",
+      topic: "/world/warehouse_intralogistics/wrench",
+      msg_type: "gz.msgs.EntityWrench",
+      data: { entity_name: "obstacle_box_0", force: [80, 0, 0], torque: [0, 0, 0], persistent: true },
+    });
+    channel.port1.postMessage({
+      type: "pub",
+      topic: "/cmd_vel",
+      msg_type: "gz.msgs.Twist",
+      data: { linear: { x: 0.9, y: 0, z: 0 }, angular: { x: 0, y: 0, z: 0 } },
+    });
+
+    let whStep2 = null;
+    for (let c = 0; c < 3; c++) {
+      whStep2 = await stepWorker(50, 0.2);
+    }
+    await new Promise((r) => setTimeout(r, 30));
+
+    const cube1 = whStep2.poses.pose.find((p) => p.name === "blue_cube_0");
+    const box1 = whStep2.poses.pose.find((p) => p.name === "obstacle_box_0");
+    const dingo1 = whStep2.poses.pose.find((p) => p.scoped_name === "dingo_robot::chassis_link");
+    const cubeDx = cube1.position.x - cubeX0;
+    const whBoxDx = box1.position.x - boxX0;
+    const dingoDisp = Math.hypot(dingo1.position.x - dingoX0, dingo1.position.y - dingoY0);
+
+    assert.ok(cubeDx > 0.1, `Expected wrench to slide blue_cube_0 on table, got dx=${cubeDx}`);
+    assert.ok(whBoxDx > 0.2, `Expected wrench to move obstacle_box_0, got dx=${whBoxDx}`);
+    assert.ok(dingoDisp > 0.15, `Expected DiffDrive to drive dingo_robot >0.15m, got disp=${dingoDisp}`);
+    assert.ok(portEvents.rgbFrames.length > rgbBeforeWh, "Expected Dingo RGB frames in warehouse");
+    assert.ok(portEvents.depthFrames.length > depthBeforeWh, "Expected Dingo Depth frames in warehouse");
+    assert.ok(portEvents.lidarFrames.length > lidarBeforeWh, "Expected Dingo 3D Lidar frames in warehouse");
+    assert.equal(rgbdRing.totalPinCount(), 0, "Leaked pin count on RGB-D ring after warehouse");
+    assert.equal(lidarRing.totalPinCount(), 0, "Leaked pin count on Lidar ring after warehouse");
+    assert.equal(portEvents.errors.length, 0, `Worker errors during warehouse: ${JSON.stringify(portEvents.errors)}`);
+
+    console.log(
+      `[TEST 5] warehouse_intralogistics.sdf verified: 10 lights, all GLB/STL/PNG URIs, ` +
+      `compute RTF=${(whRtf * 100).toFixed(0)}%, cube_dx=+${cubeDx.toFixed(3)}m, ` +
+      `box_dx=+${whBoxDx.toFixed(3)}m, dingo_disp=${dingoDisp.toFixed(3)}m, ` +
+      `RGB/Depth/Lidar active, leaked_pins=0`
+    );
 
     console.log("ALL PHASE W3 WORKER SMOKE TESTS PASSED!");
   } finally {

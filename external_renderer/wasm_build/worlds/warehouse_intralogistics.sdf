@@ -1,0 +1,793 @@
+<?xml version="1.0" ?>
+<sdf version="1.11">
+  <!-- Self-contained serverless Warehouse & Intralogistics (487k triangles)
+       Derived from 01_warehouse_intralogistics.sdf with primitive MuJoCo
+       colliders, dynamic manipulation objects, and articulated Dingo AMR
+       with DiffDrive + RGB-D Camera + 3D Lidar. -->
+  <world name="warehouse_intralogistics">
+    <physics name="mujoco_wasm" type="mujoco">
+      <max_step_size>0.004</max_step_size>
+      <real_time_factor>1.0</real_time_factor>
+    </physics>
+
+    <scene>
+      <ambient>0.03 0.035 0.04 1</ambient>
+      <background>0.02 0.02 0.025 1</background>
+      <grid>false</grid>
+    </scene>
+
+    <!-- All 10 overhead industrial bay spotlights from 01_warehouse_intralogistics.sdf -->
+    <light type="spot" name="hall_w0">
+      <pose>-3.4 -4.5 5.76 0 0 0</pose>
+      <diffuse>0.98 0.99 1.0 1</diffuse>
+      <specular>0.98 0.99 1.0 1</specular>
+      <intensity>38.0</intensity>
+      <attenuation><range>42</range><constant>0.0</constant><linear>0.0</linear><quadratic>1.0</quadratic></attenuation>
+      <direction>0 0 -1</direction>
+      <spot><inner_angle>2.1</inner_angle><outer_angle>2.8</outer_angle><falloff>1.0</falloff></spot>
+      <cast_shadows>true</cast_shadows>
+      <visualize>false</visualize>
+    </light>
+    <light type="spot" name="hall_e0">
+      <pose>3.4 -4.5 5.76 0 0 0</pose>
+      <diffuse>0.98 0.99 1.0 1</diffuse>
+      <specular>0.98 0.99 1.0 1</specular>
+      <intensity>38.0</intensity>
+      <attenuation><range>42</range><constant>0.0</constant><linear>0.0</linear><quadratic>1.0</quadratic></attenuation>
+      <direction>0 0 -1</direction>
+      <spot><inner_angle>2.1</inner_angle><outer_angle>2.8</outer_angle><falloff>1.0</falloff></spot>
+      <cast_shadows>true</cast_shadows>
+      <visualize>false</visualize>
+    </light>
+    <light type="spot" name="hall_w1">
+      <pose>-3.4 4.0 5.76 0 0 0</pose>
+      <diffuse>0.98 0.99 1.0 1</diffuse>
+      <specular>0.98 0.99 1.0 1</specular>
+      <intensity>38.0</intensity>
+      <attenuation><range>42</range><constant>0.0</constant><linear>0.0</linear><quadratic>1.0</quadratic></attenuation>
+      <direction>0 0 -1</direction>
+      <spot><inner_angle>2.1</inner_angle><outer_angle>2.8</outer_angle><falloff>1.0</falloff></spot>
+      <cast_shadows>true</cast_shadows>
+      <visualize>false</visualize>
+    </light>
+    <light type="spot" name="hall_e1">
+      <pose>3.4 4.0 5.76 0 0 0</pose>
+      <diffuse>0.98 0.99 1.0 1</diffuse>
+      <specular>0.98 0.99 1.0 1</specular>
+      <intensity>38.0</intensity>
+      <attenuation><range>42</range><constant>0.0</constant><linear>0.0</linear><quadratic>1.0</quadratic></attenuation>
+      <direction>0 0 -1</direction>
+      <spot><inner_angle>2.1</inner_angle><outer_angle>2.8</outer_angle><falloff>1.0</falloff></spot>
+      <cast_shadows>true</cast_shadows>
+      <visualize>false</visualize>
+    </light>
+    <light type="spot" name="hall_w2">
+      <pose>-3.4 12.2 5.76 0 0 0</pose>
+      <diffuse>0.98 0.99 1.0 1</diffuse>
+      <specular>0.98 0.99 1.0 1</specular>
+      <intensity>36.0</intensity>
+      <attenuation><range>42</range><constant>0.0</constant><linear>0.0</linear><quadratic>1.0</quadratic></attenuation>
+      <direction>0 0 -1</direction>
+      <spot><inner_angle>2.05</inner_angle><outer_angle>2.75</outer_angle><falloff>1.0</falloff></spot>
+      <cast_shadows>true</cast_shadows>
+      <visualize>false</visualize>
+    </light>
+    <light type="spot" name="hall_e2">
+      <pose>3.4 12.2 5.76 0 0 0</pose>
+      <diffuse>0.98 0.99 1.0 1</diffuse>
+      <specular>0.98 0.99 1.0 1</specular>
+      <intensity>36.0</intensity>
+      <attenuation><range>42</range><constant>0.0</constant><linear>0.0</linear><quadratic>1.0</quadratic></attenuation>
+      <direction>0 0 -1</direction>
+      <spot><inner_angle>2.05</inner_angle><outer_angle>2.75</outer_angle><falloff>1.0</falloff></spot>
+      <cast_shadows>true</cast_shadows>
+      <visualize>false</visualize>
+    </light>
+    <light type="spot" name="zone_workcell">
+      <pose>-1.92 -0.8 5.75 0 0 0</pose>
+      <diffuse>0.98 0.99 1.0 1</diffuse>
+      <specular>0.98 0.99 1.0 1</specular>
+      <intensity>30.0</intensity>
+      <attenuation><range>34</range><constant>0.0</constant><linear>0.0</linear><quadratic>1.0</quadratic></attenuation>
+      <direction>0 0 -1</direction>
+      <spot><inner_angle>1.35</inner_angle><outer_angle>2.25</outer_angle><falloff>1.0</falloff></spot>
+      <cast_shadows>true</cast_shadows>
+      <visualize>false</visualize>
+    </light>
+    <light type="spot" name="zone_forklift">
+      <pose>3.6 -1.8 5.75 0 0 0</pose>
+      <diffuse>0.98 0.99 1.0 1</diffuse>
+      <specular>0.98 0.99 1.0 1</specular>
+      <intensity>30.0</intensity>
+      <attenuation><range>34</range><constant>0.0</constant><linear>0.0</linear><quadratic>1.0</quadratic></attenuation>
+      <direction>0 0 -1</direction>
+      <spot><inner_angle>1.35</inner_angle><outer_angle>2.25</outer_angle><falloff>1.0</falloff></spot>
+      <cast_shadows>true</cast_shadows>
+      <visualize>false</visualize>
+    </light>
+    <light type="spot" name="zone_racks_sw">
+      <pose>-6.73 -2.0 5.75 0 0 0</pose>
+      <diffuse>0.98 0.99 1.0 1</diffuse>
+      <specular>0.98 0.99 1.0 1</specular>
+      <intensity>28.0</intensity>
+      <attenuation><range>34</range><constant>0.0</constant><linear>0.0</linear><quadratic>1.0</quadratic></attenuation>
+      <direction>0 0 -1</direction>
+      <spot><inner_angle>1.35</inner_angle><outer_angle>2.2</outer_angle><falloff>1.0</falloff></spot>
+      <cast_shadows>true</cast_shadows>
+      <visualize>false</visualize>
+    </light>
+    <light type="spot" name="zone_pushcart">
+      <pose>-5.8 13.6 5.75 0 0 0</pose>
+      <diffuse>0.98 0.99 1.0 1</diffuse>
+      <specular>0.98 0.99 1.0 1</specular>
+      <intensity>26.0</intensity>
+      <attenuation><range>34</range><constant>0.0</constant><linear>0.0</linear><quadratic>1.0</quadratic></attenuation>
+      <direction>0 0 -1</direction>
+      <spot><inner_angle>1.35</inner_angle><outer_angle>2.2</outer_angle><falloff>1.0</falloff></spot>
+      <cast_shadows>true</cast_shadows>
+      <visualize>false</visualize>
+    </light>
+
+    <!-- Warehouse shell, racking, forklifts, pallets & 42 primitive colliders -->
+    <model name="warehouse">
+      <static>true</static>
+      <pose>0 0 0 0 0 0</pose>
+      <link name="base_link">
+        <visual name="visual">
+          <geometry>
+            <mesh><uri>model://warehouse/simple_warehouse.glb</uri></mesh>
+          </geometry>
+        </visual>
+        <collision name="s_forkliftbody001_collider_box">
+          <pose>-7.308056 -2.840933 1.075566 0.0 0.0 -1.570796</pose>
+          <geometry><box><size>1.213807 2.422581 2.154945</size></box></geometry>
+        </collision>
+        <collision name="sm_rackshield_02_collider_box">
+          <pose>-9.320003 -3.624014 0.25 0.0 -0.0 1.570796</pose>
+          <geometry><box><size>0.348386 1.174556 0.5</size></box></geometry>
+        </collision>
+        <collision name="section2008_collider_box">
+          <pose>-9.320001 -1.700005 4.138608 0.0 0.0 -1.570796</pose>
+          <geometry><box><size>4.0 1.076775 0.370299</size></box></geometry>
+        </collision>
+        <collision name="section2009_collider_box">
+          <pose>-9.320001 -1.700005 2.640256 0.0 0.0 -1.570796</pose>
+          <geometry><box><size>4.0 1.076775 0.370299</size></box></geometry>
+        </collision>
+        <collision name="sm_palettea_01029_collider_box">
+          <pose>-9.29565 4.344426 0.105526 -3e-06 -1.9e-05 -1.570792</pose>
+          <geometry><box><size>15.525209 1.110712 0.211346</size></box></geometry>
+        </collision>
+        <collision name="section1067_collider_box">
+          <pose>-9.319997 4.299998 3.0 0.0 0.0 -1.570796</pose>
+          <geometry><box><size>0.126888 0.999994 6.000002</size></box></geometry>
+        </collision>
+        <collision name="section1068_collider_box">
+          <pose>-9.319997 8.299998 3.0 0.0 0.0 -1.570796</pose>
+          <geometry><box><size>0.126888 0.999994 6.000002</size></box></geometry>
+        </collision>
+        <collision name="section2015_collider_box">
+          <pose>-9.320001 6.299994 2.640256 0.0 0.0 -1.570796</pose>
+          <geometry><box><size>12.0 1.07678 0.370299</size></box></geometry>
+        </collision>
+        <collision name="section2013_collider_box">
+          <pose>-9.320001 4.299996 1.140256 0.0 0.0 -1.570796</pose>
+          <geometry><box><size>15.999997 1.076784 0.370299</size></box></geometry>
+        </collision>
+        <collision name="section1068_collider_box.001">
+          <pose>-9.319997 12.299998 3.0 0.0 0.0 -1.570796</pose>
+          <geometry><box><size>0.126888 0.999994 6.000002</size></box></geometry>
+        </collision>
+        <collision name="sm_rackshield_02002_collider_box">
+          <pose>-9.319997 12.324015 0.25 0.0 0.0 -1.570797</pose>
+          <geometry><box><size>0.348386 1.174556 0.5</size></box></geometry>
+        </collision>
+        <collision name="section1068_collider_box.002">
+          <pose>-9.319997 -3.700001 3.0 0.0 0.0 -1.570796</pose>
+          <geometry><box><size>0.126889 0.999994 6.000002</size></box></geometry>
+        </collision>
+        <collision name="section1068_collider_box.003">
+          <pose>-9.319997 0.299999 3.0 0.0 0.0 -1.570796</pose>
+          <geometry><box><size>0.126888 0.999994 6.000002</size></box></geometry>
+        </collision>
+        <collision name="section2013_collider_box.001">
+          <pose>-9.320001 6.299995 3.940256 0.0 0.0 -1.570796</pose>
+          <geometry><box><size>11.999997 1.076781 0.370299</size></box></geometry>
+        </collision>
+        <collision name="section2013_collider_box.002">
+          <pose>-9.320001 6.299995 5.802217 0.0 0.0 -1.570796</pose>
+          <geometry><box><size>4.0 1.076775 0.370299</size></box></geometry>
+        </collision>
+        <collision name="sm_palettea_02001_collider_box">
+          <pose>-9.425194 6.188312 2.905557 0.0 -0.0 1.611435</pose>
+          <geometry><box><size>3.591865 1.278773 0.21112</size></box></geometry>
+        </collision>
+        <collision name="sm_palettea_01025_collider_box">
+          <pose>-9.308108 10.946609 2.955666 2e-06 -2.1e-05 1.570799</pose>
+          <geometry><box><size>2.436317 1.00575 0.21112</size></box></geometry>
+        </collision>
+        <collision name="sm_palettea_01025_collider_box.001">
+          <pose>-9.215019 1.435913 2.906088 0.0 -0.0 3.141593</pose>
+          <geometry><box><size>1.216317 2.04 0.21112</size></box></geometry>
+        </collision>
+        <collision name="sm_palettea_01024_collider_box">
+          <pose>-9.213478 2.273227 1.404076 0.0 -0.0 0.0</pose>
+          <geometry><box><size>1.213235 3.631118 0.21112</size></box></geometry>
+        </collision>
+        <collision name="sm_barelplastic_a_01001_collider_cylinder">
+          <pose>-9.1346 4.856679 1.750277 0.0 -0.0 0.0</pose>
+          <geometry><cylinder><radius>0.354041</radius><length>0.90136</length></cylinder></geometry>
+        </collision>
+        <collision name="sm_barelplastic_a_03001_collider_cylinder">
+          <pose>-9.066951 5.57791 1.754834 0.0 -0.0 0.0</pose>
+          <geometry><cylinder><radius>0.3</radius><length>0.90136</length></cylinder></geometry>
+        </collision>
+        <collision name="sm_cardboxa_02001_collider_box">
+          <pose>-9.213728 10.452745 1.551 0.0 -0.0 1.226094</pose>
+          <geometry><box><size>0.797026 0.636509 0.503287</size></box></geometry>
+        </collision>
+        <collision name="sm_palettea_01024_collider_box.001">
+          <pose>-9.383892 9.118155 1.379085 2e-06 -2.1e-05 1.570799</pose>
+          <geometry><box><size>1.213235 1.002873 0.21112</size></box></geometry>
+        </collision>
+        <collision name="fof_mesh_magenta_box138_collider_box">
+          <pose>-9.29675 9.070049 1.76376 1.570797 3.141593 0.0</pose>
+          <geometry><box><size>0.685942 0.5298 0.907536</size></box></geometry>
+        </collision>
+        <collision name="fof_mesh_magenta_box138_collider_box.001">
+          <pose>-9.381852 9.167376 0.486978 1.570797 3.141593 0.0</pose>
+          <geometry><box><size>0.681739 0.496272 0.870988</size></box></geometry>
+        </collision>
+        <collision name="fof_mesh_magenta_box139_collider_box">
+          <pose>-9.379751 10.32655 0.470215 -1.570796 -0.0 1e-06</pose>
+          <geometry><box><size>0.685945 0.529798 0.907534</size></box></geometry>
+        </collision>
+        <collision name="fof_mesh_magenta_box139_collider_box.001">
+          <pose>-9.37975 11.61965 0.470215 -1.570796 -0.0 1e-06</pose>
+          <geometry><box><size>0.685944 0.529798 0.90753</size></box></geometry>
+        </collision>
+        <collision name="sm_fireextinguisher_02003_collider_box">
+          <pose>-8.858524 12.450828 1.274848 0.0 -0.0 1.570796</pose>
+          <geometry><box><size>0.18282 0.295755 0.67356</size></box></geometry>
+        </collision>
+        <collision name="fof_mesh_magenta_box138_collider_box.002">
+          <pose>-6.039799 13.677851 0.855572 4.712389 0.0 -1.240666</pose>
+          <geometry><box><size>0.685902 0.529796 0.907429</size></box></geometry>
+        </collision>
+        <collision name="sm_palettea_01024_collider_box.002">
+          <pose>-6.100856 13.683823 0.464744 0.0 0.0 -2.792527</pose>
+          <geometry><box><size>1.213235 1.002873 0.21112</size></box></geometry>
+        </collision>
+        <collision name="sm_pushcarta_02001_collider_box">
+          <pose>-6.1284 13.6228 0.188703 0.0 0.0 -1.221732</pose>
+          <geometry><box><size>0.9357 1.648113 0.377405</size></box></geometry>
+        </collision>
+        <collision name="sm_cardboxc_01001_collider_box">
+          <pose>-9.108801 6.456675 1.426947 0.0 -0.0 0.0</pose>
+          <geometry><box><size>0.5 0.5 0.25</size></box></geometry>
+        </collision>
+        <collision name="sm_cardboxd_02001_collider_box">
+          <pose>-9.061109 6.974688 1.387888 0.0 0.0 -0.597775</pose>
+          <geometry><box><size>0.38 0.25 0.166338</size></box></geometry>
+        </collision>
+        <collision name="sm_wallb_6m028_collider_box">
+          <pose>-0.470782 17.939146 4.5 0.0 0.0 -1.570796</pose>
+          <geometry><box><size>0.393427 19.789034 9.0</size></box></geometry>
+        </collision>
+        <collision name="s_forkliftbody002_collider_box">
+          <pose>4.094101 -1.708134 1.075566 0.0 0.0 -1.012291</pose>
+          <geometry><box><size>1.213807 2.424772 2.154945</size></box></geometry>
+        </collision>
+        <collision name="s_forkliftfork001_collider_box">
+          <pose>2.694212 -2.582881 0.078924 0.0 0.0 -1.012291</pose>
+          <geometry><box><size>1.148969 1.26315 0.043518</size></box></geometry>
+        </collision>
+        <collision name="s_forkliftfork001_collider_box.001">
+          <pose>-8.959871 -2.840933 0.078924 0.0 0.0 -1.570796</pose>
+          <geometry><box><size>1.148969 1.26315 0.043518</size></box></geometry>
+        </collision>
+        <collision name="sm_wallb_innercorner008_collider_box">
+          <pose>-0.024028 0.030672 -0.418355 0.0 0.0 -3.141593</pose>
+          <geometry><box><size>23.951942 35.938652 0.83671</size></box></geometry>
+        </collision>
+        <collision name="section0067_collider_box">
+          <pose>-0.459016 2.967871 7.439631 0.0 0.0 -1.570794</pose>
+          <geometry><box><size>30.335968 19.941963 3.143755</size></box></geometry>
+        </collision>
+        <collision name="section1068_collider_box.004">
+          <pose>9.41399 2.967864 4.563548 0.0 0.0 -3.141593</pose>
+          <geometry><box><size>0.6041 30.335983 9.127096</size></box></geometry>
+        </collision>
+        <collision name="section1067_collider_box.001">
+          <pose>-0.341333 -12.10402 4.509282 0.0 -0.0 1.570796</pose>
+          <geometry><box><size>0.208043 20.247341 9.018564</size></box></geometry>
+        </collision>
+        <collision name="sm_wallb_innercorner008_collider_box.001">
+          <pose>-10.161962 2.9 4.53042 0.0 0.0 -1e-06</pose>
+          <geometry><box><size>0.336375 30.200258 9.060839</size></box></geometry>
+        </collision>
+      </link>
+    </model>
+
+    <!-- ThorLabs optical workcell table (top flush at z = 1.19 m) -->
+    <model name="warehouse_table">
+      <static>true</static>
+      <pose>-1.0 -1.5 1.19 0 0 1.5708</pose>
+      <link name="link">
+        <pose>0 0 -1.19 0 0 0</pose>
+        <collision name="collision">
+          <pose>0 0 0.595 0 0 0</pose>
+          <geometry><box><size>1.8 1.5 1.19</size></box></geometry>
+        </collision>
+        <visual name="visual">
+          <geometry><mesh><uri>model://thor_table/thor_table.glb</uri></mesh></geometry>
+        </visual>
+      </link>
+    </model>
+
+    <!-- UR10 industrial arm mounted on the workcell table -->
+    <model name="ur10_robot">
+      <static>true</static>
+      <pose>-1.0 -2.14 1.19 0 0 1.5708</pose>
+      <link name="base">
+        <pose>0.00000 0.00000 0.00000 0.00000 0.00000 0.00000</pose>
+        <collision name="base_col">
+          <pose>0 0 0.07 0 0 0</pose>
+          <geometry><cylinder><radius>0.09</radius><length>0.14</length></cylinder></geometry>
+        </collision>
+        <visual name="visual"><geometry><mesh><uri>model://ur10/meshes/base.glb</uri></mesh></geometry></visual>
+      </link>
+      <link name="shoulder">
+        <pose>0.00000 0.00000 0.12730 0.00000 0.00000 -0.10000</pose>
+        <visual name="visual"><geometry><mesh><uri>model://ur10/meshes/shoulder.glb</uri></mesh></geometry></visual>
+      </link>
+      <link name="upper_arm">
+        <pose>0.02206 0.21984 0.12730 0.00000 0.42080 -0.10000</pose>
+        <visual name="visual"><geometry><mesh><uri>model://ur10/meshes/upperarm.glb</uri></mesh></geometry></visual>
+      </link>
+      <link name="forearm">
+        <pose>0.25364 0.02384 0.68591 3.14159 1.07080 3.04159</pose>
+        <visual name="visual"><geometry><mesh><uri>model://ur10/meshes/forearm.glb</uri></mesh></geometry></visual>
+      </link>
+      <link name="wrist_1">
+        <pose>0.75337 -0.02630 0.41154 3.14159 -1.57000 3.04159</pose>
+        <visual name="visual"><geometry><mesh><uri>model://ur10/meshes/wrist1.glb</uri></mesh></geometry></visual>
+      </link>
+      <link name="wrist_2">
+        <pose>0.76484 0.08802 0.41154 3.14159 -1.57000 3.04159</pose>
+        <visual name="visual"><geometry><mesh><uri>model://ur10/meshes/wrist2.glb</uri></mesh></geometry></visual>
+      </link>
+      <link name="wrist_3">
+        <pose>0.64972 0.09957 0.41144 0.00000 -1.27159 -0.10000</pose>
+        <visual name="visual"><geometry><mesh><uri>model://ur10/meshes/wrist3.glb</uri></mesh></geometry></visual>
+      </link>
+    </model>
+
+    <!-- 7 Dynamic manipulation cubes on ThorLabs table (draggable with MouseDrag!) -->
+    <model name="blue_cube_0">
+      <pose>-0.80 -1.30 1.2135 0 0 0.2</pose>
+      <link name="link">
+        <inertial>
+          <mass>0.25</mass>
+          <inertia>
+            <ixx>0.0001</ixx><ixy>0</ixy><ixz>0</ixz>
+            <iyy>0.0001</iyy><iyz>0</iyz><izz>0.0001</izz>
+          </inertia>
+        </inertial>
+        <collision name="collision">
+          <geometry><box><size>0.047 0.047 0.047</size></box></geometry>
+        </collision>
+        <visual name="visual">
+          <geometry><box><size>0.047 0.047 0.047</size></box></geometry>
+          <material>
+            <ambient>0.28 0.45 0.98 1</ambient>
+            <diffuse>0.28 0.45 0.98 1</diffuse>
+            <specular>0.8 0.8 0.8 1</specular>
+            <pbr>
+              <metal>
+                <albedo_map>model://blue_block/materials/textures/basic_block_blue1_BaseColor.png</albedo_map>
+                <normal_map>model://blue_block/materials/textures/basic_block_blue1_Normal.png</normal_map>
+                <roughness_map>model://blue_block/materials/textures/basic_block_blue1_Roughness.png</roughness_map>
+                <roughness>0.85</roughness>
+                <metalness>0.0</metalness>
+              </metal>
+            </pbr>
+          </material>
+        </visual>
+      </link>
+    </model>
+    <model name="red_cube_1">
+      <pose>-1.20 -1.30 1.2135 0 0 -0.4</pose>
+      <link name="link">
+        <inertial>
+          <mass>0.25</mass>
+          <inertia>
+            <ixx>0.0001</ixx><ixy>0</ixy><ixz>0</ixz>
+            <iyy>0.0001</iyy><iyz>0</iyz><izz>0.0001</izz>
+          </inertia>
+        </inertial>
+        <collision name="collision">
+          <geometry><box><size>0.047 0.047 0.047</size></box></geometry>
+        </collision>
+        <visual name="visual">
+          <geometry><box><size>0.047 0.047 0.047</size></box></geometry>
+          <material>
+            <ambient>0.95 0.35 0.32 1</ambient>
+            <diffuse>0.95 0.35 0.32 1</diffuse>
+            <specular>0.8 0.8 0.8 1</specular>
+            <pbr>
+              <metal>
+                <albedo_map>model://red_block/materials/textures/basic_block_red1_BaseColor.png</albedo_map>
+                <normal_map>model://red_block/materials/textures/basic_block_red1_Normal.png</normal_map>
+                <roughness_map>model://red_block/materials/textures/basic_block_red1_Roughness.png</roughness_map>
+                <roughness>0.85</roughness>
+                <metalness>0.0</metalness>
+              </metal>
+            </pbr>
+          </material>
+        </visual>
+      </link>
+    </model>
+    <model name="red_cube_2">
+      <pose>-0.80 -1.70 1.2135 0 0 0.6</pose>
+      <link name="link">
+        <inertial>
+          <mass>0.25</mass>
+          <inertia>
+            <ixx>0.0001</ixx><ixy>0</ixy><ixz>0</ixz>
+            <iyy>0.0001</iyy><iyz>0</iyz><izz>0.0001</izz>
+          </inertia>
+        </inertial>
+        <collision name="collision">
+          <geometry><box><size>0.047 0.047 0.047</size></box></geometry>
+        </collision>
+        <visual name="visual">
+          <geometry><box><size>0.047 0.047 0.047</size></box></geometry>
+          <material>
+            <ambient>0.95 0.35 0.32 1</ambient>
+            <diffuse>0.95 0.35 0.32 1</diffuse>
+            <specular>0.8 0.8 0.8 1</specular>
+            <pbr>
+              <metal>
+                <albedo_map>model://red_block/materials/textures/basic_block_red1_BaseColor.png</albedo_map>
+                <normal_map>model://red_block/materials/textures/basic_block_red1_Normal.png</normal_map>
+                <roughness_map>model://red_block/materials/textures/basic_block_red1_Roughness.png</roughness_map>
+                <roughness>0.85</roughness>
+                <metalness>0.0</metalness>
+              </metal>
+            </pbr>
+          </material>
+        </visual>
+      </link>
+    </model>
+    <model name="blue_cube_3">
+      <pose>-1.20 -1.70 1.2135 0 0 0.1</pose>
+      <link name="link">
+        <inertial>
+          <mass>0.25</mass>
+          <inertia>
+            <ixx>0.0001</ixx><ixy>0</ixy><ixz>0</ixz>
+            <iyy>0.0001</iyy><iyz>0</iyz><izz>0.0001</izz>
+          </inertia>
+        </inertial>
+        <collision name="collision">
+          <geometry><box><size>0.047 0.047 0.047</size></box></geometry>
+        </collision>
+        <visual name="visual">
+          <geometry><box><size>0.047 0.047 0.047</size></box></geometry>
+          <material>
+            <ambient>0.28 0.45 0.98 1</ambient>
+            <diffuse>0.28 0.45 0.98 1</diffuse>
+            <specular>0.8 0.8 0.8 1</specular>
+            <pbr>
+              <metal>
+                <albedo_map>model://blue_block/materials/textures/basic_block_blue1_BaseColor.png</albedo_map>
+                <normal_map>model://blue_block/materials/textures/basic_block_blue1_Normal.png</normal_map>
+                <roughness_map>model://blue_block/materials/textures/basic_block_blue1_Roughness.png</roughness_map>
+                <roughness>0.85</roughness>
+                <metalness>0.0</metalness>
+              </metal>
+            </pbr>
+          </material>
+        </visual>
+      </link>
+    </model>
+    <model name="blue_cube_4">
+      <pose>-1.00 -1.50 1.2135 0 0 0.8</pose>
+      <link name="link">
+        <inertial>
+          <mass>0.25</mass>
+          <inertia>
+            <ixx>0.0001</ixx><ixy>0</ixy><ixz>0</ixz>
+            <iyy>0.0001</iyy><iyz>0</iyz><izz>0.0001</izz>
+          </inertia>
+        </inertial>
+        <collision name="collision">
+          <geometry><box><size>0.047 0.047 0.047</size></box></geometry>
+        </collision>
+        <visual name="visual">
+          <geometry><box><size>0.047 0.047 0.047</size></box></geometry>
+          <material>
+            <ambient>0.28 0.45 0.98 1</ambient>
+            <diffuse>0.28 0.45 0.98 1</diffuse>
+            <specular>0.8 0.8 0.8 1</specular>
+            <pbr>
+              <metal>
+                <albedo_map>model://blue_block/materials/textures/basic_block_blue1_BaseColor.png</albedo_map>
+                <normal_map>model://blue_block/materials/textures/basic_block_blue1_Normal.png</normal_map>
+                <roughness_map>model://blue_block/materials/textures/basic_block_blue1_Roughness.png</roughness_map>
+                <roughness>0.85</roughness>
+                <metalness>0.0</metalness>
+              </metal>
+            </pbr>
+          </material>
+        </visual>
+      </link>
+    </model>
+    <model name="red_cube_5">
+      <pose>-0.90 -1.50 1.2135 0 0 -0.2</pose>
+      <link name="link">
+        <inertial>
+          <mass>0.25</mass>
+          <inertia>
+            <ixx>0.0001</ixx><ixy>0</ixy><ixz>0</ixz>
+            <iyy>0.0001</iyy><iyz>0</iyz><izz>0.0001</izz>
+          </inertia>
+        </inertial>
+        <collision name="collision">
+          <geometry><box><size>0.047 0.047 0.047</size></box></geometry>
+        </collision>
+        <visual name="visual">
+          <geometry><box><size>0.047 0.047 0.047</size></box></geometry>
+          <material>
+            <ambient>0.95 0.35 0.32 1</ambient>
+            <diffuse>0.95 0.35 0.32 1</diffuse>
+            <specular>0.8 0.8 0.8 1</specular>
+            <pbr>
+              <metal>
+                <albedo_map>model://red_block/materials/textures/basic_block_red1_BaseColor.png</albedo_map>
+                <normal_map>model://red_block/materials/textures/basic_block_red1_Normal.png</normal_map>
+                <roughness_map>model://red_block/materials/textures/basic_block_red1_Roughness.png</roughness_map>
+                <roughness>0.85</roughness>
+                <metalness>0.0</metalness>
+              </metal>
+            </pbr>
+          </material>
+        </visual>
+      </link>
+    </model>
+    <model name="red_cube_6">
+      <pose>-1.10 -1.50 1.2135 0 0 0.3</pose>
+      <link name="link">
+        <inertial>
+          <mass>0.25</mass>
+          <inertia>
+            <ixx>0.0001</ixx><ixy>0</ixy><ixz>0</ixz>
+            <iyy>0.0001</iyy><iyz>0</iyz><izz>0.0001</izz>
+          </inertia>
+        </inertial>
+        <collision name="collision">
+          <geometry><box><size>0.047 0.047 0.047</size></box></geometry>
+        </collision>
+        <visual name="visual">
+          <geometry><box><size>0.047 0.047 0.047</size></box></geometry>
+          <material>
+            <ambient>0.95 0.35 0.32 1</ambient>
+            <diffuse>0.95 0.35 0.32 1</diffuse>
+            <specular>0.8 0.8 0.8 1</specular>
+            <pbr>
+              <metal>
+                <albedo_map>model://red_block/materials/textures/basic_block_red1_BaseColor.png</albedo_map>
+                <normal_map>model://red_block/materials/textures/basic_block_red1_Normal.png</normal_map>
+                <roughness_map>model://red_block/materials/textures/basic_block_red1_Roughness.png</roughness_map>
+                <roughness>0.85</roughness>
+                <metalness>0.0</metalness>
+              </metal>
+            </pbr>
+          </material>
+        </visual>
+      </link>
+    </model>
+
+    <!-- 2 Dynamic cardboard boxes on warehouse floor (instanced GLB, draggable!) -->
+    <model name="obstacle_box_0">
+      <pose>-2.4 -0.35 0.002 0 0 0.32</pose>
+      <link name="link">
+        <inertial>
+          <pose>0 0 0.2515 0 0 0</pose>
+          <mass>2.0</mass>
+          <inertia>
+            <ixx>0.148</ixx><ixy>0</ixy><ixz>0</ixz>
+            <iyy>0.181</iyy><iyz>0</iyz><izz>0.173</izz>
+          </inertia>
+        </inertial>
+        <collision name="collision">
+          <pose>0.0 0.0 0.2515 0 0 0</pose>
+          <geometry><box><size>0.797 0.637 0.503</size></box></geometry>
+        </collision>
+        <visual name="visual">
+          <geometry><mesh><uri>model://cardboard_box/cardboard_box.glb</uri></mesh></geometry>
+        </visual>
+      </link>
+    </model>
+
+    <model name="obstacle_box_1">
+      <pose>0.45 -0.85 0.002 0 0 -0.48</pose>
+      <link name="link">
+        <inertial>
+          <pose>0 0 0.2515 0 0 0</pose>
+          <mass>2.0</mass>
+          <inertia>
+            <ixx>0.148</ixx><ixy>0</ixy><ixz>0</ixz>
+            <iyy>0.181</iyy><iyz>0</iyz><izz>0.173</izz>
+          </inertia>
+        </inertial>
+        <collision name="collision">
+          <pose>0.0 0.0 0.2515 0 0 0</pose>
+          <geometry><box><size>0.797 0.637 0.503</size></box></geometry>
+        </collision>
+        <visual name="visual">
+          <geometry><mesh><uri>model://cardboard_box/cardboard_box.glb</uri></mesh></geometry>
+        </visual>
+      </link>
+    </model>
+
+    <!-- Articulated Clearpath Dingo-D AMR with DiffDrive (/cmd_vel),
+         front 320x240 RGB-D Camera (/rgbd_camera), and 640x16 3D Lidar (/lidar) -->
+    <model name="dingo_robot">
+      <pose>-3.3 -2.5 0.02 0 0 0.35</pose>
+
+      <link name="chassis_link">
+        <inertial>
+          <mass>10.0</mass>
+          <inertia>
+            <ixx>0.2216</ixx><ixy>0</ixy><ixz>0</ixz>
+            <iyy>0.2458</iyy><iyz>0</iyz><izz>0.4474</izz>
+          </inertia>
+        </inertial>
+        <!-- Clean primitive collisions avoiding wheel/floor interference -->
+        <collision name="chassis_collision">
+          <pose>0.0 0.0 0.038 0 0 0</pose>
+          <geometry><box><size>0.50 0.36 0.055</size></box></geometry>
+        </collision>
+        <collision name="rear_caster_collision">
+          <pose>-0.244 0.0 -0.00674 0 0 0</pose>
+          <geometry><sphere><radius>0.010</radius></sphere></geometry>
+        </collision>
+
+        <visual name="visual">
+          <geometry><mesh><uri>model://dingo_d/meshes/diff_chassis.glb</uri></mesh></geometry>
+        </visual>
+        <visual name="rear_caster_visual">
+          <pose>-0.244 0.0 -0.00674 0 0 0</pose>
+          <geometry><sphere><radius>0.010</radius></sphere></geometry>
+          <material><ambient>0.2 0.2 0.22 1</ambient><diffuse>0.25 0.25 0.28 1</diffuse></material>
+        </visual>
+        <visual name="lidar_sensor_visual">
+          <pose>0.200 0.0 0.064263 0 0 0</pose>
+          <geometry><mesh><uri>model://dingo_d/meshes/hokuyo_ust10.stl</uri></mesh></geometry>
+          <material>
+            <ambient>0.12 0.13 0.16 1</ambient>
+            <diffuse>0.16 0.18 0.22 1</diffuse>
+            <pbr><metal><metalness>0.4</metalness><roughness>0.35</roughness></metal></pbr>
+          </material>
+        </visual>
+
+        <!-- Front RGB-D Camera (320x240 @ 8 Hz) -->
+        <sensor name="rgbd_camera" type="rgbd_camera">
+          <pose>0.28 0.0 0.13 0 0.02 0</pose>
+          <update_rate>8</update_rate>
+          <topic>/rgbd_camera</topic>
+          <camera>
+            <horizontal_fov>1.0472</horizontal_fov>
+            <image>
+              <width>320</width>
+              <height>240</height>
+              <format>R8G8B8</format>
+            </image>
+            <clip><near>0.1</near><far>40.0</far></clip>
+            <depth_camera>
+              <clip><near>0.2</near><far>20.0</far></clip>
+            </depth_camera>
+          </camera>
+        </sensor>
+
+        <!-- 3D Lidar (640x16 @ 8 Hz) mounted cleanly above Hokuyo body -->
+        <sensor name="gpu_lidar" type="gpu_lidar">
+          <pose>0.20 0.0 0.22 0 0 0</pose>
+          <update_rate>8</update_rate>
+          <topic>/lidar</topic>
+          <lidar>
+            <scan>
+              <horizontal>
+                <samples>640</samples>
+                <resolution>1</resolution>
+                <min_angle>-3.14159265</min_angle>
+                <max_angle>3.14159265</max_angle>
+              </horizontal>
+              <vertical>
+                <samples>16</samples>
+                <resolution>1</resolution>
+                <min_angle>-0.26179939</min_angle>
+                <max_angle>0.26179939</max_angle>
+              </vertical>
+            </scan>
+            <range><min>0.25</min><max>25.0</max><resolution>0.01</resolution></range>
+          </lidar>
+        </sensor>
+      </link>
+
+      <link name="left_wheel_link">
+        <pose>0.0989838 0.2261616 0.0345 0 0 0</pose>
+        <inertial>
+          <mass>0.5</mass>
+          <inertia>
+            <ixx>0.0005</ixx><ixy>0</ixy><ixz>0</ixz>
+            <iyy>0.0008</iyy><iyz>0</iyz><izz>0.0005</izz>
+          </inertia>
+        </inertial>
+        <collision name="collision">
+          <pose>0 0 0 1.57079632679 0 0</pose>
+          <geometry><cylinder><radius>0.049</radius><length>0.02032</length></cylinder></geometry>
+        </collision>
+        <visual name="visual">
+          <geometry><mesh><uri>model://dingo_d/meshes/wheel.stl</uri></mesh></geometry>
+          <material>
+            <ambient>0.12 0.12 0.14 1</ambient>
+            <diffuse>0.16 0.16 0.18 1</diffuse>
+            <pbr><metal><metalness>0.1</metalness><roughness>0.75</roughness></metal></pbr>
+          </material>
+        </visual>
+      </link>
+
+      <link name="right_wheel_link">
+        <pose>0.0989838 -0.2261616 0.0345 0 0 0</pose>
+        <inertial>
+          <mass>0.5</mass>
+          <inertia>
+            <ixx>0.0005</ixx><ixy>0</ixy><ixz>0</ixz>
+            <iyy>0.0008</iyy><iyz>0</iyz><izz>0.0005</izz>
+          </inertia>
+        </inertial>
+        <collision name="collision">
+          <pose>0 0 0 1.57079632679 0 0</pose>
+          <geometry><cylinder><radius>0.049</radius><length>0.02032</length></cylinder></geometry>
+        </collision>
+        <visual name="visual">
+          <geometry><mesh><uri>model://dingo_d/meshes/wheel.stl</uri></mesh></geometry>
+          <material>
+            <ambient>0.12 0.12 0.14 1</ambient>
+            <diffuse>0.16 0.16 0.18 1</diffuse>
+            <pbr><metal><metalness>0.1</metalness><roughness>0.75</roughness></metal></pbr>
+          </material>
+        </visual>
+      </link>
+
+      <joint name="left_wheel_joint" type="revolute">
+        <parent>chassis_link</parent>
+        <child>left_wheel_link</child>
+        <axis>
+          <xyz>0 1 0</xyz>
+          <limit><lower>-1e16</lower><upper>1e16</upper></limit>
+        </axis>
+      </joint>
+
+      <joint name="right_wheel_joint" type="revolute">
+        <parent>chassis_link</parent>
+        <child>right_wheel_link</child>
+        <axis>
+          <xyz>0 1 0</xyz>
+          <limit><lower>-1e16</lower><upper>1e16</upper></limit>
+        </axis>
+      </joint>
+
+      <plugin filename="gz-sim-diff-drive-system" name="gz::sim::systems::DiffDrive">
+        <left_joint>left_wheel_joint</left_joint>
+        <right_joint>right_wheel_joint</right_joint>
+        <wheel_separation>0.4523</wheel_separation>
+        <wheel_radius>0.049</wheel_radius>
+        <topic>/cmd_vel</topic>
+      </plugin>
+    </model>
+  </world>
+</sdf>
