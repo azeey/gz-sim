@@ -79,6 +79,17 @@ const MAX_REFLECTANCE: f32 = 0.97;
 /// Reach of screen-space ambient occlusion relative to the probe spacing.
 const AO_RADIUS_PER_CELL: f32 = 0.75;
 const MIN_AO_RADIUS: f32 = 0.15;
+/// Minimum scene bounding-box extent (metres) along every axis to treat the scene as an
+/// enclosed interior room eligible for a single parallax-corrected reflection probe.
+const REFLECTION_PROBE_MIN_ROOM_EXTENT: f32 = 2.5;
+/// Minimum nearest-surface clearance (metres) around the reflection probe origin so it
+/// never spawns inside a hollow prop/helmet or flush against geometry.
+const REFLECTION_PROBE_MIN_CLEARANCE: f32 = 0.75;
+/// Maximum median sky visibility (both full-sphere and upper hemisphere) among interior
+/// open voxels for a scene to qualify as an enclosed interior room. Open studio,
+/// tabletop, and outdoor scenes exceed this and keep the view's crisp HDRI reflections
+/// while `IrradianceVolume` provides baked diffuse GI + sky occlusion.
+const REFLECTION_PROBE_MAX_SKY_FRACTION: f32 = 0.25;
 
 #[derive(Clone, Copy)]
 struct Tri {
@@ -499,6 +510,12 @@ struct ProbeFirstPass {
     valid: [bool; 6],
     /// Bit per lobe that was gathered in front of a nearby surface instead of at the centre.
     relocated: u8,
+    /// Fraction of shared-sphere rays that escaped to the sky (populated when `relocated == 0`).
+    sky_fraction: f32,
+    /// Fraction of upper-hemisphere (`d.y > 0.15`) shared-sphere rays that escaped to the sky.
+    upper_sky_fraction: f32,
+    /// Distance to the nearest hit triangle among shared-sphere rays (`f32::MAX` if none).
+    min_hit_dist: f32,
 }
 
 /// A surface point reached by a probe ray.
@@ -845,14 +862,29 @@ impl Baker {
         }
 
         // One sphere of rays shared by every lobe that stays at the probe centre.
+        let mut sky_fraction = 1.0f32;
+        let mut upper_sky_fraction = 1.0f32;
+        let mut min_hit_dist = f32::MAX;
         if relocated != 0b11_1111 {
             let w = 4.0 / self.dirs.len() as f32;
             let mut backfaces = 0usize;
+            let mut sky_rays = 0usize;
+            let mut upper_total = 0usize;
+            let mut upper_sky = 0usize;
             for (di, &d) in self.dirs.iter().enumerate() {
+                let is_upper = d.y > 0.15;
+                if is_upper {
+                    upper_total += 1;
+                }
                 let Some(hit) = self.bvh.intersect(center, d, f32::MAX) else {
+                    sky_rays += 1;
+                    if is_upper {
+                        upper_sky += 1;
+                    }
                     accumulate(&mut cube, d, self.sky_radiance_for_probe_ray(d), w, relocated);
                     continue;
                 };
+                min_hit_dist = min_hit_dist.min(hit.t);
                 let Some(shaded) = self.shade(center, d, &hit) else {
                     backfaces += 1;
                     continue;
@@ -866,6 +898,12 @@ impl Baker {
                     lobe: SHARED_LOBE,
                 });
             }
+            sky_fraction = sky_rays as f32 / self.dirs.len().max(1) as f32;
+            upper_sky_fraction = if upper_total > 0 {
+                upper_sky as f32 / upper_total as f32
+            } else {
+                sky_fraction
+            };
             self.add_emitters(center, &mut cube, !relocated & 0b11_1111);
             // Seeing many culled faces means the centre is inside or behind geometry.
             if backfaces as f32 > BACKFACE_INVALID_FRACTION * self.dirs.len() as f32 {
@@ -921,6 +959,9 @@ impl Baker {
             hits,
             valid,
             relocated,
+            sky_fraction,
+            upper_sky_fraction,
+            min_hit_dist,
         }
     }
 
@@ -1043,6 +1084,85 @@ impl Baker {
     }
 }
 
+struct ReflectionCandidate {
+    pos: Vec3,
+    sky_fraction: f32,
+    upper_sky_fraction: f32,
+    min_hit_dist: f32,
+}
+
+fn median_f32(vals: &mut [f32]) -> f32 {
+    if vals.is_empty() {
+        return 1.0;
+    }
+    vals.sort_unstable_by(f32::total_cmp);
+    vals[vals.len() / 2]
+}
+
+/// Choose a reflection-probe origin ONLY when the scene is a genuinely enclosed
+/// interior room (walls + floor + roof).
+///
+/// In Bevy 0.20, a scene-covering `LightProbe` with `EnvironmentMapLight` completely
+/// overrides the camera's high-resolution HDRI `EnvironmentMapLight` for specular
+/// reflections (`environment_map.wesl`). On open studio / hero-asset / tabletop /
+/// outdoor scenes (e.g. DamagedHelmet, MetalRoughSpheres, tabletop kitchen),
+/// spawning a single finite-box reflection probe near `room_center` traps the probe
+/// inside or right beside the hero geometry and parallax-warps the studio HDRI,
+/// suppressing or destroying crisp specular HDRI reflections — whereas skipping the
+/// local reflection probe lets `IrradianceVolume` provide baked diffuse GI + sky
+/// occlusion (`found_diffuse_indirect = true` disables diffuse IBL automatically)
+/// while preserving 100% crisp view-HDRI specular reflections.
+fn select_reflection_probe_origin(
+    room_min: Vec3,
+    room_max: Vec3,
+    candidates: &[ReflectionCandidate],
+) -> (Option<Vec3>, f32, f32) {
+    let room_extent = room_max - room_min;
+    let interior: Vec<&ReflectionCandidate> = candidates
+        .iter()
+        .filter(|c| {
+            c.pos.x >= room_min.x
+                && c.pos.x <= room_max.x
+                && c.pos.y >= room_min.y
+                && c.pos.y <= room_max.y
+                && c.pos.z >= room_min.z
+                && c.pos.z <= room_max.z
+        })
+        .collect();
+    if interior.is_empty() {
+        return (None, 1.0, 1.0);
+    }
+
+    let mut sky_vals: Vec<f32> = interior.iter().map(|c| c.sky_fraction).collect();
+    let mut upper_vals: Vec<f32> = interior.iter().map(|c| c.upper_sky_fraction).collect();
+    let median_sky = median_f32(&mut sky_vals);
+    let median_upper_sky = median_f32(&mut upper_vals);
+
+    if room_extent.min_element() < REFLECTION_PROBE_MIN_ROOM_EXTENT
+        || median_sky > REFLECTION_PROBE_MAX_SKY_FRACTION
+        || median_upper_sky > REFLECTION_PROBE_MAX_SKY_FRACTION
+    {
+        return (None, median_sky, median_upper_sky);
+    }
+
+    let room_center = (room_min + room_max) * 0.5;
+    let origin = interior
+        .into_iter()
+        .filter(|c| {
+            c.sky_fraction <= REFLECTION_PROBE_MAX_SKY_FRACTION
+                && c.upper_sky_fraction <= REFLECTION_PROBE_MAX_SKY_FRACTION
+                && c.min_hit_dist >= REFLECTION_PROBE_MIN_CLEARANCE
+        })
+        .min_by(|a, b| {
+            a.pos
+                .distance_squared(room_center)
+                .total_cmp(&b.pos.distance_squared(room_center))
+        })
+        .map(|c| c.pos);
+
+    (origin, median_sky, median_upper_sky)
+}
+
 fn run_bake(input: BakeInput) -> BakeOutput {
     let started = Instant::now();
     let tri_count = input.tris.len();
@@ -1106,26 +1226,43 @@ fn run_bake(input: BakeInput) -> BakeOutput {
         baker,
         cubes: current,
     };
-    // Capture reflections from the usable probe position nearest the middle of the scene,
-    // so the cubemap can be projected back onto the scene bounds.
-    let room_center = (input.room_min + input.room_max) * 0.5;
-    let reflection = (0..voxels)
+    // Spawn an interior reflection probe ONLY for genuinely enclosed indoor rooms so
+    // open studio / showcase / outdoor scenes retain crisp full-resolution HDRI
+    // specular reflections from the view's `EnvironmentMapLight`.
+    let candidates: Vec<ReflectionCandidate> = (0..voxels)
         .filter(|i| open[*i])
-        .map(|i| scene.baker.voxel_center(i))
-        .min_by(|a, b| {
-            a.distance_squared(room_center)
-                .total_cmp(&b.distance_squared(room_center))
+        .map(|i| ReflectionCandidate {
+            pos: scene.baker.voxel_center(i),
+            sky_fraction: first[i].sky_fraction,
+            upper_sky_fraction: first[i].upper_sky_fraction,
+            min_hit_dist: first[i].min_hit_dist,
         })
-        .map(|origin| {
-            let grid_max = input.grid_min + size;
-            let reach = (origin - input.grid_min).max(grid_max - origin);
-            ReflectionProbe {
-                origin,
-                faces: scene.render_reflection_faces(origin),
-                room_half: (input.room_max - input.room_min) * 0.5,
-                influence: 2.0 * reach.max_element(),
-            }
-        });
+        .collect();
+    let (reflection_origin, median_sky, median_upper_sky) =
+        select_reflection_probe_origin(input.room_min, input.room_max, &candidates);
+    let reflection = reflection_origin.map(|origin| {
+        let grid_max = input.grid_min + size;
+        let reach = (origin - input.grid_min).max(grid_max - origin);
+        ReflectionProbe {
+            origin,
+            faces: scene.render_reflection_faces(origin),
+            room_half: (input.room_max - input.room_min) * 0.5,
+            influence: 2.0 * reach.max_element(),
+        }
+    });
+    let refl_note = if reflection.is_some() {
+        format!(
+            "interior reflection probe (sky={:.0}%/{:.0}%)",
+            median_sky * 100.0,
+            median_upper_sky * 100.0
+        )
+    } else {
+        format!(
+            "view HDRI reflections kept (sky={:.0}%/{:.0}%)",
+            median_sky * 100.0,
+            median_upper_sky * 100.0
+        )
+    };
     BakeOutput {
         signature: input.signature,
         dims: input.dims,
@@ -1136,7 +1273,7 @@ fn run_bake(input: BakeInput) -> BakeOutput {
         reflection,
         summary: format!(
             "{}x{}x{} probes ({:.2} m cells, {} of {} in open space, {} lobes gathered at \
-             nearby surfaces), {} triangles, {} lights, {} emitter patches, BVH {:.0} ms, total {:.0} ms",
+             nearby surfaces), {}, {} triangles, {} lights, {} emitter patches, BVH {:.0} ms, total {:.0} ms",
             input.dims.x,
             input.dims.y,
             input.dims.z,
@@ -1144,6 +1281,7 @@ fn run_bake(input: BakeInput) -> BakeOutput {
             open_count,
             voxels,
             relocated_lobes,
+            refl_note,
             tri_count,
             light_count,
             emitter_count,
@@ -1484,11 +1622,15 @@ pub fn gi_bake_system(
             [l.range, l.inner_angle, l.outer_angle],
         );
     }
+    let effective_sky_intensity = quality
+        .ibl_intensity_override
+        .unwrap_or(quality.env_map_intensity)
+        .max(1.0);
     let mut h = std::collections::hash_map::DefaultHasher::new();
     entities.hash(&mut h);
     lights.hash(&mut h);
     quality.env_map_path.hash(&mut h);
-    quality.env_map_intensity.to_bits().hash(&mut h);
+    effective_sky_intensity.to_bits().hash(&mut h);
     quality.exposure_ev.to_bits().hash(&mut h);
     let signature = h.finish();
 
@@ -1661,7 +1803,7 @@ pub fn gi_bake_system(
         materials: bake_materials,
         lights: bake_lights,
         sky: quality.env_sky.clone(),
-        sky_intensity: quality.env_map_intensity.max(1.0),
+        sky_intensity: effective_sky_intensity,
         grid_min: bmin,
         cell,
         dims,
@@ -1741,5 +1883,96 @@ mod tests {
         gi_mut.invalidate();
         assert!(gi_mut.running.is_none());
         assert_eq!(gi_mut.stable_frames, 0);
+    }
+
+    #[test]
+    fn test_reflection_probe_skipped_for_open_studio_and_hollow_hero_models() {
+        // 1. Small isolated hero asset (e.g. DamagedHelmet 2x2x2m) with a trapped hollow
+        //    interior voxel at (0,0,0) surrounded by open studio sky voxels -> must keep
+        //    the view's crisp HDRI reflections (return None).
+        let helmet_candidates = vec![
+            ReflectionCandidate {
+                pos: Vec3::ZERO,
+                sky_fraction: 0.05,
+                upper_sky_fraction: 0.0,
+                min_hit_dist: 0.35,
+            },
+            ReflectionCandidate {
+                pos: Vec3::new(0.8, 0.5, 0.8),
+                sky_fraction: 0.90,
+                upper_sky_fraction: 0.95,
+                min_hit_dist: 0.5,
+            },
+            ReflectionCandidate {
+                pos: Vec3::new(-0.8, 0.5, -0.8),
+                sky_fraction: 0.88,
+                upper_sky_fraction: 0.95,
+                min_hit_dist: 0.5,
+            },
+        ];
+        let (origin, _, _) = select_reflection_probe_origin(
+            Vec3::splat(-1.0),
+            Vec3::splat(1.0),
+            &helmet_candidates,
+        );
+        assert!(
+            origin.is_none(),
+            "Small isolated hero model must not spawn an overriding local reflection probe"
+        );
+
+        // 2. Large open-top tabletop / outdoor scene (10x4x10m, open sky above) -> None.
+        let open_top_candidates = vec![
+            ReflectionCandidate {
+                pos: Vec3::new(0.0, 1.5, 0.0),
+                sky_fraction: 0.55,
+                upper_sky_fraction: 0.85,
+                min_hit_dist: 1.5,
+            },
+            ReflectionCandidate {
+                pos: Vec3::new(2.0, 2.0, 2.0),
+                sky_fraction: 0.60,
+                upper_sky_fraction: 0.90,
+                min_hit_dist: 2.0,
+            },
+        ];
+        let (origin, _, _) = select_reflection_probe_origin(
+            Vec3::new(-5.0, 0.0, -5.0),
+            Vec3::new(5.0, 4.0, 5.0),
+            &open_top_candidates,
+        );
+        assert!(
+            origin.is_none(),
+            "Open-top scenes with sky visibility must keep crisp view HDRI reflections"
+        );
+
+        // 3. Large enclosed indoor room (16x6x24m) with a hollow prop at center (0.25m
+        //    clearance) and spacious interior voxels -> picks the nearest clear interior voxel.
+        let warehouse_candidates = vec![
+            ReflectionCandidate {
+                pos: Vec3::new(0.0, 3.0, 0.0),
+                sky_fraction: 0.0,
+                upper_sky_fraction: 0.0,
+                min_hit_dist: 0.25, // trapped inside a prop at room center
+            },
+            ReflectionCandidate {
+                pos: Vec3::new(1.5, 3.0, 0.0),
+                sky_fraction: 0.02,
+                upper_sky_fraction: 0.0,
+                min_hit_dist: 2.2,
+            },
+            ReflectionCandidate {
+                pos: Vec3::new(5.0, 3.0, 4.0),
+                sky_fraction: 0.03,
+                upper_sky_fraction: 0.0,
+                min_hit_dist: 2.5,
+            },
+        ];
+        let (origin, med_sky, med_upper) = select_reflection_probe_origin(
+            Vec3::new(-8.0, 0.0, -12.0),
+            Vec3::new(8.0, 6.0, 12.0),
+            &warehouse_candidates,
+        );
+        assert_eq!(origin, Some(Vec3::new(1.5, 3.0, 0.0)));
+        assert!(med_sky < 0.05 && med_upper < 0.05);
     }
 }
