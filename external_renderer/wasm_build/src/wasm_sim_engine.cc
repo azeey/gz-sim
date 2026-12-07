@@ -1,6 +1,8 @@
 #include "wasm_sim_engine.hh"
+#include "wasm_mesh_loader.hh"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -12,6 +14,7 @@
 #include <sstream>
 #include <unordered_set>
 
+#include <gz/common/MeshManager.hh>
 #include <gz/math/Color.hh>
 #include <gz/math/eigen3/Conversions.hh>
 #include <gz/msgs/Utility.hh>
@@ -34,11 +37,13 @@
 #include <sdf/Box.hh>
 #include <sdf/Camera.hh>
 #include <sdf/Capsule.hh>
+#include <sdf/Collision.hh>
 #include <sdf/Cone.hh>
 #include <sdf/Cylinder.hh>
 #include <sdf/Element.hh>
 #include <sdf/Ellipsoid.hh>
 #include <sdf/Geometry.hh>
+#include <sdf/Gui.hh>
 #include <sdf/Joint.hh>
 #include <sdf/Lidar.hh>
 #include <sdf/Light.hh>
@@ -487,6 +492,54 @@ std::string FormatTwistJson(const gz::msgs::Twist &_msg)
   return oss.str();
 }
 
+bool ParsePose6String(const std::string &_str, std::array<double, 6> &_out)
+{
+  std::istringstream iss(_str);
+  std::array<double, 6> vals{0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+  int count = 0;
+  double v = 0.0;
+  while (count < 6 && (iss >> v))
+  {
+    if (!std::isfinite(v))
+      return false;
+    vals[static_cast<size_t>(count++)] = v;
+  }
+  if (count < 3)
+    return false;
+  _out = vals;
+  return true;
+}
+
+bool IsBuiltinEmulatedWorldPlugin(const std::string &_name, const std::string &_filename)
+{
+  auto containsCI = [](const std::string &_hay, const char *_needle)
+  {
+    std::string h = _hay;
+    for (char &c : h)
+    {
+      if (c >= 'A' && c <= 'Z')
+        c = static_cast<char>(c - 'A' + 'a');
+    }
+    return h.find(_needle) != std::string::npos;
+  };
+  for (const char *tok : {
+           "physics", "user-commands", "usercommands",
+           "scene-broadcaster", "scenebroadcaster",
+           "sensors", "contact", "imu"})
+  {
+    if (containsCI(_name, tok) || containsCI(_filename, tok))
+      return true;
+  }
+  return false;
+}
+
+std::string FormatPluginLabel(const std::string &_name, const std::string &_filename)
+{
+  if (!_name.empty() && !_filename.empty())
+    return _name + " (" + _filename + ")";
+  return !_name.empty() ? _name : _filename;
+}
+
 std::string FormatPoseJson(const gz::msgs::Pose &_msg)
 {
   const auto &p = _msg.position();
@@ -598,12 +651,37 @@ bool WasmSimEngine::LoadSdfString(
   this->models.clear();
   this->links.clear();
   this->sensors.clear();
+  this->loadWarnings.clear();
+  this->cameraPoseOpt.reset();
   this->entityIdToLinkIdx.clear();
   this->nameToLinkIdx.clear();
   this->transportNode.Reset();
 
+  EnsureVirtualMeshLoaderRegistered();
+
   sdf::Root root;
   sdf::Errors errors = root.LoadSdfString(_sdfXml);
+  if (root.WorldCount() == 0 && root.Model() != nullptr)
+  {
+    // Standalone <model> SDF fallback: wrap in a clean studio <world>
+    std::string wrapped = "<sdf version=\"1.11\"><world name=\"uploaded_model\">"
+        "<physics name=\"mujoco_wasm\" type=\"mujoco\"><max_step_size>0.004</max_step_size></physics>"
+        "<model name=\"ground_plane\"><static>true</static><link name=\"link\">"
+        "<collision name=\"collision\"><geometry><plane><normal>0 0 1</normal><size>100 100</size></plane></geometry></collision>"
+        "<visual name=\"visual\"><geometry><plane><normal>0 0 1</normal><size>40 40</size></plane></geometry>"
+        "<material><ambient>0.36 0.39 0.44 1</ambient><diffuse>0.54 0.57 0.62 1</diffuse></material></visual>"
+        "</link></model>";
+    if (auto modelElem = root.Model()->Element())
+      wrapped += modelElem->ToString("");
+    wrapped += "</world></sdf>";
+    sdf::Root wrappedRoot;
+    sdf::Errors wrapErrs = wrappedRoot.LoadSdfString(wrapped);
+    if (wrappedRoot.WorldCount() > 0)
+    {
+      root = std::move(wrappedRoot);
+      errors = std::move(wrapErrs);
+    }
+  }
   if (!errors.empty())
   {
     std::ostringstream oss;
@@ -624,8 +702,116 @@ bool WasmSimEngine::LoadSdfString(
     return false;
   }
 
-  const sdf::World *sdfWorld = root.WorldByIndex(0);
+  sdf::World *sdfWorld = root.WorldByIndex(0);
   this->worldName = sdfWorld->Name().empty() ? "default" : sdfWorld->Name();
+
+  // Extract optional <gui><camera><pose> or <gui><plugin><camera_pose> for auto-framing
+  if (auto worldElem = sdfWorld->Element())
+  {
+    if (auto guiElem = worldElem->FindElement("gui"))
+    {
+      if (auto camElem = guiElem->FindElement("camera"))
+      {
+        if (camElem->HasElement("pose"))
+        {
+          std::array<double, 6> p6{};
+          const std::string poseStr = camElem->Get<std::string>("pose");
+          if (ParsePose6String(poseStr, p6))
+            this->cameraPoseOpt = p6;
+        }
+      }
+      if (!this->cameraPoseOpt.has_value())
+      {
+        for (auto plugElem = guiElem->FindElement("plugin");
+             plugElem != nullptr;
+             plugElem = plugElem->GetNextElement("plugin"))
+        {
+          if (plugElem->HasElement("camera_pose"))
+          {
+            std::array<double, 6> p6{};
+            if (ParsePose6String(plugElem->Get<std::string>("camera_pose"), p6))
+            {
+              this->cameraPoseOpt = p6;
+              break;
+            }
+          }
+          if (auto camChild = plugElem->FindElement("camera"))
+          {
+            if (camChild->HasElement("pose"))
+            {
+              std::array<double, 6> p6{};
+              if (ParsePose6String(camChild->Get<std::string>("pose"), p6))
+              {
+                this->cameraPoseOpt = p6;
+                break;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Warn gracefully on uncompiled world-level plugins (excluding built-in emulated ones)
+  for (const auto &wplug : sdfWorld->Plugins())
+  {
+    if (!IsBuiltinEmulatedWorldPlugin(wplug.Name(), wplug.Filename()))
+    {
+      this->AddLoadWarning(
+          "Skipped uncompiled world plugin '" +
+          FormatPluginLabel(wplug.Name(), wplug.Filename()) + "'.");
+    }
+  }
+
+  // Sanitize <collision><geometry><mesh> BEFORE MuJoCo world construction:
+  // load valid .stl/.obj meshes from virtual MEMFS if present, otherwise substitute
+  // a safe primitive <box> collider so world load never aborts on .dae/.glb meshes.
+  std::function<void(sdf::Model *)> sanitizeModelCollisions = [&](sdf::Model *_model)
+  {
+    if (!_model)
+      return;
+    for (uint64_t lki = 0; lki < _model->LinkCount(); ++lki)
+    {
+      sdf::Link *lk = _model->LinkByIndex(lki);
+      if (!lk)
+        continue;
+      for (uint64_t ci = 0; ci < lk->CollisionCount(); ++ci)
+      {
+        sdf::Collision *col = lk->CollisionByIndex(ci);
+        if (!col || !col->Geom() || col->Geom()->Type() != sdf::GeometryType::MESH)
+          continue;
+        const sdf::Mesh *meshShape = col->Geom()->MeshShape();
+        if (!meshShape)
+          continue;
+        const std::string uri = meshShape->Uri();
+        const auto *loadedMesh = gz::common::MeshManager::Instance()->Load(uri);
+        if (!loadedMesh)
+        {
+          const gz::math::Vector3d sc = meshShape->Scale();
+          const double bx = std::clamp(std::abs(sc.X()) * 0.5, 0.05, 5.0);
+          const double by = std::clamp(std::abs(sc.Y()) * 0.5, 0.05, 5.0);
+          const double bz = std::clamp(std::abs(sc.Z()) * 0.5, 0.05, 5.0);
+          sdf::Box fallbackBox;
+          fallbackBox.SetSize(gz::math::Vector3d(bx, by, bz));
+          sdf::Geometry fallbackGeom;
+          fallbackGeom.SetType(sdf::GeometryType::BOX);
+          fallbackGeom.SetBoxShape(fallbackBox);
+          col->SetGeom(fallbackGeom);
+          this->AddLoadWarning(
+              "Replaced unresolvable collision mesh '" + uri + "' on '" +
+              _model->Name() + "::" + lk->Name() + "' with primitive box collider.");
+        }
+      }
+    }
+    for (uint64_t nmi = 0; nmi < _model->ModelCount(); ++nmi)
+    {
+      sanitizeModelCollisions(_model->ModelByIndex(nmi));
+    }
+  };
+  for (uint64_t mi = 0; mi < sdfWorld->ModelCount(); ++mi)
+  {
+    sanitizeModelCollisions(sdfWorld->ModelByIndex(mi));
+  }
 
   // Extract physics step size from SDF (clamped to sane MuJoCo range)
   this->stepSize = 0.002;
@@ -775,6 +961,35 @@ bool WasmSimEngine::LoadSdfString(
     lu.spot_falloff = static_cast<float>(light->SpotFalloff());
     lu.cast_shadows = light->CastShadows();
     batch.lights.push_back(std::move(lu));
+  }
+
+  // Inject a sensible default directional sun if an uploaded SDF defines zero lights
+  if (batch.lights.empty())
+  {
+    const uint64_t sunEntityId = nextEntityId++;
+    remote::LightUpsert sun;
+    sun.light_id = nextLightId++;
+    sun.parent_id = 0;
+    sun.name = "default_sun";
+    sun.kind = remote::LightKind::Directional;
+    sun.local_pose = ToWirePose(gz::math::Pose3d(6.0, -6.0, 12.0, 0.0, 0.0, 0.0));
+    gz::math::Vector3d dir(-0.4, 0.3, -0.85);
+    dir.Normalize();
+    sun.direction = {
+      static_cast<float>(dir.X()),
+      static_cast<float>(dir.Y()),
+      static_cast<float>(dir.Z())
+    };
+    sun.diffuse[0] = 1.0f; sun.diffuse[1] = 0.98f; sun.diffuse[2] = 0.94f; sun.diffuse[3] = 1.0f;
+    sun.specular[0] = 0.6f; sun.specular[1] = 0.6f; sun.specular[2] = 0.6f; sun.specular[3] = 1.0f;
+    sun.intensity = 1.6f;
+    sun.range = 50.0f;
+    sun.cast_shadows = true;
+    entitiesJson << ",{\"id\":" << sunEntityId
+                 << ",\"name\":\"default_sun\",\"parent_id\":" << worldEntityId
+                 << ",\"kind\":\"light\",\"light_type\":\"directional\",\"light_id\":"
+                 << sun.light_id << "}";
+    batch.lights.push_back(std::move(sun));
   }
 
   // Build scene_info JSON for gzweb Entity Tree alongside GZR2 entities
@@ -1359,7 +1574,13 @@ bool WasmSimEngine::LoadSdfString(
         auto sys = SystemPluginRegistry::Instance().Create(
             plug.Name(), plug.Filename(), &resolvedName);
         if (!sys)
+        {
+          this->AddLoadWarning(
+              "Skipped uncompiled model plugin '" +
+              FormatPluginLabel(plug.Name(), plug.Filename()) +
+              "' on '" + sdfModel->Name() + "'.");
           continue;
+        }
 
         // Snapshot broker topics before Configure() to capture exact plugin topics
         std::set<std::string> pubsBefore, subsBefore;
@@ -1774,6 +1995,45 @@ std::string WasmSimEngine::GetPluginsJson() const
 }
 
 //////////////////////////////////////////////////
+void WasmSimEngine::AddLoadWarning(const std::string &_warning)
+{
+  if (_warning.empty())
+    return;
+  if (std::find(this->loadWarnings.begin(), this->loadWarnings.end(), _warning) ==
+      this->loadWarnings.end())
+  {
+    this->loadWarnings.push_back(_warning);
+  }
+}
+
+//////////////////////////////////////////////////
+std::string WasmSimEngine::GetWarningsJson() const
+{
+  std::ostringstream oss;
+  oss << "[";
+  for (size_t i = 0; i < this->loadWarnings.size(); ++i)
+  {
+    if (i > 0) oss << ",";
+    oss << "\"" << gz::transport::wasm::MessagePortNode::EscapeJson(this->loadWarnings[i]) << "\"";
+  }
+  oss << "]";
+  return oss.str();
+}
+
+//////////////////////////////////////////////////
+std::string WasmSimEngine::GetCameraPoseJson() const
+{
+  if (!this->cameraPoseOpt.has_value())
+    return "null";
+  const auto &p = *this->cameraPoseOpt;
+  std::ostringstream oss;
+  oss << std::fixed << std::setprecision(4)
+      << "[" << p[0] << "," << p[1] << "," << p[2]
+      << "," << p[3] << "," << p[4] << "," << p[5] << "]";
+  return oss.str();
+}
+
+//////////////////////////////////////////////////
 void WasmSimEngine::EmitInitialSceneDelta(
     const std::string &_sceneJson, const std::string &_entitiesJson)
 {
@@ -1783,7 +2043,12 @@ void WasmSimEngine::EmitInitialSceneDelta(
     if (this->deltaPub->Publish(payload))
       ++this->stats.deltaBatchesSent;
   }
-  this->transportNode.PostReady(this->worldName, this->GetPluginsJson(), _entitiesJson);
+  this->transportNode.PostReady(
+      this->worldName,
+      this->GetPluginsJson(),
+      _entitiesJson,
+      this->GetWarningsJson(),
+      this->GetCameraPoseJson());
   this->transportNode.PostSceneInfo(this->worldName, _sceneJson);
   this->transportNode.PublishJson(
       "/world/" + this->worldName + "/scene/info",

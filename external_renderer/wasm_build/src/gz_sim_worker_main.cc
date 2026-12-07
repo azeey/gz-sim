@@ -9,6 +9,7 @@
 #define EMSCRIPTEN_KEEPALIVE
 #endif
 
+#include "wasm_mesh_loader.hh"
 #include "wasm_sim_engine.hh"
 
 namespace
@@ -32,6 +33,24 @@ int gz_wasm_init()
 {
   auto &eng = EnsureEngine();
   return eng.ConnectSabTransport() ? 1 : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE
+void gz_wasm_clear_virtual_files()
+{
+  gz::sim::wasm::ClearVirtualFiles();
+}
+
+EMSCRIPTEN_KEEPALIVE
+int gz_wasm_add_virtual_file(
+    const char *_path,
+    const uint8_t *_data,
+    uint32_t _byteLen)
+{
+  if (!_path)
+    return 0;
+  return gz::sim::wasm::AddVirtualFile(
+      std::string(_path), _data, static_cast<size_t>(_byteLen)) ? 1 : 0;
 }
 
 EMSCRIPTEN_KEEPALIVE

@@ -380,6 +380,19 @@ async function init(msg) {
   mod._gz_wasm_set_sensor_timeout_ms(2000);
   port.on('message', (pmsg) => {
     if (pmsg && pmsg.type === 'load_world') {
+      if (typeof mod._gz_wasm_clear_virtual_files === 'function') {
+        mod._gz_wasm_clear_virtual_files();
+      }
+      if (Array.isArray(pmsg.virtualFiles) && typeof mod._gz_wasm_add_virtual_file === 'function') {
+        for (const vf of pmsg.virtualFiles) {
+          if (!vf || !vf.path || !vf.bytes) continue;
+          const u8 = vf.bytes instanceof Uint8Array ? vf.bytes : new Uint8Array(vf.bytes);
+          const ptr = mod._malloc(Math.max(1, u8.byteLength));
+          if (u8.byteLength > 0) mod.HEAPU8.set(u8, ptr);
+          mod.ccall('gz_wasm_add_virtual_file', 'number', ['string', 'number', 'number'], [String(vf.path), ptr, u8.byteLength >>> 0]);
+          mod._free(ptr);
+        }
+      }
       const ok = mod.ccall('gz_wasm_load_sdf', 'number', ['string', 'string', 'number'], [pmsg.sdfXml, pmsg.assetBaseUrl || '', pmsg.paused ? 1 : 0]);
       parentPort.postMessage({ type: 'cmd_done', cmd: 'load_world', ok });
     } else if (pmsg && pmsg.type === '__step') {
@@ -1224,7 +1237,135 @@ async function main() {
     assert.ok(mobErr < 0.20, `Expected mobile_robot Goal error < 0.20m, got ${mobErr.toFixed(3)}m`);
     assert.equal(portEvents.errors.length, 0, `Worker errors during TEST 6d: ${JSON.stringify(portEvents.errors)}`);
 
-    console.log("ALL PHASE W3 + UPSTREAM PLUGIN WORKER SMOKE TESTS PASSED!");
+    // -----------------------------------------------------------------------
+    // TEST 7: Uploaded Custom SDF Hardening (MEMFS virtualFiles .stl + .obj,
+    //         unresolvable .dae collision fallback to <box>, unknown <plugin>
+    //         warnings, <gui><camera><pose>, and default directional sun)
+    // -----------------------------------------------------------------------
+    function buildBinaryStlCube(half = 0.5) {
+      const s = half;
+      const faces = [
+        [[-s,-s, s], [ s,-s, s], [ s, s, s]], [[-s,-s, s], [ s, s, s], [-s, s, s]],
+        [[-s,-s,-s], [-s, s,-s], [ s, s,-s]], [[-s,-s,-s], [ s, s,-s], [ s,-s,-s]],
+        [[ s,-s,-s], [ s, s,-s], [ s, s, s]], [[ s,-s,-s], [ s, s, s], [ s,-s, s]],
+        [[-s,-s,-s], [-s,-s, s], [-s, s, s]], [[-s,-s,-s], [-s, s, s], [-s, s,-s]],
+        [[-s, s,-s], [-s, s, s], [ s, s, s]], [[-s, s,-s], [ s, s, s], [ s, s,-s]],
+        [[-s,-s,-s], [ s,-s,-s], [ s,-s, s]], [[-s,-s,-s], [ s,-s, s], [-s,-s, s]],
+      ];
+      const buf = new ArrayBuffer(84 + faces.length * 50);
+      const dv = new DataView(buf);
+      dv.setUint32(80, faces.length, true);
+      for (let i = 0; i < faces.length; i++) {
+        let off = 84 + i * 50 + 12; // skip normal
+        for (const v of faces[i]) {
+          dv.setFloat32(off + 0, v[0], true);
+          dv.setFloat32(off + 4, v[1], true);
+          dv.setFloat32(off + 8, v[2], true);
+          off += 12;
+        }
+      }
+      return new Uint8Array(buf);
+    }
+
+    const objCubeStr = [
+      "v -0.3 -0.3 -0.3", "v 0.3 -0.3 -0.3", "v 0.3 0.3 -0.3", "v -0.3 0.3 -0.3",
+      "v -0.3 -0.3 0.3",  "v 0.3 -0.3 0.3",  "v 0.3 0.3 0.3",  "v -0.3 0.3 0.3",
+      "f 5 6 7 8", "f 1 4 3 2", "f 2 3 7 6", "f 1 5 8 4", "f 4 8 7 3", "f 1 2 6 5",
+    ].join("\n");
+    const stlBytes = buildBinaryStlCube(0.5);
+    const objBytes = new TextEncoder().encode(objCubeStr);
+
+    const customUploadSdf = `<?xml version="1.0" ?>
+<sdf version="1.11">
+  <world name="uploaded_custom_world">
+    <physics name="mujoco" type="mujoco"><max_step_size>0.004</max_step_size></physics>
+    <plugin filename="gz-sim-physics-system" name="gz::sim::systems::Physics"/>
+    <plugin filename="libcustom_weather.so" name="custom::WeatherPlugin"/>
+    <gui>
+      <camera name="user_camera">
+        <pose>4.5 -3.5 2.8 0 0.45 2.4</pose>
+      </camera>
+    </gui>
+    <model name="ground">
+      <static>true</static>
+      <link name="link">
+        <collision name="col"><geometry><plane><normal>0 0 1</normal><size>50 50</size></plane></geometry></collision>
+        <visual name="vis"><geometry><plane><normal>0 0 1</normal><size>50 50</size></plane></geometry></visual>
+      </link>
+    </model>
+    <model name="stl_crate">
+      <pose>0 0 1.4 0 0 0</pose>
+      <link name="link">
+        <inertial><mass>2.0</mass><inertia><ixx>0.33</ixx><ixy>0</ixy><ixz>0</ixz><iyy>0.33</iyy><iyz>0</iyz><izz>0.33</izz></inertia></inertial>
+        <collision name="col"><geometry><mesh><uri>model://my_pack/meshes/crate.stl</uri></mesh></geometry></collision>
+        <visual name="vis"><geometry><mesh><uri>model://my_pack/meshes/crate.stl</uri></mesh></geometry></visual>
+      </link>
+    </model>
+    <model name="obj_block">
+      <pose>2.0 0 1.2 0 0 0</pose>
+      <link name="link">
+        <inertial><mass>1.5</mass><inertia><ixx>0.1</ixx><ixy>0</ixy><ixz>0</ixz><iyy>0.1</iyy><iyz>0</iyz><izz>0.1</izz></inertia></inertial>
+        <collision name="col"><geometry><mesh><uri>model://my_pack/meshes/block.obj</uri></mesh></geometry></collision>
+        <visual name="vis"><geometry><mesh><uri>model://my_pack/meshes/block.obj</uri></mesh></geometry></visual>
+      </link>
+    </model>
+    <model name="dae_prop">
+      <pose>-2.0 0 1.2 0 0 0</pose>
+      <link name="link">
+        <inertial><mass>1.0</mass><inertia><ixx>0.08</ixx><ixy>0</ixy><ixz>0</ixz><iyy>0.08</iyy><iyz>0</iyz><izz>0.08</izz></inertia></inertial>
+        <collision name="col"><geometry><mesh><uri>model://my_pack/meshes/fancy.dae</uri></mesh></geometry></collision>
+        <visual name="vis"><geometry><mesh><uri>model://my_pack/meshes/fancy.glb</uri></mesh></geometry></visual>
+      </link>
+      <plugin filename="libcustom_arm.so" name="custom::ArmPlugin"/>
+    </model>
+  </world>
+</sdf>`;
+
+    const loadUploadP = waitWorkerMsg((m) => m && m.type === "cmd_done" && m.cmd === "load_world");
+    channel.port1.postMessage({
+      type: "load_world",
+      worldName: "uploaded_custom_world",
+      sdfXml: customUploadSdf,
+      paused: false,
+      virtualFiles: [
+        { path: "zip_root/my_pack/meshes/crate.stl", bytes: stlBytes },
+        { path: "zip_root/my_pack/meshes/block.obj", bytes: objBytes },
+      ],
+    });
+    const luRes = await loadUploadP;
+    assert.equal(luRes.ok, 1, "Uploaded custom SDF with .stl/.obj/.dae + unknown plugins failed to load");
+    await new Promise((r) => setTimeout(r, 30));
+
+    const readyUp = portEvents.readyWorlds.find((r) => r.world === "uploaded_custom_world");
+    assert.ok(readyUp, "Expected ready message for uploaded_custom_world");
+    assert.ok(Array.isArray(readyUp.camera_pose) && readyUp.camera_pose.length === 6, `Expected 6-element ready.camera_pose, got ${JSON.stringify(readyUp.camera_pose)}`);
+    assert.ok(Math.abs(readyUp.camera_pose[0] - 4.5) < 1e-3 && Math.abs(readyUp.camera_pose[2] - 2.8) < 1e-3, `Unexpected camera_pose: ${JSON.stringify(readyUp.camera_pose)}`);
+    assert.ok(Array.isArray(readyUp.warnings), "Expected ready.warnings array");
+    assert.ok(readyUp.warnings.some((w) => w.includes("WeatherPlugin")), `Missing world plugin warning: ${JSON.stringify(readyUp.warnings)}`);
+    assert.ok(readyUp.warnings.some((w) => w.includes("ArmPlugin")), `Missing model plugin warning: ${JSON.stringify(readyUp.warnings)}`);
+    assert.ok(readyUp.warnings.some((w) => w.includes("fancy.dae")), `Missing .dae collision fallback warning: ${JSON.stringify(readyUp.warnings)}`);
+    assert.ok(!readyUp.warnings.some((w) => w.includes("crate.stl")), `Valid virtual .stl should load without fallback warning: ${JSON.stringify(readyUp.warnings)}`);
+    assert.ok(!readyUp.warnings.some((w) => w.includes("block.obj")), `Valid virtual .obj should load without fallback warning: ${JSON.stringify(readyUp.warnings)}`);
+    assert.ok(!readyUp.warnings.some((w) => w.includes("Physics")), `Emulated core Physics plugin should not emit warning: ${JSON.stringify(readyUp.warnings)}`);
+    assert.ok(readyUp.entities.some((e) => e.kind === "light" && e.name === "default_sun"), "Expected injected default_sun light when SDF has 0 lights");
+
+    // Step 250 steps (1.0s sim time): all 3 dynamic bodies fall under gravity and rest solidly on ground!
+    const upStep = await stepWorker(250, 0.25);
+    const stlPose = upStep.poses.pose.find((p) => p.name === "stl_crate");
+    const objPose = upStep.poses.pose.find((p) => p.name === "obj_block");
+    const daePose = upStep.poses.pose.find((p) => p.name === "dae_prop");
+    assert.ok(stlPose && stlPose.position.z > 0.42 && stlPose.position.z < 0.60, `STL 1m cube should settle at z~0.50m, got z=${stlPose?.position.z}`);
+    assert.ok(objPose && objPose.position.z > 0.22 && objPose.position.z < 0.38, `OBJ 0.6m cube should settle at z~0.30m, got z=${objPose?.position.z}`);
+    assert.ok(daePose && daePose.position.z > 0.18 && daePose.position.z < 0.35, `DAE fallback 0.5m box should settle at z~0.25m, got z=${daePose?.position.z}`);
+    assert.equal(portEvents.errors.length, 0, `Worker errors during TEST 7: ${JSON.stringify(portEvents.errors)}`);
+    console.log(
+      `[TEST 7] Uploaded custom SDF verified: virtual .stl (z=${stlPose.position.z.toFixed(3)}m) + ` +
+      `virtual .obj (z=${objPose.position.z.toFixed(3)}m) + .dae box fallback (z=${daePose.position.z.toFixed(3)}m), ` +
+      `camera_pose=[${readyUp.camera_pose.map((v) => v.toFixed(2)).join(",")}], ` +
+      `default_sun injected, ${readyUp.warnings.length} clean warnings, 0 errors`
+    );
+
+    console.log("ALL PHASE W3 + UPSTREAM PLUGIN + UPLOAD WORKER SMOKE TESTS PASSED!");
   } finally {
     clearInterval(poller);
     channel.port1.close();

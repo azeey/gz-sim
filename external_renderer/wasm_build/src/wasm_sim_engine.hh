@@ -1,6 +1,7 @@
 #ifndef GZ_SIM_WASM_SIM_ENGINE_HH_
 #define GZ_SIM_WASM_SIM_ENGINE_HH_
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -264,6 +265,12 @@ class WasmSimEngine
   /// \brief Inspect loaded upstream system plugins as JSON.
   public: std::string GetPluginsJson() const;
 
+  /// \brief Inspect load warnings (uncompiled plugins, fallback colliders) as JSON.
+  public: std::string GetWarningsJson() const;
+
+  /// \brief Inspect parsed SDF `<gui><camera><pose>` as JSON `[x,y,z,r,p,y]` or `null`.
+  public: std::string GetCameraPoseJson() const;
+
   /// \brief Inspect current world name.
   public: const std::string &WorldName() const { return this->worldName; }
 
@@ -286,6 +293,7 @@ class WasmSimEngine
   private: void CancelActiveNavGoal(const std::string &_modelName = "");
   private: void UpdateNavGoalBeacon(bool _visible, bool _reached);
   private: void ReconfigureLoadedSystems();
+  private: void AddLoadWarning(const std::string &_warning);
   private: bool ResolveTargetLink(
       uint64_t _entityId, const std::string &_entityName, size_t &_linkIdxOut) const;
   private: void DispatchSensorResult(
@@ -335,6 +343,8 @@ class WasmSimEngine
   private: std::vector<ModelRecord> models;
   private: std::vector<LinkRecord> links;
   private: std::vector<SensorRecord> sensors;
+  private: std::vector<std::string> loadWarnings;
+  private: std::optional<std::array<double, 6>> cameraPoseOpt;
   private: std::unordered_map<uint64_t, size_t> entityIdToLinkIdx;
   private: std::unordered_map<std::string, size_t> nameToLinkIdx;
   private: std::unordered_map<size_t, ActiveWrench> activeWrenches;

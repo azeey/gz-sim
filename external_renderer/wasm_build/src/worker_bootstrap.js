@@ -187,6 +187,41 @@
       stopLoop();
       simAccumulator = 0;
       lastTickMs = performance.now();
+
+      // Always clear prior virtual MEMFS files on world load, then mount any uploaded virtualFiles
+      if (typeof mod._gz_wasm_clear_virtual_files === 'function') {
+        mod._gz_wasm_clear_virtual_files();
+      }
+      if (Array.isArray(msg.virtualFiles) && typeof mod._gz_wasm_add_virtual_file === 'function') {
+        for (var vi = 0; vi < msg.virtualFiles.length; vi++) {
+          var vf = msg.virtualFiles[vi];
+          if (!vf || !vf.path || !vf.bytes) continue;
+          var u8 =
+            vf.bytes instanceof Uint8Array
+              ? vf.bytes
+              : vf.bytes instanceof ArrayBuffer
+              ? new Uint8Array(vf.bytes)
+              : ArrayBuffer.isView(vf.bytes)
+              ? new Uint8Array(vf.bytes.buffer, vf.bytes.byteOffset, vf.bytes.byteLength)
+              : null;
+          if (!u8) continue;
+          var allocLen = u8.byteLength > 0 ? u8.byteLength : 1;
+          var ptr = mod._malloc(allocLen);
+          if (ptr) {
+            if (u8.byteLength > 0) {
+              mod.HEAPU8.set(u8, ptr);
+            }
+            mod.ccall(
+              'gz_wasm_add_virtual_file',
+              'number',
+              ['string', 'number', 'number'],
+              [String(vf.path), ptr, u8.byteLength >>> 0]
+            );
+            mod._free(ptr);
+          }
+        }
+      }
+
       var ok = mod.ccall(
         'gz_wasm_load_sdf',
         'number',

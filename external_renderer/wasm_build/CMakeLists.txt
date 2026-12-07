@@ -211,6 +211,7 @@ target_include_directories(gz_sim_systems_wasm PRIVATE
 # ---------------------------------------------------------------------------
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/gz_sim_worker_main.cc")
   add_executable(gz_sim_worker
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/wasm_mesh_loader.cc"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/wasm_sim_engine.cc"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/gz_sim_worker_main.cc"
     $<TARGET_OBJECTS:gz_sim_systems_wasm>
@@ -248,8 +249,8 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/gz_sim_worker_main.cc")
     "-sSTACK_SIZE=4194304"
     "-sDISABLE_EXCEPTION_CATCHING=0"
     "-sENVIRONMENT=web,worker,node"
-    "-sEXPORTED_FUNCTIONS=['_malloc','_free','_gz_wasm_init','_gz_wasm_load_sdf','_gz_wasm_step','_gz_wasm_set_paused','_gz_wasm_reset','_gz_wasm_handle_port_message','_gz_wasm_apply_wrench','_gz_wasm_set_cmd_vel','_gz_wasm_set_sensor_timeout_ms','_gz_wasm_get_step_size','_gz_wasm_get_stats_json','_gz_wasm_get_poses_json','_gz_wasm_destroy']"
-    "-sEXPORTED_RUNTIME_METHODS=['ccall','cwrap','UTF8ToString','stringToUTF8','lengthBytesUTF8','HEAPU8','HEAPF32']"
+    "-sEXPORTED_FUNCTIONS=['_malloc','_free','_gz_wasm_init','_gz_wasm_clear_virtual_files','_gz_wasm_add_virtual_file','_gz_wasm_load_sdf','_gz_wasm_step','_gz_wasm_set_paused','_gz_wasm_reset','_gz_wasm_handle_port_message','_gz_wasm_apply_wrench','_gz_wasm_set_cmd_vel','_gz_wasm_set_sensor_timeout_ms','_gz_wasm_get_step_size','_gz_wasm_get_stats_json','_gz_wasm_get_poses_json','_gz_wasm_destroy']"
+    "-sEXPORTED_RUNTIME_METHODS=['ccall','cwrap','UTF8ToString','stringToUTF8','lengthBytesUTF8','HEAPU8','HEAPF32','FS']"
     "--extern-post-js"
     "\"${CMAKE_CURRENT_SOURCE_DIR}/src/worker_bootstrap.js\""
   )
