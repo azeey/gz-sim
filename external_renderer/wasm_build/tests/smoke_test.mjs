@@ -427,6 +427,8 @@ async function main() {
     sensorTriggers: 0,
     sensorReplies: 0,
     sawDamagedHelmetUri: false,
+    sawNavBeaconCyan: false,
+    sawNavBeaconGreen: false,
     warehouseUrisSeen: new Set(),
     warehouseLightsSeen: new Set(),
   };
@@ -445,6 +447,12 @@ async function main() {
         const ascii = Buffer.from(rec.payload).toString("latin1");
         if (ascii.includes("DamagedHelmet.glb")) {
           rendererStats.sawDamagedHelmetUri = true;
+        }
+        if (ascii.includes("nav_goal_cyan_outer")) {
+          rendererStats.sawNavBeaconCyan = true;
+        }
+        if (ascii.includes("nav_goal_green_outer")) {
+          rendererStats.sawNavBeaconGreen = true;
         }
         for (const u of [
           "model://warehouse/simple_warehouse.glb",
@@ -585,6 +593,9 @@ async function main() {
     rgbFrames: [],
     depthFrames: [],
     lidarFrames: [],
+    odomMsgs: [],
+    cmdVelMsgs: [],
+    reachedPoseMsgs: [],
     errors: [],
   };
 
@@ -598,6 +609,9 @@ async function main() {
       else if (msg.topic.includes("depth")) portEvents.depthFrames.push(msg);
       else if (msg.topic.includes("image") || msg.topic === "/camera") portEvents.rgbFrames.push(msg);
       else if (msg.topic.includes("lidar")) portEvents.lidarFrames.push(msg);
+      else if (msg.topic === "/odom" || msg.topic.endsWith("/odometry")) portEvents.odomMsgs.push(msg);
+      else if (msg.topic === "/cmd_vel" || msg.topic.endsWith("/cmd_vel")) portEvents.cmdVelMsgs.push(msg);
+      else if (msg.topic === "/reached_pose" || msg.topic.endsWith("/reached_pose")) portEvents.reachedPoseMsgs.push(msg);
     }
   });
 
@@ -1002,7 +1016,184 @@ async function main() {
       `RGB/Depth/Lidar active, leaked_pins=0`
     );
 
-    console.log("ALL PHASE W3 WORKER SMOKE TESTS PASSED!");
+    // -----------------------------------------------------------------------
+    // TEST 6: Unmodified Upstream DriveToPoseController -> DiffDrive -> MuJoCo
+    //         Autonomous Click-to-Drive Navigation + /odom + /reached_pose +
+    //         Nav Goal Cyan->Green Beacon + ResetWorld + Manual WASD Override
+    // -----------------------------------------------------------------------
+    const readyWh = portEvents.readyWorlds.find((r) => r.world === "warehouse_intralogistics");
+    assert.ok(readyWh && Array.isArray(readyWh.plugins), "ready(warehouse_intralogistics) must include plugins array");
+    const plugNames = readyWh.plugins.map((p) => p.name);
+    assert.ok(plugNames.includes("gz::sim::systems::DiffDrive"), `Missing DiffDrive in ready.plugins: ${JSON.stringify(plugNames)}`);
+    assert.ok(
+      plugNames.includes("gz::sim::systems::DriveToPoseController"),
+      `Missing DriveToPoseController in ready.plugins: ${JSON.stringify(plugNames)}`
+    );
+
+    // Reset warehouse cleanly so Dingo starts at spawn (-3.3, -2.5, yaw=0.35)
+    channel.port1.postMessage({
+      type: "req",
+      req_id: "wh-reset-nav1",
+      service: "/world/warehouse_intralogistics/control",
+      msg_type: "gz.msgs.WorldControl",
+      data: { pause: false, reset: { all: true } },
+    });
+    const navStartStep = await stepWorker(10, 0.04);
+    const dingoSpawn = navStartStep.poses.pose.find((p) => p.scoped_name === "dingo_robot::chassis_link");
+    assert.ok(
+      Math.hypot(dingoSpawn.position.x - (-3.3), dingoSpawn.position.y - (-2.5)) < 0.15,
+      `Expected Dingo at spawn (-3.3, -2.5), got (${dingoSpawn.position.x}, ${dingoSpawn.position.y})`
+    );
+
+    // Goal 1 (Demo Goal south of ThorLabs table): (-0.6, -3.6) -> ~2.91m clear path
+    rendererStats.sawNavBeaconCyan = false;
+    rendererStats.sawNavBeaconGreen = false;
+    const odomBeforeNav1 = portEvents.odomMsgs.length;
+    const cmdVelBeforeNav1 = portEvents.cmdVelMsgs.length;
+    const reachedBeforeNav1 = portEvents.reachedPoseMsgs.length;
+
+    const goal1 = { x: -0.6, y: -3.6 };
+    channel.port1.postMessage({
+      type: "pub",
+      topic: "/model/dingo_robot/cmd_pose",
+      msg_type: "gz.msgs.Pose_V",
+      data: { position: { x: goal1.x, y: goal1.y, z: 0.0 } },
+    });
+
+    let nav1Res = navStartStep;
+    let nav1Arrived = false;
+    for (let c = 0; c < 60; c++) {
+      nav1Res = await stepWorker(50, 0.2); // 0.2s sim per chunk (up to 12s sim)
+      if (portEvents.reachedPoseMsgs.length > reachedBeforeNav1) {
+        nav1Arrived = true;
+        break;
+      }
+    }
+    await new Promise((r) => setTimeout(r, 30));
+
+    const dingoNav1 = nav1Res.poses.pose.find((p) => p.scoped_name === "dingo_robot::chassis_link");
+    const err1 = Math.hypot(dingoNav1.position.x - goal1.x, dingoNav1.position.y - goal1.y);
+    const disp1 = Math.hypot(dingoNav1.position.x - dingoSpawn.position.x, dingoNav1.position.y - dingoSpawn.position.y);
+    const odomNew1 = portEvents.odomMsgs.slice(odomBeforeNav1);
+    const lastOdom1 = odomNew1[odomNew1.length - 1]?.data;
+
+    console.log(
+      `[TEST 6a] Upstream DriveToPoseController -> DiffDrive Goal 1 (-0.6, -3.6): ` +
+      `arrived=${nav1Arrived}, final=(${dingoNav1.position.x.toFixed(3)}, ${dingoNav1.position.y.toFixed(3)}), ` +
+      `disp=${disp1.toFixed(3)}m, err=${err1.toFixed(3)}m, sim_t=${nav1Res.stats.sim_time.toFixed(2)}s, ` +
+      `odom_msgs=${odomNew1.length}, cmd_vel_msgs=${portEvents.cmdVelMsgs.length - cmdVelBeforeNav1}, ` +
+      `odom_dist=${lastOdom1 ? Math.hypot(lastOdom1.position.x, lastOdom1.position.y).toFixed(3) : "n/a"}m`
+    );
+    assert.ok(nav1Arrived, "Expected upstream DriveToPoseController to emit /reached_pose for Goal 1");
+    assert.ok(disp1 > 2.4, `Expected Dingo displacement > 2.4m, got ${disp1.toFixed(3)}m`);
+    assert.ok(err1 < 0.20, `Expected Dingo Goal 1 distance error < 0.20m, got ${err1.toFixed(3)}m`);
+    assert.ok(rendererStats.sawNavBeaconCyan, "Expected cyan Nav Goal beacon in GZR2 SceneDeltaBatch");
+    assert.ok(rendererStats.sawNavBeaconGreen, "Expected emerald green Nav Goal beacon on arrival");
+    assert.ok(odomNew1.length >= 10, `Expected >=10 real DiffDrive /odom messages, got ${odomNew1.length}`);
+    assert.ok(portEvents.cmdVelMsgs.length > cmdVelBeforeNav1, "Expected live /cmd_vel messages from DriveToPoseController");
+    assert.ok(
+      lastOdom1 && Math.hypot(lastOdom1.position.x, lastOdom1.position.y) > 1.8,
+      `Expected DiffDriveOdometry wheel-integrated distance > 1.8m, got ${JSON.stringify(lastOdom1)}`
+    );
+
+    // ResetWorld -> verify plugins & DiffDriveOdometry reset cleanly, then drive Goal 2 into open aisle (-3.8, 1.0)
+    channel.port1.postMessage({
+      type: "req",
+      req_id: "wh-reset-nav2",
+      service: "/world/warehouse_intralogistics/control",
+      msg_type: "gz.msgs.WorldControl",
+      data: { pause: false, reset: { all: true } },
+    });
+    const nav2Start = await stepWorker(10, 0.04);
+    const reachedBeforeNav2 = portEvents.reachedPoseMsgs.length;
+    const goal2 = { x: -3.8, y: 1.0 };
+    channel.port1.postMessage({
+      type: "pub",
+      topic: "/cmd_pose", // short alias!
+      msg_type: "gz.msgs.Pose_V",
+      data: { position: { x: goal2.x, y: goal2.y, z: 0.0 } },
+    });
+    let nav2Res = nav2Start;
+    let nav2Arrived = false;
+    for (let c = 0; c < 70; c++) {
+      nav2Res = await stepWorker(50, 0.2);
+      if (portEvents.reachedPoseMsgs.length > reachedBeforeNav2) {
+        nav2Arrived = true;
+        break;
+      }
+    }
+    const dingoNav2 = nav2Res.poses.pose.find((p) => p.scoped_name === "dingo_robot::chassis_link");
+    const err2 = Math.hypot(dingoNav2.position.x - goal2.x, dingoNav2.position.y - goal2.y);
+    console.log(
+      `[TEST 6b] Post-Reset Goal 2 (-3.8, 1.0) via /cmd_pose alias: ` +
+      `arrived=${nav2Arrived}, final=(${dingoNav2.position.x.toFixed(3)}, ${dingoNav2.position.y.toFixed(3)}), ` +
+      `err=${err2.toFixed(3)}m, sim_t=${nav2Res.stats.sim_time.toFixed(2)}s`
+    );
+    assert.ok(nav2Arrived, "Expected upstream DriveToPoseController to reach Goal 2 after ResetWorld");
+    assert.ok(err2 < 0.20, `Expected Goal 2 distance error < 0.20m, got ${err2.toFixed(3)}m`);
+
+    // Manual WASD override test: start a distant goal, then send manual /cmd_vel -> must cancel nav goal
+    channel.port1.postMessage({
+      type: "pub",
+      topic: "/cmd_pose",
+      msg_type: "gz.msgs.Pose_V",
+      data: { position: { x: -3.8, y: 6.0, z: 0.0 } },
+    });
+    const midNav = await stepWorker(25, 0.1);
+    assert.equal(midNav.stats.nav_goal.active, true, "Nav goal should be active mid-transit");
+    channel.port1.postMessage({
+      type: "pub",
+      topic: "/cmd_vel",
+      msg_type: "gz.msgs.Twist",
+      data: { linear: { x: 0.0, y: 0, z: 0 }, angular: { x: 0, y: 0, z: 0.0 } },
+    });
+    const afterCancel = await stepWorker(25, 0.1);
+    assert.equal(afterCancel.stats.nav_goal.active, false, "Manual /cmd_vel must cancel active nav goal");
+    assert.equal(portEvents.errors.length, 0, `Worker errors during TEST 6: ${JSON.stringify(portEvents.errors)}`);
+    console.log(
+      `[TEST 6c] Manual /cmd_vel override cancelled active nav goal cleanly ` +
+      `(plugin_stats=${JSON.stringify(afterCancel.stats.plugin_stats)})`
+    );
+
+    // TEST 6d: mobile_robot_sensors.sdf upstream DriveToPoseController -> DiffDrive Demo Goal (1.8, 1.8)
+    const loadMobNavP = waitWorkerMsg((m) => m && m.type === "cmd_done" && m.cmd === "load_world");
+    channel.port1.postMessage({
+      type: "load_world",
+      worldName: "mobile_robot_sensors",
+      sdfXml: robotXml,
+      paused: false,
+    });
+    const lmn = await loadMobNavP;
+    assert.equal(lmn.ok, 1, "mobile_robot_sensors.sdf reload failed");
+    const reachedBeforeMob = portEvents.reachedPoseMsgs.length;
+    const mobGoal = { x: 1.8, y: 1.8 };
+    channel.port1.postMessage({
+      type: "pub",
+      topic: "/model/mobile_robot/cmd_pose",
+      msg_type: "gz.msgs.Pose_V",
+      data: { position: { x: mobGoal.x, y: mobGoal.y, z: 0.0 } },
+    });
+    let mobRes = null;
+    let mobArrived = false;
+    for (let c = 0; c < 60; c++) {
+      mobRes = await stepWorker(50, 0.2);
+      if (portEvents.reachedPoseMsgs.length > reachedBeforeMob) {
+        mobArrived = true;
+        break;
+      }
+    }
+    const mobPose = mobRes.poses.pose.find((p) => p.scoped_name === "mobile_robot::chassis");
+    const mobErr = Math.hypot(mobPose.position.x - mobGoal.x, mobPose.position.y - mobGoal.y);
+    console.log(
+      `[TEST 6d] mobile_robot_sensors.sdf Demo Goal (1.8, 1.8): ` +
+      `arrived=${mobArrived}, final=(${mobPose.position.x.toFixed(3)}, ${mobPose.position.y.toFixed(3)}), ` +
+      `err=${mobErr.toFixed(3)}m, sim_t=${mobRes.stats.sim_time.toFixed(2)}s`
+    );
+    assert.ok(mobArrived, "Expected mobile_robot to reach (1.8, 1.8)");
+    assert.ok(mobErr < 0.20, `Expected mobile_robot Goal error < 0.20m, got ${mobErr.toFixed(3)}m`);
+    assert.equal(portEvents.errors.length, 0, `Worker errors during TEST 6d: ${JSON.stringify(portEvents.errors)}`);
+
+    console.log("ALL PHASE W3 + UPSTREAM PLUGIN WORKER SMOKE TESTS PASSED!");
   } finally {
     clearInterval(poller);
     channel.port1.close();

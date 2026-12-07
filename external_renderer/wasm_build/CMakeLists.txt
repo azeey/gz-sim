@@ -29,6 +29,10 @@ add_compile_options(-fexceptions -O2 -Wno-deprecated-declarations)
 
 # Common generated + shim include dirs
 set(GZ_COMMON_SHIM_DIR "${CMAKE_CURRENT_SOURCE_DIR}/shims/gz_common_shim")
+set(GZ_MSGS_SHIM_DIR "${CMAKE_CURRENT_SOURCE_DIR}/shims/gz_msgs_shim")
+set(GZ_TRANSPORT_SHIM_DIR "${CMAKE_CURRENT_SOURCE_DIR}/shims/gz_transport_shim")
+set(GZ_SIM_SHIM_DIR "${CMAKE_CURRENT_SOURCE_DIR}/shims/gz_sim_shim")
+set(GZ_PLUGIN_STATIC_SHIM_DIR "${CMAKE_CURRENT_SOURCE_DIR}/shims/gz_plugin_static_shim")
 
 # ---------------------------------------------------------------------------
 # 1. Prebuilt MuJoCo 3.11.0 static libraries (built via build.sh)
@@ -180,15 +184,44 @@ target_include_directories(gz_physics_mujoco_wasm PUBLIC
 target_link_libraries(gz_physics_mujoco_wasm PUBLIC gz_physics_core_wasm)
 
 # ---------------------------------------------------------------------------
-# 7. gz_sim_worker (Phase W3 Wasm Worker executable — wired next!)
+# 6b. Unmodified upstream gz-sim System plugins compiled directly into Wasm!
+#     Compiled as an OBJECT library so static GZ_ADD_PLUGIN constructors are
+#     never stripped by the static linker, with ZERO edits to src/gz-sim/src/systems/.
+# ---------------------------------------------------------------------------
+add_library(gz_sim_systems_wasm OBJECT
+  "${GZ_SRC_ROOT}/gz-sim/src/systems/diff_drive/DiffDrive.cc"
+  "${GZ_SRC_ROOT}/gz-sim/src/systems/drive_to_pose_controller/DriveToPoseController.cc"
+)
+target_include_directories(gz_sim_systems_wasm PRIVATE
+  "${GZ_PLUGIN_STATIC_SHIM_DIR}"
+  "${GZ_SIM_SHIM_DIR}"
+  "${GZ_MSGS_SHIM_DIR}"
+  "${GZ_TRANSPORT_SHIM_DIR}"
+  "${GZ_COMMON_SHIM_DIR}"
+  "${GZ_SRC_ROOT}/gz-sim/src/systems/diff_drive"
+  "${GZ_SRC_ROOT}/gz-sim/src/systems/drive_to_pose_controller"
+  "${GZ_SRC_ROOT}/sdformat/include"
+  "${GZ_SRC_ROOT}/gz-math/include"
+  "${GZ_SRC_ROOT}/gz-utils/include"
+  "${GEN_INCLUDE_DIR}"
+)
+
+# ---------------------------------------------------------------------------
+# 7. gz_sim_worker (Phase W3 Wasm Worker executable)
 # ---------------------------------------------------------------------------
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/gz_sim_worker_main.cc")
   add_executable(gz_sim_worker
     "${CMAKE_CURRENT_SOURCE_DIR}/src/wasm_sim_engine.cc"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/gz_sim_worker_main.cc"
+    $<TARGET_OBJECTS:gz_sim_systems_wasm>
   )
   target_include_directories(gz_sim_worker PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${GZ_PLUGIN_STATIC_SHIM_DIR}"
+    "${GZ_SIM_SHIM_DIR}"
+    "${GZ_MSGS_SHIM_DIR}"
+    "${GZ_TRANSPORT_SHIM_DIR}"
+    "${GZ_COMMON_SHIM_DIR}"
     "${CMAKE_CURRENT_SOURCE_DIR}/shims"
     "${GZ_SRC_ROOT}/gz-rendering/include"
     "${GZ_SRC_ROOT}/gz-rendering/remote/include"

@@ -650,18 +650,9 @@
           <pose>0.0 0.0 0.038 0 0 0</pose>
           <geometry><box><size>0.50 0.36 0.055</size></box></geometry>
         </collision>
-        <collision name="rear_caster_collision">
-          <pose>-0.244 0.0 -0.00674 0 0 0</pose>
-          <geometry><sphere><radius>0.010</radius></sphere></geometry>
-        </collision>
 
         <visual name="visual">
           <geometry><mesh><uri>model://dingo_d/meshes/diff_chassis.glb</uri></mesh></geometry>
-        </visual>
-        <visual name="rear_caster_visual">
-          <pose>-0.244 0.0 -0.00674 0 0 0</pose>
-          <geometry><sphere><radius>0.010</radius></sphere></geometry>
-          <material><ambient>0.2 0.2 0.22 1</ambient><diffuse>0.25 0.25 0.28 1</diffuse></material>
         </visual>
         <visual name="lidar_sensor_visual">
           <pose>0.200 0.0 0.064263 0 0 0</pose>
@@ -763,6 +754,30 @@
         </visual>
       </link>
 
+      <!-- Free-rolling 3-DOF ball caster flush with drive wheels (bottom z=-0.0145) -->
+      <link name="rear_caster_link">
+        <pose>-0.244 0.0 -0.0045 0 0 0</pose>
+        <inertial>
+          <mass>0.2</mass>
+          <inertia>
+            <ixx>0.00001</ixx><ixy>0</ixy><ixz>0</ixz>
+            <iyy>0.00001</iyy><iyz>0</iyz><izz>0.00001</izz>
+          </inertia>
+        </inertial>
+        <collision name="rear_caster_collision">
+          <geometry><sphere><radius>0.010</radius></sphere></geometry>
+        </collision>
+        <visual name="rear_caster_visual">
+          <geometry><sphere><radius>0.010</radius></sphere></geometry>
+          <material><ambient>0.2 0.2 0.22 1</ambient><diffuse>0.25 0.25 0.28 1</diffuse></material>
+        </visual>
+      </link>
+
+      <joint name="rear_caster_joint" type="ball">
+        <parent>chassis_link</parent>
+        <child>rear_caster_link</child>
+      </joint>
+
       <joint name="left_wheel_joint" type="revolute">
         <parent>chassis_link</parent>
         <child>left_wheel_link</child>
@@ -786,7 +801,24 @@
         <right_joint>right_wheel_joint</right_joint>
         <wheel_separation>0.4523</wheel_separation>
         <wheel_radius>0.049</wheel_radius>
-        <topic>/cmd_vel</topic>
+        <max_linear_velocity>1.5</max_linear_velocity>
+        <min_linear_velocity>-1.5</min_linear_velocity>
+        <max_angular_velocity>2.2</max_angular_velocity>
+        <min_angular_velocity>-2.2</min_angular_velocity>
+        <max_linear_acceleration>2.8</max_linear_acceleration>
+        <min_linear_acceleration>-2.8</min_linear_acceleration>
+        <max_angular_acceleration>4.5</max_angular_acceleration>
+        <min_angular_acceleration>-4.5</min_angular_acceleration>
+        <odom_publish_frequency>20</odom_publish_frequency>
+        <topic>/model/dingo_robot/cmd_vel</topic>
+        <odom_topic>/model/dingo_robot/odometry</odom_topic>
+      </plugin>
+
+      <plugin filename="gz-sim-drive-to-pose-controller-system" name="gz::sim::systems::DriveToPoseController">
+        <linear_p_gain>1.4</linear_p_gain>
+        <angular_p_gain>2.2</angular_p_gain>
+        <linear_deviation>0.12</linear_deviation>
+        <angular_deviation>0.12</angular_deviation>
       </plugin>
     </model>
   </world>

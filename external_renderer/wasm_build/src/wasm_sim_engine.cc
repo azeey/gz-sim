@@ -1,16 +1,36 @@
 #include "wasm_sim_engine.hh"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iomanip>
 #include <iostream>
+#include <set>
 #include <sstream>
+#include <unordered_set>
 
 #include <gz/math/Color.hh>
 #include <gz/math/eigen3/Conversions.hh>
+#include <gz/msgs/Utility.hh>
+#include <gz/msgs/boolean.pb.h>
+#include <gz/msgs/odometry.pb.h>
+#include <gz/msgs/pose.pb.h>
+#include <gz/msgs/pose_v.pb.h>
+#include <gz/msgs/twist.pb.h>
+#include <gz/plugin/Register.hh>
+#include <gz/sim/components/CanonicalLink.hh>
+#include <gz/sim/components/Joint.hh>
+#include <gz/sim/components/JointPosition.hh>
+#include <gz/sim/components/JointVelocityCmd.hh>
+#include <gz/sim/components/Link.hh>
+#include <gz/sim/components/Model.hh>
+#include <gz/sim/components/Name.hh>
+#include <gz/sim/components/ParentEntity.hh>
+#include <gz/sim/components/Pose.hh>
+#include <gz/sim/components/WorldPose.hh>
 #include <sdf/Box.hh>
 #include <sdf/Camera.hh>
 #include <sdf/Capsule.hh>
@@ -19,6 +39,7 @@
 #include <sdf/Element.hh>
 #include <sdf/Ellipsoid.hh>
 #include <sdf/Geometry.hh>
+#include <sdf/Joint.hh>
 #include <sdf/Lidar.hh>
 #include <sdf/Light.hh>
 #include <sdf/Link.hh>
@@ -52,6 +73,17 @@ constexpr uint32_t kPfR8G8B8 = 2u;
 constexpr uint32_t kPfFloat32R = 8u;
 constexpr uint32_t kPfFloat32Rgb = 10u;
 constexpr uint32_t kPfR8G8B8A8 = 12u;
+
+// Reserved visual-only Wire v2 IDs for the glowing Nav Goal beacon
+constexpr uint64_t kNavBeaconRootNodeId = 900001ull;
+constexpr uint64_t kNavBeaconOuterDiscNodeId = 900002ull;
+constexpr uint64_t kNavBeaconInnerDiscNodeId = 900003ull;
+constexpr uint64_t kNavBeaconStemNodeId = 900004ull;
+constexpr uint64_t kNavBeaconOrbNodeId = 900005ull;
+constexpr uint64_t kNavBeaconCyanOuterMatId = 900010ull;
+constexpr uint64_t kNavBeaconCyanCoreMatId = 900011ull;
+constexpr uint64_t kNavBeaconGreenOuterMatId = 900012ull;
+constexpr uint64_t kNavBeaconGreenCoreMatId = 900013ull;
 
 inline remote::Pose3d ToWirePose(const gz::math::Pose3d &_p)
 {
@@ -384,6 +416,92 @@ bool JsonGetQuat(const std::string &_obj, const std::string &_key, gz::math::Qua
   return false;
 }
 
+bool JsonExtractFirstArrayElem(const std::string &_arr, std::string &_elemOut)
+{
+  size_t pos = 0;
+  SkipWs(_arr, pos);
+  if (pos >= _arr.size() || _arr[pos] != '[')
+    return false;
+  ++pos;
+  SkipWs(_arr, pos);
+  if (pos >= _arr.size() || _arr[pos] == ']')
+    return false;
+  const size_t start = pos;
+  if (!SkipJsonValue(_arr, pos))
+    return false;
+  _elemOut = _arr.substr(start, pos - start);
+  return true;
+}
+
+std::string FormatOdomJson(
+    const gz::msgs::Odometry &_msg,
+    const gz::math::Pose3d &_worldPose)
+{
+  const auto &p = _msg.pose().position();
+  const auto &q = _msg.pose().orientation();
+  const gz::math::Quaterniond qm(q.w(), q.x(), q.y(), q.z());
+  const double yaw = qm.Yaw();
+  const double linVel = _msg.twist().linear().x();
+  const double angVel = _msg.twist().angular().z();
+  const double worldYaw = _worldPose.Rot().Yaw();
+
+  std::ostringstream oss;
+  oss << std::fixed << std::setprecision(4)
+      << "{\"position\":{\"x\":" << p.x()
+      << ",\"y\":" << p.y()
+      << ",\"z\":" << p.z()
+      << "},\"orientation\":{\"x\":" << q.x()
+      << ",\"y\":" << q.y()
+      << ",\"z\":" << q.z()
+      << ",\"w\":" << q.w()
+      << "},\"yaw\":" << yaw
+      << ",\"linear_vel\":" << linVel
+      << ",\"angular_vel\":" << angVel
+      << ",\"world_position\":{\"x\":" << _worldPose.Pos().X()
+      << ",\"y\":" << _worldPose.Pos().Y()
+      << ",\"z\":" << _worldPose.Pos().Z()
+      << "},\"world_yaw\":" << worldYaw
+      << "}";
+  return oss.str();
+}
+
+std::string FormatTwistJson(const gz::msgs::Twist &_msg)
+{
+  const auto &l = _msg.linear();
+  const auto &a = _msg.angular();
+  std::ostringstream oss;
+  oss << std::fixed << std::setprecision(4)
+      << "{\"linear\":{\"x\":" << l.x()
+      << ",\"y\":" << l.y()
+      << ",\"z\":" << l.z()
+      << "},\"angular\":{\"x\":" << a.x()
+      << ",\"y\":" << a.y()
+      << ",\"z\":" << a.z()
+      << "},\"linear_vel\":" << l.x()
+      << ",\"angular_vel\":" << a.z()
+      << "}";
+  return oss.str();
+}
+
+std::string FormatPoseJson(const gz::msgs::Pose &_msg)
+{
+  const auto &p = _msg.position();
+  const auto &q = _msg.orientation();
+  const gz::math::Quaterniond qm(q.w(), q.x(), q.y(), q.z());
+  std::ostringstream oss;
+  oss << std::fixed << std::setprecision(4)
+      << "{\"position\":{\"x\":" << p.x()
+      << ",\"y\":" << p.y()
+      << ",\"z\":" << p.z()
+      << "},\"orientation\":{\"x\":" << q.x()
+      << ",\"y\":" << q.y()
+      << ",\"z\":" << q.z()
+      << ",\"w\":" << q.w()
+      << "},\"yaw\":" << qm.Yaw()
+      << "}";
+  return oss.str();
+}
+
 }  // namespace
 
 //////////////////////////////////////////////////
@@ -392,6 +510,8 @@ WasmSimEngine::WasmSimEngine() = default;
 //////////////////////////////////////////////////
 WasmSimEngine::~WasmSimEngine()
 {
+  this->loadedSystems.clear();
+  this->pluginNode.Reset();
   this->remoteTransport.Close();
 }
 
@@ -458,11 +578,22 @@ bool WasmSimEngine::LoadSdfString(
   this->assetBaseUrl = _assetBaseUrl;
   this->paused = _startPaused;
   this->pendingForceSteps = 0;
+
+  // Tear down existing upstream system plugins BEFORE clearing ECM / physics
+  // so every plugin's gz::transport::Node destructor cleanly unsubscribes.
+  this->loadedSystems.clear();
+  this->pluginNode.Reset();
+  this->navRobots.clear();
+  this->joints.clear();
+  this->ecm.Clear();
+  this->pluginStats = PluginTelemetryStats{};
+  this->navBeacon = NavGoalBeaconState{};
+  this->suppressReachedEvent = false;
+
   this->activeWrenches.clear();
   this->models.clear();
   this->links.clear();
   this->sensors.clear();
-  this->diffDrives.clear();
   this->entityIdToLinkIdx.clear();
   this->nameToLinkIdx.clear();
   this->transportNode.Reset();
@@ -571,6 +702,11 @@ bool WasmSimEngine::LoadSdfString(
   uint64_t nextLightId = 2000;
   uint64_t nextSensorId = 3000;
 
+  // Register world entity in ECM
+  const gz::sim::Entity worldEntityId = 1;
+  this->ecm.CreateEntityWithId(worldEntityId);
+  this->ecm.CreateComponent(worldEntityId, gz::sim::components::Name(this->worldName));
+
   // Lights from SDF world
   for (size_t li = 0; li < sdfWorld->LightCount(); ++li)
   {
@@ -639,6 +775,16 @@ bool WasmSimEngine::LoadSdfString(
       mrec.modelPhysId.emplace(modelPhysId);
     mrec.initialWorldPose = modelWorldPose;
 
+    // Register model entity in ECM
+    this->ecm.CreateEntityWithId(modelEntityId);
+    this->ecm.SetParentEntity(modelEntityId, worldEntityId);
+    this->ecm.CreateComponent(modelEntityId, gz::sim::components::Model());
+    this->ecm.CreateComponent(modelEntityId, gz::sim::components::Name(sdfModel->Name()));
+    this->ecm.CreateComponent(modelEntityId, gz::sim::components::Pose(modelWorldPose));
+    this->ecm.CreateComponent(modelEntityId, gz::sim::components::WorldPose(modelWorldPose));
+
+    const std::string canonicalLinkName = sdfModel->CanonicalLinkName();
+
     if (!firstModelJson)
       sceneJson << ",";
     firstModelJson = false;
@@ -690,9 +836,24 @@ bool WasmSimEngine::LoadSdfString(
         lrec.linkFrameId.emplace(*linkFrameId);
       lrec.initialWorldPose = linkWorldPose;
       lrec.lastWorldPose = linkWorldPose;
+      lrec.lastBroadcastPose = linkWorldPose;
       this->links.push_back(std::move(lrec));
       const auto &lrecRef = this->links.back();
       mrec.linkIndices.push_back(linkIdx);
+
+      // Register link entity in ECM (including CanonicalLink for DiffDrive!)
+      this->ecm.CreateEntityWithId(linkEntityId);
+      this->ecm.SetParentEntity(linkEntityId, modelEntityId);
+      this->ecm.CreateComponent(linkEntityId, gz::sim::components::Link());
+      this->ecm.CreateComponent(linkEntityId, gz::sim::components::Name(sdfLink->Name()));
+      this->ecm.CreateComponent(linkEntityId, gz::sim::components::WorldPose(linkWorldPose));
+      const bool isCanonical =
+          (!canonicalLinkName.empty() && sdfLink->Name() == canonicalLinkName) ||
+          (canonicalLinkName.empty() && lki == 0);
+      if (isCanonical)
+      {
+        this->ecm.CreateComponent(linkEntityId, gz::sim::components::CanonicalLink());
+      }
 
       // Map model ID/name (canonical = first link) and link ID/name -> linkIdx
       if (lki == 0)
@@ -1041,48 +1202,258 @@ bool WasmSimEngine::LoadSdfString(
 
     sceneJson << "]}";
 
-    // Parse DiffDrive plugin if declared on this model
-    for (const auto &plug : sdfModel->Plugins())
+    // Register model joints in ECM and bind them to gz-physics MuJoCo
+    for (size_t ji = 0; ji < sdfModel->JointCount(); ++ji)
     {
-      const std::string &fname = plug.Filename();
-      const std::string &pname = plug.Name();
-      if (fname.find("diff-drive") != std::string::npos ||
-          pname.find("DiffDrive") != std::string::npos)
+      const sdf::Joint *sdfJoint = sdfModel->JointByIndex(ji);
+      if (!sdfJoint)
+        continue;
+      const gz::sim::Entity jointEntityId = nextEntityId++;
+      this->ecm.CreateEntityWithId(jointEntityId);
+      this->ecm.SetParentEntity(jointEntityId, modelEntityId);
+      this->ecm.CreateComponent(jointEntityId, gz::sim::components::Joint());
+      this->ecm.CreateComponent(jointEntityId, gz::sim::components::Name(sdfJoint->Name()));
+
+      if (modelPhysId)
       {
-        DiffDriveConfig dd;
-        dd.modelName = sdfModel->Name();
-        auto elem = plug.Element();
-        if (elem)
+        auto jPhys = this->physics->GetJoint(modelPhysId, sdfJoint->Name());
+        if (jPhys)
         {
-          if (elem->HasElement("left_joint"))
-            dd.leftJointName = elem->Get<std::string>("left_joint");
-          if (elem->HasElement("right_joint"))
-            dd.rightJointName = elem->Get<std::string>("right_joint");
-          if (elem->HasElement("wheel_separation"))
-            dd.wheelSeparation = elem->Get<double>("wheel_separation");
-          if (elem->HasElement("wheel_radius"))
-            dd.wheelRadius = elem->Get<double>("wheel_radius");
-          if (elem->HasElement("topic"))
-            dd.topic = NormalizeTopic(elem->Get<std::string>("topic"), "/cmd_vel");
+          JointRecord jrec;
+          jrec.entityId = jointEntityId;
+          jrec.modelEntityId = modelEntityId;
+          jrec.modelName = sdfModel->Name();
+          jrec.jointName = sdfJoint->Name();
+          jrec.jointPhysId.emplace(jPhys);
+          jrec.dofs = std::max<size_t>(1, this->physics->GetJointDegreesOfFreedom(jPhys));
+          std::vector<double> initPos(jrec.dofs, 0.0);
+          for (size_t d = 0; d < jrec.dofs; ++d)
+            initPos[d] = this->physics->GetJointPosition(jPhys, d);
+          this->ecm.CreateComponent(jointEntityId, gz::sim::components::JointPosition(initPos));
+          this->joints.push_back(std::move(jrec));
         }
-        if (modelPhysId && !dd.leftJointName.empty() && !dd.rightJointName.empty())
-        {
-          auto lj = this->physics->GetJoint(modelPhysId, dd.leftJointName);
-          auto rj = this->physics->GetJoint(modelPhysId, dd.rightJointName);
-          if (lj && rj)
+      }
+    }
+
+    // Load and configure unmodified upstream gz::sim::System plugins via static registry
+    const auto &modelPlugins = sdfModel->Plugins();
+    if (!modelPlugins.empty())
+    {
+      // Sort plugins so DiffDrive configures BEFORE DriveToPoseController
+      std::vector<size_t> plugOrder(modelPlugins.size());
+      for (size_t i = 0; i < modelPlugins.size(); ++i)
+        plugOrder[i] = i;
+      std::stable_sort(plugOrder.begin(), plugOrder.end(),
+          [&](size_t _a, size_t _b)
           {
-            dd.leftJointId.emplace(lj);
-            dd.rightJointId.emplace(rj);
-            dd.enabled = true;
-            this->diffDrives.push_back(std::move(dd));
+            auto rank = [&](size_t _idx) -> int
+            {
+              const auto &p = modelPlugins[_idx];
+              if (p.Filename().find("diff-drive") != std::string::npos ||
+                  p.Name().find("DiffDrive") != std::string::npos)
+                return 0;
+              if (p.Filename().find("drive-to-pose") != std::string::npos ||
+                  p.Name().find("DriveToPoseController") != std::string::npos)
+                return 1;
+              return 2;
+            };
+            return rank(_a) < rank(_b);
+          });
+
+      NavRobotBridge rb;
+      rb.modelName = sdfModel->Name();
+      rb.canonicalLinkIdx = mrec.linkIndices.empty() ? 0 : mrec.linkIndices.front();
+      rb.poseTopic = "/model/" + sdfModel->Name() + "/pose";
+      rb.cmdPoseTopic = "/model/" + sdfModel->Name() + "/cmd_pose";
+      rb.cmdVelTopic = "/model/" + sdfModel->Name() + "/cmd_vel";
+      rb.odomTopic = "/model/" + sdfModel->Name() + "/odometry";
+      rb.reachedPoseTopic = "/model/" + sdfModel->Name() + "/reached_pose";
+
+      bool modelNeedsPosePub = false;
+      for (size_t pi : plugOrder)
+      {
+        const auto &p = modelPlugins[pi];
+        if (p.Filename().find("drive-to-pose") != std::string::npos ||
+            p.Name().find("DriveToPoseController") != std::string::npos)
+        {
+          modelNeedsPosePub = true;
+          break;
+        }
+      }
+      if (modelNeedsPosePub)
+      {
+        rb.posePub = this->pluginNode.Advertise<gz::msgs::Pose_V>(rb.poseTopic);
+      }
+
+      auto &broker = gz::transport::wasm::InProcessBroker::Instance();
+
+      for (size_t pi : plugOrder)
+      {
+        const auto &plug = modelPlugins[pi];
+        std::string resolvedName;
+        auto sys = SystemPluginRegistry::Instance().Create(
+            plug.Name(), plug.Filename(), &resolvedName);
+        if (!sys)
+          continue;
+
+        // Snapshot broker topics before Configure() to capture exact plugin topics
+        std::set<std::string> pubsBefore, subsBefore;
+        for (const auto &kv : broker.PublishedTopics())
+          pubsBefore.insert(kv.first);
+        for (const auto &kv : broker.SubscribedTopics())
+          subsBefore.insert(kv.first);
+
+        std::shared_ptr<sdf::Element> clonedSdf;
+        if (plug.Element())
+          clonedSdf = plug.Element()->Clone();
+        else
+          clonedSdf = std::make_shared<sdf::Element>();
+
+        if (auto *cfg = dynamic_cast<gz::sim::ISystemConfigure *>(sys.get()))
+        {
+          cfg->Configure(modelEntityId, clonedSdf, this->ecm, this->eventMgr);
+        }
+
+        std::set<std::string> topicSet;
+        for (const auto &kv : broker.PublishedTopics())
+        {
+          if (pubsBefore.find(kv.first) == pubsBefore.end())
+          {
+            topicSet.insert(kv.first);
+            if (kv.second == "gz.msgs.Odometry")
+              rb.odomTopic = kv.first;
+            else if (kv.second == "gz.msgs.Pose" &&
+                     kv.first.find("reached_pose") != std::string::npos)
+              rb.reachedPoseTopic = kv.first;
           }
         }
+        for (const auto &kv : broker.SubscribedTopics())
+        {
+          if (subsBefore.find(kv.first) == subsBefore.end())
+          {
+            topicSet.insert(kv.first);
+            if (kv.second == "gz.msgs.Twist")
+              rb.cmdVelTopic = kv.first;
+            else if (kv.second == "gz.msgs.Pose_V" &&
+                     kv.first.find("cmd_pose") != std::string::npos)
+              rb.cmdPoseTopic = kv.first;
+          }
+        }
+
+        if (resolvedName.find("DiffDrive") != std::string::npos)
+          rb.hasDiffDrive = true;
+        if (resolvedName.find("DriveToPoseController") != std::string::npos)
+        {
+          rb.hasDriveToPose = true;
+          topicSet.insert(rb.poseTopic);
+          topicSet.insert(rb.cmdPoseTopic);
+          topicSet.insert(rb.cmdVelTopic);
+          topicSet.insert(rb.reachedPoseTopic);
+        }
+
+        LoadedSystemRecord sysRec;
+        sysRec.name = resolvedName.empty() ? plug.Name() : resolvedName;
+        sysRec.filename = plug.Filename();
+        sysRec.modelName = sdfModel->Name();
+        sysRec.modelEntity = modelEntityId;
+        sysRec.sdfElem = clonedSdf;
+        sysRec.topics.assign(topicSet.begin(), topicSet.end());
+        sysRec.preUpdate = dynamic_cast<gz::sim::ISystemPreUpdate *>(sys.get());
+        sysRec.update = dynamic_cast<gz::sim::ISystemUpdate *>(sys.get());
+        sysRec.postUpdate = dynamic_cast<gz::sim::ISystemPostUpdate *>(sys.get());
+        sysRec.system = std::move(sys);
+        this->loadedSystems.push_back(std::move(sysRec));
+      }
+
+      if (rb.hasDiffDrive || rb.hasDriveToPose)
+      {
+        if (!rb.posePub.Valid())
+          rb.posePub = this->pluginNode.Advertise<gz::msgs::Pose_V>(rb.poseTopic);
+        rb.cmdPosePub = this->pluginNode.Advertise<gz::msgs::Pose_V>(rb.cmdPoseTopic);
+        rb.cmdVelPub = this->pluginNode.Advertise<gz::msgs::Twist>(rb.cmdVelTopic);
+
+        const size_t robotIdx = this->navRobots.size();
+        const std::string odomTopicCopy = rb.odomTopic;
+        const std::string cmdVelTopicCopy = rb.cmdVelTopic;
+        const std::string reachedTopicCopy = rb.reachedPoseTopic;
+        this->navRobots.push_back(std::move(rb));
+
+        // Mirror genuine upstream DiffDrive /odometry -> MessagePort
+        this->pluginNode.Subscribe<gz::msgs::Odometry>(
+            odomTopicCopy,
+            [this, robotIdx, odomTopicCopy](const gz::msgs::Odometry &_msg)
+            {
+              ++this->pluginStats.odomCount;
+              if (robotIdx >= this->navRobots.size())
+                return;
+              auto &r = this->navRobots[robotIdx];
+              if (this->stats.simTime - r.lastOdomPortEmitSimTime < 0.045)
+                return;
+              r.lastOdomPortEmitSimTime = this->stats.simTime;
+              const gz::math::Pose3d wp =
+                  (r.canonicalLinkIdx < this->links.size())
+                      ? this->links[r.canonicalLinkIdx].lastWorldPose
+                      : gz::math::Pose3d::Zero;
+              const std::string json = FormatOdomJson(_msg, wp);
+              this->transportNode.PublishJson(odomTopicCopy, "gz.msgs.Odometry", json, true);
+              if (odomTopicCopy != "/odom")
+                this->transportNode.PublishJson("/odom", "gz.msgs.Odometry", json, true);
+            });
+
+        // Mirror genuine upstream DriveToPoseController -> DiffDrive /cmd_vel -> MessagePort
+        this->pluginNode.Subscribe<gz::msgs::Twist>(
+            cmdVelTopicCopy,
+            [this, robotIdx, cmdVelTopicCopy](const gz::msgs::Twist &_msg)
+            {
+              ++this->pluginStats.cmdVelCount;
+              if (robotIdx >= this->navRobots.size())
+                return;
+              auto &r = this->navRobots[robotIdx];
+              const double lin = _msg.linear().x();
+              const double ang = _msg.angular().z();
+              const bool changed =
+                  std::abs(lin - r.lastCmdVelLin) > 0.02 ||
+                  std::abs(ang - r.lastCmdVelAng) > 0.02 ||
+                  ((std::abs(lin) < 1e-4 && std::abs(r.lastCmdVelLin) >= 1e-4) ||
+                   (std::abs(ang) < 1e-4 && std::abs(r.lastCmdVelAng) >= 1e-4));
+              if (!changed && (this->stats.simTime - r.lastCmdVelPortEmitSimTime < 0.095))
+                return;
+              r.lastCmdVelPortEmitSimTime = this->stats.simTime;
+              r.lastCmdVelLin = lin;
+              r.lastCmdVelAng = ang;
+              const std::string json = FormatTwistJson(_msg);
+              this->transportNode.PublishJson(cmdVelTopicCopy, "gz.msgs.Twist", json, true);
+              if (cmdVelTopicCopy != "/cmd_vel")
+                this->transportNode.PublishJson("/cmd_vel", "gz.msgs.Twist", json, true);
+            });
+
+        // Mirror genuine upstream DriveToPoseController /reached_pose -> beacon green + MessagePort
+        this->pluginNode.Subscribe<gz::msgs::Pose>(
+            reachedTopicCopy,
+            [this, reachedTopicCopy](const gz::msgs::Pose &_msg)
+            {
+              if (this->suppressReachedEvent)
+                return;
+              ++this->pluginStats.reachedPoseCount;
+              if (this->navBeacon.active)
+              {
+                this->navBeacon.reached = true;
+                this->UpdateNavGoalBeacon(true, true);
+              }
+              const std::string json = FormatPoseJson(_msg);
+              this->transportNode.PublishJson(reachedTopicCopy, "gz.msgs.Pose", json, true);
+              if (reachedTopicCopy != "/reached_pose")
+                this->transportNode.PublishJson("/reached_pose", "gz.msgs.Pose", json, true);
+            });
       }
     }
 
     this->models.push_back(std::move(mrec));
   }
   sceneJson << "]}";
+
+  // Seed initial robot poses into DriveToPoseController immediately
+  this->PublishNavRobotPoses();
 
   this->initialBatch = std::move(batch);
 
@@ -1118,25 +1489,113 @@ void WasmSimEngine::RegisterTopicsAndServices()
       this->transportNode.Advertise(s.lidarPointsTopic, "gz.msgs.PointCloudPacked");
   }
 
-  for (const auto &dd : this->diffDrives)
+  auto makeCmdVelHandler = [this](const std::string &_modelName)
   {
-    this->transportNode.Advertise(dd.topic, "gz.msgs.Twist");
-    this->transportNode.SubscribeLocal(dd.topic, [this](const std::string &_json)
+    return [this, _modelName](const std::string &_json)
     {
       gz::math::Vector3d lin(0, 0, 0), ang(0, 0, 0);
-      JsonGetVec3(_json, "linear", lin);
-      JsonGetVec3(_json, "angular", ang);
-      this->SetCmdVel(lin.X(), ang.Z());
-    });
-  }
-  // Always listen on /cmd_vel as convenience alias
-  this->transportNode.SubscribeLocal("/cmd_vel", [this](const std::string &_json)
+      bool gotLin = JsonGetVec3(_json, "linear", lin);
+      bool gotAng = JsonGetVec3(_json, "angular", ang);
+      if (!gotLin)
+      {
+        double lv = 0.0;
+        if (JsonGetDouble(_json, "linear_vel", lv))
+          lin.X(lv);
+      }
+      if (!gotAng)
+      {
+        double av = 0.0;
+        if (JsonGetDouble(_json, "angular_vel", av))
+          ang.Z(av);
+      }
+      this->SetCmdVel(lin.X(), ang.Z(), _modelName);
+    };
+  };
+
+  auto makeCmdPoseHandler = [this](const std::string &_modelName)
   {
-    gz::math::Vector3d lin(0, 0, 0), ang(0, 0, 0);
-    JsonGetVec3(_json, "linear", lin);
-    JsonGetVec3(_json, "angular", ang);
-    this->SetCmdVel(lin.X(), ang.Z());
-  });
+    return [this, _modelName](const std::string &_json)
+    {
+      std::string src = _json;
+      gz::math::Vector3d pos(0, 0, 0);
+      bool gotPos = JsonGetVec3(src, "position", pos);
+      if (!gotPos)
+      {
+        // Support gz.msgs.Pose_V JSON: { "pose": [ { "position": ..., "orientation": ... } ] }
+        std::string poseArr, firstPose;
+        if (JsonExtractRaw(_json, "pose", poseArr) &&
+            JsonExtractFirstArrayElem(poseArr, firstPose))
+        {
+          src = firstPose;
+          gotPos = JsonGetVec3(src, "position", pos);
+        }
+      }
+      if (!gotPos)
+      {
+        double x = 0.0, y = 0.0, z = 0.0;
+        bool gx = JsonGetDouble(src, "x", x);
+        bool gy = JsonGetDouble(src, "y", y);
+        JsonGetDouble(src, "z", z);
+        if (gx || gy)
+        {
+          pos.Set(x, y, z);
+          gotPos = true;
+        }
+      }
+      if (!gotPos)
+        return;
+
+      std::optional<double> yawOpt;
+      double yawVal = 0.0;
+      if (JsonGetDouble(_json, "yaw", yawVal) || JsonGetDouble(src, "yaw", yawVal))
+      {
+        yawOpt = yawVal;
+      }
+
+      std::optional<gz::math::Quaterniond> quatOpt;
+      gz::math::Quaterniond q(1, 0, 0, 0);
+      if (JsonGetQuat(src, "orientation", q) || JsonGetQuat(_json, "orientation", q))
+      {
+        quatOpt = q;
+      }
+
+      bool autoYaw = false;
+      JsonGetBool(_json, "auto_yaw", autoYaw);
+      if (autoYaw)
+      {
+        yawOpt.reset();
+        quatOpt.reset();
+      }
+
+      this->SetCmdPose(pos.X(), pos.Y(), pos.Z(), yawOpt, quatOpt, _modelName);
+    };
+  };
+
+  for (const auto &rb : this->navRobots)
+  {
+    this->transportNode.Advertise(rb.cmdVelTopic, "gz.msgs.Twist");
+    this->transportNode.Advertise(rb.odomTopic, "gz.msgs.Odometry");
+    this->transportNode.Advertise(rb.poseTopic, "gz.msgs.Pose_V");
+    this->transportNode.SubscribeLocal(rb.cmdVelTopic, makeCmdVelHandler(rb.modelName));
+
+    if (rb.hasDriveToPose)
+    {
+      this->transportNode.Advertise(rb.cmdPoseTopic, "gz.msgs.Pose_V");
+      this->transportNode.Advertise(rb.reachedPoseTopic, "gz.msgs.Pose");
+      this->transportNode.SubscribeLocal(rb.cmdPoseTopic, makeCmdPoseHandler(rb.modelName));
+    }
+  }
+
+  // Convenience short aliases so both canonical /model/<robot>/* and short topics work seamlessly
+  if (!this->navRobots.empty())
+  {
+    this->transportNode.Advertise("/cmd_vel", "gz.msgs.Twist");
+    this->transportNode.Advertise("/odom", "gz.msgs.Odometry");
+    this->transportNode.Advertise("/cmd_pose", "gz.msgs.Pose_V");
+    this->transportNode.Advertise("/reached_pose", "gz.msgs.Pose");
+  }
+  this->transportNode.SubscribeLocal("/cmd_vel", makeCmdVelHandler(""));
+  this->transportNode.SubscribeLocal("/cmd_pose", makeCmdPoseHandler(""));
 
   // UserCommands: /world/<w>/wrench
   auto wrenchHandler = [this](const std::string &_json)
@@ -1224,6 +1683,30 @@ void WasmSimEngine::RegisterTopicsAndServices()
 }
 
 //////////////////////////////////////////////////
+std::string WasmSimEngine::GetPluginsJson() const
+{
+  std::ostringstream oss;
+  oss << "[";
+  for (size_t i = 0; i < this->loadedSystems.size(); ++i)
+  {
+    if (i > 0) oss << ",";
+    const auto &s = this->loadedSystems[i];
+    oss << "{\"name\":\"" << gz::transport::wasm::MessagePortNode::EscapeJson(s.name)
+        << "\",\"filename\":\"" << gz::transport::wasm::MessagePortNode::EscapeJson(s.filename)
+        << "\",\"model\":\"" << gz::transport::wasm::MessagePortNode::EscapeJson(s.modelName)
+        << "\",\"topics\":[";
+    for (size_t ti = 0; ti < s.topics.size(); ++ti)
+    {
+      if (ti > 0) oss << ",";
+      oss << "\"" << gz::transport::wasm::MessagePortNode::EscapeJson(s.topics[ti]) << "\"";
+    }
+    oss << "]}";
+  }
+  oss << "]";
+  return oss.str();
+}
+
+//////////////////////////////////////////////////
 void WasmSimEngine::EmitInitialSceneDelta(const std::string &_sceneJson)
 {
   if (this->sabConnected && this->deltaPub)
@@ -1232,7 +1715,7 @@ void WasmSimEngine::EmitInitialSceneDelta(const std::string &_sceneJson)
     if (this->deltaPub->Publish(payload))
       ++this->stats.deltaBatchesSent;
   }
-  this->transportNode.PostReady(this->worldName);
+  this->transportNode.PostReady(this->worldName, this->GetPluginsJson());
   this->transportNode.PostSceneInfo(this->worldName, _sceneJson);
 }
 
@@ -1245,12 +1728,384 @@ void WasmSimEngine::SetPaused(bool _paused)
 }
 
 //////////////////////////////////////////////////
-void WasmSimEngine::SetCmdVel(double _linearX, double _angularZ)
+void WasmSimEngine::CancelActiveNavGoal(const std::string &_modelName)
 {
-  for (auto &dd : this->diffDrives)
+  if (!this->navBeacon.active)
+    return;
+
+  this->suppressReachedEvent = true;
+  this->PublishNavRobotPoses();
+  for (const auto &rb : this->navRobots)
   {
-    dd.targetLinearX = std::clamp(_linearX, -5.0, 5.0);
-    dd.targetAngularZ = std::clamp(_angularZ, -6.0, 6.0);
+    if (!_modelName.empty() && rb.modelName != _modelName)
+      continue;
+    if (!rb.hasDriveToPose || rb.canonicalLinkIdx >= this->links.size())
+      continue;
+    const auto &curPose = this->links[rb.canonicalLinkIdx].lastWorldPose;
+    gz::msgs::Pose_V cancelMsg;
+    gz::msgs::Set(cancelMsg.add_pose(), curPose);
+    rb.cmdPosePub.Publish(cancelMsg);
+  }
+  // Tick DriveToPoseController once so it resets targetPose immediately
+  gz::sim::UpdateInfo cancelInfo;
+  cancelInfo.paused = false;
+  cancelInfo.simTime = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+      std::chrono::duration<double>(this->stats.simTime));
+  cancelInfo.dt = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+      std::chrono::duration<double>(this->stepSize));
+  for (auto &sys : this->loadedSystems)
+  {
+    if (sys.postUpdate && sys.name.find("DriveToPoseController") != std::string::npos)
+    {
+      if (_modelName.empty() || sys.modelName == _modelName)
+        sys.postUpdate->PostUpdate(cancelInfo, this->ecm);
+    }
+  }
+  this->suppressReachedEvent = false;
+  this->UpdateNavGoalBeacon(false, false);
+}
+
+//////////////////////////////////////////////////
+void WasmSimEngine::UpdateNavGoalBeacon(bool _visible, bool _reached)
+{
+  this->navBeacon.active = _visible;
+  this->navBeacon.reached = _visible && _reached;
+
+  if (!this->sabConnected || !this->deltaPub)
+    return;
+
+  remote::SceneDeltaBatch batch;
+  batch.client_id = this->clientId;
+  batch.namespace_prefix = "world";
+  batch.world_epoch = this->worldEpoch;
+  batch.sim_time = this->stats.simTime;
+
+  if (!_visible)
+  {
+    if (!this->navBeacon.spawned)
+      return;
+    batch.destroy_nodes = {
+      kNavBeaconOrbNodeId,
+      kNavBeaconStemNodeId,
+      kNavBeaconInnerDiscNodeId,
+      kNavBeaconOuterDiscNodeId,
+      kNavBeaconRootNodeId,
+    };
+    this->navBeacon.spawned = false;
+  }
+  else
+  {
+    const uint64_t outerMatId = _reached ? kNavBeaconGreenOuterMatId : kNavBeaconCyanOuterMatId;
+    const uint64_t coreMatId = _reached ? kNavBeaconGreenCoreMatId : kNavBeaconCyanCoreMatId;
+
+    auto setRgba = [](float _dst[4], float _r, float _g, float _b, float _a)
+    {
+      _dst[0] = _r;
+      _dst[1] = _g;
+      _dst[2] = _b;
+      _dst[3] = _a;
+    };
+
+    remote::MaterialUpsert outerMat;
+    outerMat.material_id = outerMatId;
+    outerMat.name = _reached ? "nav_goal_green_outer" : "nav_goal_cyan_outer";
+    if (_reached)
+    {
+      setRgba(outerMat.ambient, 0.06f, 0.90f, 0.44f, 0.78f);
+      setRgba(outerMat.diffuse, 0.10f, 0.95f, 0.48f, 0.78f);
+      setRgba(outerMat.emissive, 0.06f, 0.90f, 0.42f, 1.0f);
+    }
+    else
+    {
+      setRgba(outerMat.ambient, 0.04f, 0.84f, 0.98f, 0.76f);
+      setRgba(outerMat.diffuse, 0.08f, 0.88f, 1.00f, 0.76f);
+      setRgba(outerMat.emissive, 0.04f, 0.85f, 1.00f, 1.0f);
+    }
+    setRgba(outerMat.specular, 0.6f, 0.9f, 1.0f, 1.0f);
+    outerMat.metallic = 0.08f;
+    outerMat.roughness = 0.22f;
+    outerMat.transparency = 0.24f;
+    outerMat.alpha_mode = remote::AlphaMode::Blend;
+    outerMat.double_sided = true;
+    outerMat.cast_shadows = false;
+    batch.materials.push_back(std::move(outerMat));
+
+    remote::MaterialUpsert coreMat;
+    coreMat.material_id = coreMatId;
+    coreMat.name = _reached ? "nav_goal_green_core" : "nav_goal_cyan_core";
+    if (_reached)
+    {
+      setRgba(coreMat.ambient, 0.42f, 1.00f, 0.68f, 1.0f);
+      setRgba(coreMat.diffuse, 0.45f, 1.00f, 0.72f, 1.0f);
+      setRgba(coreMat.emissive, 0.20f, 0.98f, 0.56f, 1.0f);
+    }
+    else
+    {
+      setRgba(coreMat.ambient, 0.55f, 0.96f, 1.00f, 1.0f);
+      setRgba(coreMat.diffuse, 0.65f, 0.98f, 1.00f, 1.0f);
+      setRgba(coreMat.emissive, 0.25f, 0.94f, 1.00f, 1.0f);
+    }
+    setRgba(coreMat.specular, 1.0f, 1.0f, 1.0f, 1.0f);
+    coreMat.metallic = 0.05f;
+    coreMat.roughness = 0.15f;
+    coreMat.transparency = 0.0f;
+    coreMat.alpha_mode = remote::AlphaMode::Opaque;
+    coreMat.cast_shadows = false;
+    batch.materials.push_back(std::move(coreMat));
+
+    const gz::math::Pose3d rootPose(
+        this->navBeacon.targetPose.Pos().X(),
+        this->navBeacon.targetPose.Pos().Y(),
+        std::max(0.0, this->navBeacon.targetPose.Pos().Z()),
+        0.0, 0.0, 0.0);
+
+    remote::NodeUpsert rootNode;
+    rootNode.node_id = kNavBeaconRootNodeId;
+    rootNode.parent_id = 0;
+    rootNode.entity_id = 0;
+    rootNode.name = "nav_goal_beacon";
+    rootNode.is_visual = false;
+    rootNode.local_pose = ToWirePose(rootPose);
+    rootNode.geom_kind = remote::GeometryKind::None;
+    batch.nodes.push_back(std::move(rootNode));
+
+    remote::NodeUpsert outerDisc;
+    outerDisc.node_id = kNavBeaconOuterDiscNodeId;
+    outerDisc.parent_id = kNavBeaconRootNodeId;
+    outerDisc.entity_id = 0;
+    outerDisc.name = "nav_goal_outer_disc";
+    outerDisc.is_visual = true;
+    outerDisc.local_pose = ToWirePose(gz::math::Pose3d(0.0, 0.0, 0.012, 0.0, 0.0, 0.0));
+    outerDisc.geom_kind = remote::GeometryKind::Cylinder;
+    outerDisc.geom_params[0] = 0.76f;  // diameter (radius 0.38m)
+    outerDisc.geom_params[1] = 0.014f;
+    outerDisc.material_id = outerMatId;
+    outerDisc.cast_shadows = false;
+    outerDisc.transparency = 0.24f;
+    batch.nodes.push_back(std::move(outerDisc));
+
+    remote::NodeUpsert innerDisc;
+    innerDisc.node_id = kNavBeaconInnerDiscNodeId;
+    innerDisc.parent_id = kNavBeaconRootNodeId;
+    innerDisc.entity_id = 0;
+    innerDisc.name = "nav_goal_inner_disc";
+    innerDisc.is_visual = true;
+    innerDisc.local_pose = ToWirePose(gz::math::Pose3d(0.0, 0.0, 0.018, 0.0, 0.0, 0.0));
+    innerDisc.geom_kind = remote::GeometryKind::Cylinder;
+    innerDisc.geom_params[0] = 0.30f;  // diameter (radius 0.15m)
+    innerDisc.geom_params[1] = 0.022f;
+    innerDisc.material_id = coreMatId;
+    innerDisc.cast_shadows = false;
+    batch.nodes.push_back(std::move(innerDisc));
+
+    remote::NodeUpsert stem;
+    stem.node_id = kNavBeaconStemNodeId;
+    stem.parent_id = kNavBeaconRootNodeId;
+    stem.entity_id = 0;
+    stem.name = "nav_goal_stem";
+    stem.is_visual = true;
+    stem.local_pose = ToWirePose(gz::math::Pose3d(0.0, 0.0, 0.19, 0.0, 0.0, 0.0));
+    stem.geom_kind = remote::GeometryKind::Cylinder;
+    stem.geom_params[0] = 0.044f;
+    stem.geom_params[1] = 0.32f;
+    stem.material_id = outerMatId;
+    stem.cast_shadows = false;
+    batch.nodes.push_back(std::move(stem));
+
+    remote::NodeUpsert orb;
+    orb.node_id = kNavBeaconOrbNodeId;
+    orb.parent_id = kNavBeaconRootNodeId;
+    orb.entity_id = 0;
+    orb.name = "nav_goal_orb";
+    orb.is_visual = true;
+    orb.local_pose = ToWirePose(gz::math::Pose3d(0.0, 0.0, 0.39, 0.0, 0.0, 0.0));
+    orb.geom_kind = remote::GeometryKind::Sphere;
+    orb.geom_params[0] = 0.16f;  // diameter (radius 0.08m)
+    orb.material_id = coreMatId;
+    orb.cast_shadows = false;
+    batch.nodes.push_back(std::move(orb));
+
+    this->navBeacon.spawned = true;
+  }
+
+  batch.seq = ++this->deltaSeq;
+  const auto payload = remote::Encode(batch);
+  if (this->deltaPub->Publish(payload))
+    ++this->stats.deltaBatchesSent;
+}
+
+//////////////////////////////////////////////////
+void WasmSimEngine::SetCmdVel(
+    double _linearX, double _angularZ, const std::string &_modelName)
+{
+  // Manual velocity override cleanly cancels any active autonomous navigation goal
+  if (this->navBeacon.active && !this->navBeacon.reached)
+  {
+    this->CancelActiveNavGoal(_modelName);
+  }
+
+  gz::msgs::Twist twist;
+  twist.mutable_linear()->set_x(std::clamp(_linearX, -5.0, 5.0));
+  twist.mutable_angular()->set_z(std::clamp(_angularZ, -6.0, 6.0));
+
+  for (const auto &rb : this->navRobots)
+  {
+    if (!_modelName.empty() && rb.modelName != _modelName)
+      continue;
+    rb.cmdVelPub.Publish(twist);
+  }
+}
+
+//////////////////////////////////////////////////
+bool WasmSimEngine::SetCmdPose(
+    double _x,
+    double _y,
+    double _z,
+    std::optional<double> _yawOpt,
+    std::optional<gz::math::Quaterniond> _quatOpt,
+    const std::string &_modelName)
+{
+  bool dispatched = false;
+  this->PublishNavRobotPoses();
+
+  for (const auto &rb : this->navRobots)
+  {
+    if (!_modelName.empty() && rb.modelName != _modelName)
+      continue;
+    if (!rb.hasDriveToPose)
+      continue;
+
+    gz::math::Quaterniond targetRot(1.0, 0.0, 0.0, 0.0);
+    if (_yawOpt.has_value())
+    {
+      targetRot = gz::math::Quaterniond(0.0, 0.0, *_yawOpt);
+    }
+    else if (_quatOpt.has_value())
+    {
+      targetRot = *_quatOpt;
+      targetRot.Normalize();
+    }
+    else if (rb.canonicalLinkIdx < this->links.size())
+    {
+      // Auto-face arrival heading from current robot pose to clicked floor point
+      const auto &cur = this->links[rb.canonicalLinkIdx].lastWorldPose;
+      const double dx = _x - cur.Pos().X();
+      const double dy = _y - cur.Pos().Y();
+      const double yaw = (dx * dx + dy * dy > 1e-4) ? std::atan2(dy, dx) : cur.Rot().Yaw();
+      targetRot = gz::math::Quaterniond(0.0, 0.0, yaw);
+    }
+
+    const gz::math::Pose3d targetPose(gz::math::Vector3d(_x, _y, _z), targetRot);
+    gz::msgs::Pose_V cmdMsg;
+    gz::msgs::Set(cmdMsg.add_pose(), targetPose);
+    rb.cmdPosePub.Publish(cmdMsg);
+    ++this->pluginStats.cmdPoseCount;
+
+    this->navBeacon.targetPose = targetPose;
+    this->UpdateNavGoalBeacon(true, false);
+    dispatched = true;
+  }
+
+  return dispatched;
+}
+
+//////////////////////////////////////////////////
+void WasmSimEngine::SyncMujocoToEcm()
+{
+  if (!this->physics)
+    return;
+
+  for (const auto &jrec : this->joints)
+  {
+    if (!jrec.jointPhysId)
+      continue;
+    std::vector<double> pos(jrec.dofs, 0.0);
+    for (size_t d = 0; d < jrec.dofs; ++d)
+      pos[d] = this->physics->GetJointPosition(*jrec.jointPhysId, d);
+    this->ecm.SetComponentData<gz::sim::components::JointPosition>(jrec.entityId, pos);
+  }
+
+  for (auto &lk : this->links)
+  {
+    if (lk.isStatic || !lk.linkPhysId || !lk.linkFrameId)
+      continue;
+    auto fd = this->physics->FrameDataRelativeToWorld(*lk.linkFrameId);
+    lk.lastWorldPose = gz::math::eigen3::convert(fd.pose);
+    this->ecm.SetComponentData<gz::sim::components::WorldPose>(lk.entityId, lk.lastWorldPose);
+  }
+}
+
+//////////////////////////////////////////////////
+void WasmSimEngine::ApplyEcmJointCommandsToMujoco()
+{
+  if (!this->physics)
+    return;
+
+  for (const auto &jrec : this->joints)
+  {
+    if (!jrec.jointPhysId)
+      continue;
+    const auto *velCmd = this->ecm.Component<gz::sim::components::JointVelocityCmd>(jrec.entityId);
+    if (!velCmd || velCmd->Data().empty())
+      continue;
+    const size_t n = std::min(jrec.dofs, velCmd->Data().size());
+    for (size_t d = 0; d < n; ++d)
+    {
+      this->physics->SetJointVelocityCommand(*jrec.jointPhysId, d, velCmd->Data()[d]);
+    }
+  }
+}
+
+//////////////////////////////////////////////////
+void WasmSimEngine::PublishNavRobotPoses()
+{
+  for (const auto &rb : this->navRobots)
+  {
+    if (rb.canonicalLinkIdx >= this->links.size() || !rb.posePub.Valid())
+      continue;
+    const auto &pose = this->links[rb.canonicalLinkIdx].lastWorldPose;
+    gz::msgs::Pose_V msg;
+    gz::msgs::Pose *p = msg.add_pose();
+    p->set_name(rb.modelName);
+    gz::msgs::Set(p, pose);
+    rb.posePub.Publish(msg);
+  }
+}
+
+//////////////////////////////////////////////////
+void WasmSimEngine::ReconfigureLoadedSystems()
+{
+  // Destroy all plugin instances first so old internal transport nodes cleanly unregister
+  for (auto &sys : this->loadedSystems)
+  {
+    sys.preUpdate = nullptr;
+    sys.update = nullptr;
+    sys.postUpdate = nullptr;
+    sys.system.reset();
+  }
+
+  // Re-instantiate & Configure in saved order (DiffDrive before DriveToPoseController)
+  for (auto &sys : this->loadedSystems)
+  {
+    std::string resolved;
+    sys.system = SystemPluginRegistry::Instance().Create(sys.name, sys.filename, &resolved);
+    if (!sys.system)
+      continue;
+    sys.preUpdate = dynamic_cast<gz::sim::ISystemPreUpdate *>(sys.system.get());
+    sys.update = dynamic_cast<gz::sim::ISystemUpdate *>(sys.system.get());
+    sys.postUpdate = dynamic_cast<gz::sim::ISystemPostUpdate *>(sys.system.get());
+    if (auto *cfg = dynamic_cast<gz::sim::ISystemConfigure *>(sys.system.get()))
+    {
+      cfg->Configure(sys.modelEntity, sys.sdfElem, this->ecm, this->eventMgr);
+    }
+  }
+
+  for (auto &rb : this->navRobots)
+  {
+    rb.lastCmdVelPortEmitSimTime = -1e9;
+    rb.lastCmdVelLin = 0.0;
+    rb.lastCmdVelAng = 0.0;
+    rb.lastOdomPortEmitSimTime = -1e9;
   }
 }
 
@@ -1354,15 +2209,8 @@ bool WasmSimEngine::SetEntityPose(
     this->physics->SetFreeGroupAngularVel(fg, Eigen::Vector3d::Zero());
   }
 
-  // Refresh poses & broadcast immediately
-  for (auto &lk : this->links)
-  {
-    if (lk.linkPhysId && lk.linkFrameId)
-    {
-      auto fd = this->physics->FrameDataRelativeToWorld(*lk.linkFrameId);
-      lk.lastWorldPose = gz::math::eigen3::convert(fd.pose);
-    }
-  }
+  this->SyncMujocoToEcm();
+  this->PublishNavRobotPoses();
   this->EmitTransformDelta(true);
   this->PublishDynamicPoses();
   return true;
@@ -1375,11 +2223,7 @@ void WasmSimEngine::ResetWorld()
     return;
 
   this->activeWrenches.clear();
-  for (auto &dd : this->diffDrives)
-  {
-    dd.targetLinearX = 0.0;
-    dd.targetAngularZ = 0.0;
-  }
+  this->UpdateNavGoalBeacon(false, false);
 
   for (const auto &m : this->models)
   {
@@ -1402,8 +2246,15 @@ void WasmSimEngine::ResetWorld()
       {
         this->physics->SetJointPosition(jid, d, 0.0);
         this->physics->SetJointVelocity(jid, d, 0.0);
+        this->physics->SetJointVelocityCommand(jid, d, 0.0);
       }
     }
+  }
+
+  for (const auto &jrec : this->joints)
+  {
+    std::vector<double> zeros(jrec.dofs, 0.0);
+    this->ecm.SetComponentData<gz::sim::components::JointVelocityCmd>(jrec.entityId, zeros);
   }
 
   this->stats.simTime = 0.0;
@@ -1414,14 +2265,9 @@ void WasmSimEngine::ResetWorld()
   for (auto &s : this->sensors)
     s.lastTriggerSimTime = -1e9;
 
-  for (auto &lk : this->links)
-  {
-    if (lk.linkPhysId && lk.linkFrameId)
-    {
-      auto fd = this->physics->FrameDataRelativeToWorld(*lk.linkFrameId);
-      lk.lastWorldPose = gz::math::eigen3::convert(fd.pose);
-    }
-  }
+  this->SyncMujocoToEcm();
+  this->ReconfigureLoadedSystems();
+  this->PublishNavRobotPoses();
   this->EmitTransformDelta(true);
   this->PublishStats();
   this->PublishDynamicPoses();
@@ -1465,7 +2311,27 @@ void WasmSimEngine::Step(uint32_t _numSteps, double _realDtSec, bool _forceStep)
 
     for (uint32_t stepIdx = 0; stepIdx < stepsToRun; ++stepIdx)
     {
-      // Apply active EntityWrench forces/torques before mj_step
+      // Build Gazebo UpdateInfo for this step (simTime = time reached after step)
+      gz::sim::UpdateInfo updateInfo;
+      updateInfo.dt = dtDur;
+      updateInfo.simTime = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+          std::chrono::duration<double>(this->stats.simTime + this->stepSize));
+      updateInfo.realTime = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+          std::chrono::duration<double>(this->stats.realTime));
+      updateInfo.iterations = this->stats.iterations + 1;
+      updateInfo.paused = false;
+
+      // 1. PreUpdate on unmodified upstream systems (e.g. DiffDrive writes JointVelocityCmd)
+      for (auto &sys : this->loadedSystems)
+      {
+        if (sys.preUpdate)
+          sys.preUpdate->PreUpdate(updateInfo, this->ecm);
+      }
+
+      // 2. Apply ECM JointVelocityCmd to MuJoCo joints
+      this->ApplyEcmJointCommandsToMujoco();
+
+      // 3. Apply active EntityWrench forces/torques before mj_step
       for (auto it = this->activeWrenches.begin(); it != this->activeWrenches.end(); )
       {
         const auto &aw = it->second;
@@ -1492,30 +2358,38 @@ void WasmSimEngine::Step(uint32_t _numSteps, double _realDtSec, bool _forceStep)
           ++it;
       }
 
-      // Apply DiffDrive wheel velocity commands
-      for (const auto &dd : this->diffDrives)
-      {
-        if (!dd.enabled || !dd.leftJointId || !dd.rightJointId || dd.wheelRadius <= 1e-5)
-          continue;
-        const double vLeft =
-            (dd.targetLinearX - 0.5 * dd.targetAngularZ * dd.wheelSeparation) / dd.wheelRadius;
-        const double vRight =
-            (dd.targetLinearX + 0.5 * dd.targetAngularZ * dd.wheelSeparation) / dd.wheelRadius;
-        this->physics->SetJointVelocityCommand(*dd.leftJointId, 0, vLeft);
-        this->physics->SetJointVelocityCommand(*dd.rightJointId, 0, vRight);
-      }
-
+      // 4. Advance MuJoCo physics
       this->physics->WorldForwardStep(*this->worldPhysId, output, state, input);
       this->stats.simTime += this->stepSize;
       this->rtfWindowSim += this->stepSize;
       ++this->stats.iterations;
+
+      // 5. Sync updated MuJoCo poses & wheel joint positions back into ECM
+      this->SyncMujocoToEcm();
+
+      // 6. Publish robot world poses on /model/<robot>/pose (feeds DriveToPoseController)
+      this->PublishNavRobotPoses();
+
+      // 7. Update & PostUpdate on unmodified upstream systems.
+      //    Run PostUpdate in reverse configure order so DriveToPoseController publishes
+      //    /cmd_vel into DiffDrive before DiffDrive::UpdateVelocity & UpdateOdometry!
+      for (auto &sys : this->loadedSystems)
+      {
+        if (sys.update)
+          sys.update->Update(updateInfo, this->ecm);
+      }
+      for (auto it = this->loadedSystems.rbegin(); it != this->loadedSystems.rend(); ++it)
+      {
+        if (it->postUpdate)
+          it->postUpdate->PostUpdate(updateInfo, this->ecm);
+      }
     }
 
     // Emit updated dynamic link transforms into sab_control
     this->EmitTransformDelta(false);
   }
 
-  // Trigger due GPU sensors over sab_control -> Bevy WebGPU -> sab_sensor_pool
+  // Trigger due GPU sensors over sab_control -> Bevy/Filament -> sab_sensor_pool
   if (!this->sensors.empty() && this->sabConnected)
   {
     this->TriggerDueSensors();
@@ -1563,17 +2437,18 @@ void WasmSimEngine::EmitTransformDelta(bool _forceAll)
 
     auto fd = this->physics->FrameDataRelativeToWorld(*lk.linkFrameId);
     const gz::math::Pose3d pose = gz::math::eigen3::convert(fd.pose);
+    lk.lastWorldPose = pose;
 
-    const double dp = (pose.Pos() - lk.lastWorldPose.Pos()).SquaredLength();
+    const double dp = (pose.Pos() - lk.lastBroadcastPose.Pos()).SquaredLength();
     const double dq = std::abs(
-        pose.Rot().W() * lk.lastWorldPose.Rot().W() +
-        pose.Rot().X() * lk.lastWorldPose.Rot().X() +
-        pose.Rot().Y() * lk.lastWorldPose.Rot().Y() +
-        pose.Rot().Z() * lk.lastWorldPose.Rot().Z());
+        pose.Rot().W() * lk.lastBroadcastPose.Rot().W() +
+        pose.Rot().X() * lk.lastBroadcastPose.Rot().X() +
+        pose.Rot().Y() * lk.lastBroadcastPose.Rot().Y() +
+        pose.Rot().Z() * lk.lastBroadcastPose.Rot().Z());
     if (!_forceAll && dp < 1e-10 && dq > 0.9999995)
       continue;
 
-    lk.lastWorldPose = pose;
+    lk.lastBroadcastPose = pose;
 
     remote::TransformUpdate tu;
     tu.node_id = lk.nodeId;
@@ -1921,7 +2796,16 @@ std::string WasmSimEngine::GetStatsJson() const
       << ",\"delta_batches_sent\":" << this->stats.deltaBatchesSent
       << ",\"sensor_batches_sent\":" << this->stats.sensorBatchesSent
       << ",\"sensor_frames_received\":" << this->stats.sensorFramesReceived
-      << "}";
+      << ",\"plugin_stats\":{\"cmd_pose_count\":" << this->pluginStats.cmdPoseCount
+      << ",\"cmd_vel_count\":" << this->pluginStats.cmdVelCount
+      << ",\"odom_count\":" << this->pluginStats.odomCount
+      << ",\"reached_pose_count\":" << this->pluginStats.reachedPoseCount
+      << "},\"nav_goal\":{\"active\":" << (this->navBeacon.active ? "true" : "false")
+      << ",\"reached\":" << (this->navBeacon.reached ? "true" : "false")
+      << std::setprecision(4)
+      << ",\"x\":" << this->navBeacon.targetPose.Pos().X()
+      << ",\"y\":" << this->navBeacon.targetPose.Pos().Y()
+      << "}}";
   return oss.str();
 }
 

@@ -1,0 +1,12 @@
+#ifndef GZ_WASM_SIM_CONFIG_HH_
+#define GZ_WASM_SIM_CONFIG_HH_
+
+#define GZ_SIM_MAJOR_VERSION 10
+#define GZ_SIM_MINOR_VERSION 0
+#define GZ_SIM_PATCH_VERSION 0
+#define GZ_SIM_VERSION "10.0"
+#define GZ_SIM_VERSION_FULL "10.0.0"
+#define GZ_SIM_VERSION_NAMESPACE v10
+#define GZ_SIM_VERSION_HEADER "Gazebo Sim 10.0 (Wasm)"
+
+#endif
