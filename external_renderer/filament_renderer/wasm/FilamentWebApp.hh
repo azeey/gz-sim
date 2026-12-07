@@ -263,7 +263,10 @@ class FilamentWebApp
   void ApplySceneConfig(const proto::SceneConfigDelta &_cfg);
   void UpsertMaterial(NamespaceState &_ns, const proto::MaterialUpsert &_m);
   void UpsertNode(NamespaceState &_ns, const proto::NodeUpsert &_n);
-  bool ApplyTransform(NamespaceState &_ns, const proto::TransformUpdate &_t);
+  bool ApplyTransform(
+      NamespaceState &_ns,
+      const proto::TransformUpdate &_t,
+      bool &_outVisualChanged);
   void UpsertLight(NamespaceState &_ns, const proto::LightUpsert &_l);
   void UpsertSensor(NamespaceState &_ns, const proto::SensorUpsert &_s);
   void UpsertDynamicGeom(NamespaceState &_ns, const proto::DynamicGeometryUpsert &_g);
@@ -302,6 +305,7 @@ class FilamentWebApp
       double _hfov, double _nearClip, double _farClip);
   proto::SceneMetaReply BuildSceneMetaReply();
   void SyncCanvasSize();
+  void MarkViewportDirty(int _frames = 2);
   void UpdateSelectionOverlay();
   void UpdateForceArrowOverlay();
   void RenderMainViewport();
@@ -341,6 +345,9 @@ class FilamentWebApp
 
   // Selection wireframe & MouseDrag force arrow overlays
   uint64_t selectedEntityId_ = 0;
+  uint64_t lastSelectionEntityId_ = 0;
+  fsrv::BvhAabb lastSelectionAabb_;
+  bool selectionOverlayDirty_ = false;
   std::unique_ptr<fsrv::FilamentDynamicGeomHandle> selectionOverlay_;
   bool forceArrowVisible_ = false;
   gz::math::Vector3d forceStartGz_{0.0, 0.0, 0.0};
@@ -355,10 +362,15 @@ class FilamentWebApp
   std::unordered_set<std::string> failedKeys_;
   std::deque<CompletedFetch> completedFetches_;
 
-  // Telemetry
-  Clock::time_point lastFrameTime_{};
-  bool hasLastFrameTime_ = false;
+  // Viewport dirty tracking, 60 FPS ProMotion cap & telemetry
+  bool viewportDirty_ = true;
+  int viewportSettleFrames_ = 3;
+  bool hasRenderedViewport_ = false;
+  bool prevTickRendered_ = false;
+  bool wasDocumentHidden_ = false;
+  Clock::time_point lastViewportRenderTime_{};
   double emaFrameMs_ = 16.67;
+  uint64_t renderedFrames_ = 0;
   uint64_t deltasReceived_ = 0;
   uint64_t sensorFrames_ = 0;
   uint64_t lastBatchSeq_ = 0;

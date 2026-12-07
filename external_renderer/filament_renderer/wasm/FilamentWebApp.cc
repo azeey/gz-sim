@@ -143,6 +143,21 @@ gz::math::Pose3d FromWirePose(const proto::Pose3d &_p)
   return gz::math::Pose3d(_p.px, _p.py, _p.pz, q.W(), q.X(), q.Y(), q.Z());
 }
 
+bool PoseNearlyEqual(const gz::math::Pose3d &_a, const gz::math::Pose3d &_b)
+{
+  if ((_a.Pos() - _b.Pos()).SquaredLength() > 1e-10)
+    return false;
+  return std::abs(_a.Rot().Dot(_b.Rot())) > (1.0 - 1e-9);
+}
+
+bool ScaleNearlyEqual(
+    const gz::math::Vector3d &_a, const gz::math::Vector3d &_b)
+{
+  return std::abs(_a.X() - _b.X()) <= 1e-5 &&
+         std::abs(_a.Y() - _b.Y()) <= 1e-5 &&
+         std::abs(_a.Z() - _b.Z()) <= 1e-5;
+}
+
 proto::Pose3d ToWirePose(const gz::math::Pose3d &_p)
 {
   proto::Pose3d out;
@@ -243,6 +258,10 @@ void CameraUvToGzRay(
 // ============================================================================
 // JS Canvas & Async HTTP Fetch Helpers
 // ============================================================================
+
+EM_JS(int, js_is_document_hidden, (), {
+  return (typeof document !== 'undefined' && document.hidden) ? 1 : 0;
+});
 
 EM_JS(int, js_get_canvas_backing_size, (const char *selectorPtr, uint32_t *outW, uint32_t *outH), {
   const sel = UTF8ToString(selectorPtr);
@@ -647,6 +666,9 @@ bool FilamentWebApp::StartSab(
 
   this->GetOrCreateNamespace("world");
   this->initialized_ = true;
+  this->hasRenderedViewport_ = false;
+  this->prevTickRendered_ = false;
+  this->MarkViewportDirty(3);
 
   if (!_envMapUrl.empty())
     this->SetEnvMap(_envMapUrl);
@@ -680,6 +702,9 @@ void FilamentWebApp::ResetSceneForReattach()
   this->worldLatestSeq_ = 0;
   this->hasWorldSceneConfig_ = false;
   this->selectedEntityId_ = 0;
+  this->lastSelectionEntityId_ = 0;
+  this->lastSelectionAabb_ = fsrv::BvhAabb{};
+  this->selectionOverlayDirty_ = false;
   this->forceArrowVisible_ = false;
   this->forceArrowDirty_ = true;
   if (this->engine_ && this->selectionOverlay_)
@@ -691,6 +716,14 @@ void FilamentWebApp::ResetSceneForReattach()
   this->sensorFrames_ = 0;
   this->lastBatchSeq_ = 0;
   this->deltasReceived_ = 0;
+  this->MarkViewportDirty(3);
+}
+
+void FilamentWebApp::MarkViewportDirty(int _frames)
+{
+  this->viewportDirty_ = true;
+  if (_frames > this->viewportSettleFrames_)
+    this->viewportSettleFrames_ = _frames;
 }
 
 void FilamentWebApp::TickFrame()
@@ -699,33 +732,80 @@ void FilamentWebApp::TickFrame()
     return;
 
   const auto now = Clock::now();
-  if (this->hasLastFrameTime_)
-  {
-    const double dtMs =
-        std::chrono::duration<double, std::milli>(now - this->lastFrameTime_).count();
-    if (dtMs > 0.1 && dtMs < 2000.0)
-      this->emaFrameMs_ = this->emaFrameMs_ * 0.9 + dtMs * 0.1;
-  }
-  this->lastFrameTime_ = now;
-  this->hasLastFrameTime_ = true;
+  const bool docHidden = (js_is_document_hidden() != 0);
 
   this->engine_->BindWebGlContext();
 
-  // 1. Flush any queued replies, drain incoming SAB deltas/RPCs, and apply
-  //    any completed async HTTP asset fetches.
+  // 1. Always drain queued replies, incoming SAB deltas/RPCs, and completed
+  //    async asset fetches so gz_sim_worker never blocks even when idle/hidden.
+  const bool hadAssetWork =
+      !this->inflightById_.empty() || !this->completedFetches_.empty();
   this->FlushPendingReplies();
   this->DrainSabControl();
   this->DrainCompletedFetches();
   this->FlushPendingReplies();
 
-  // 2. Sync canvas size, camera pose, and X-ray overlays
+  // 2. Pause main viewport rendering completely while the browser tab is hidden.
+  if (docHidden)
+  {
+    this->wasDocumentHidden_ = true;
+    this->prevTickRendered_ = false;
+    return;
+  }
+  if (this->wasDocumentHidden_)
+  {
+    this->wasDocumentHidden_ = false;
+    this->MarkViewportDirty(2);
+  }
+
+  // 3. Sync canvas size and update dirty X-ray overlays.
   this->SyncCanvasSize();
-  this->engine_->SetCameraWorldPose(*this->mainView_, this->orbit_.ComputeGzPose());
   this->UpdateSelectionOverlay();
   this->UpdateForceArrowOverlay();
 
-  // 3. Render main viewport directly to HTML <canvas> WebGL2 SwapChain
+  // 4. Skip redundant viewport redraws when the scene & camera are completely
+  //    idle (preserveDrawingBuffer=true retains the last frame on <canvas>).
+  const bool needRender =
+      !this->hasRenderedViewport_ || this->viewportDirty_ ||
+      this->viewportSettleFrames_ > 0;
+  if (!needRender)
+  {
+    this->prevTickRendered_ = false;
+    return;
+  }
+
+  // 5. Cap interactive viewport rendering to ~60 FPS on 120 Hz ProMotion /
+  //    high-refresh displays (13.5 ms skips every other 8.33 ms tick on 120 Hz
+  //    without ever dropping 14-17 ms ticks on 60 Hz displays).
+  constexpr double kMinViewportIntervalMs = 13.5;
+  if (this->hasRenderedViewport_)
+  {
+    const double sinceLastMs =
+        std::chrono::duration<double, std::milli>(
+            now - this->lastViewportRenderTime_).count();
+    if (sinceLastMs < kMinViewportIntervalMs)
+      return;
+  }
+
+  // 6. Render main viewport directly to HTML <canvas> WebGL2 SwapChain.
+  this->engine_->SetCameraWorldPose(*this->mainView_, this->orbit_.ComputeGzPose());
   this->RenderMainViewport();
+
+  if (!hadAssetWork && this->hasRenderedViewport_ && this->prevTickRendered_)
+  {
+    const double dtMs =
+        std::chrono::duration<double, std::milli>(
+            now - this->lastViewportRenderTime_).count();
+    if (dtMs > 0.1 && dtMs < 200.0)
+      this->emaFrameMs_ = this->emaFrameMs_ * 0.9 + dtMs * 0.1;
+  }
+  this->lastViewportRenderTime_ = now;
+  this->hasRenderedViewport_ = true;
+  this->prevTickRendered_ = true;
+  this->renderedFrames_ += 1;
+  this->viewportDirty_ = false;
+  if (this->viewportSettleFrames_ > 0)
+    this->viewportSettleFrames_ -= 1;
 }
 
 void FilamentWebApp::SyncCanvasSize()
@@ -760,6 +840,7 @@ void FilamentWebApp::SyncCanvasSize()
           this->orbit_.hfov, 0.05, 1000.0, false, 0xFFFFFFFFu,
           false, false, false);
     }
+    this->MarkViewportDirty(3);
   }
 }
 
@@ -794,6 +875,7 @@ void FilamentWebApp::SetEnvMap(const std::string &_url)
       this->engine_->ClearEnvironmentHdr();
       this->engine_->SetSkyEnabled(false);
     }
+    this->MarkViewportDirty(3);
     return;
   }
 
@@ -802,6 +884,7 @@ void FilamentWebApp::SetEnvMap(const std::string &_url)
       this->engine_->LoadedHdrPath() == trimmed)
   {
     this->engine_->SetSkyEnabled(!this->sceneHasSkyConfig_ || this->sceneSkyEnabled_);
+    this->MarkViewportDirty(3);
     return;
   }
   this->RequestFetchHdr(trimmed);
@@ -812,6 +895,7 @@ void FilamentWebApp::SetQualityTier(const std::string &_tier)
   if (!this->engine_)
     return;
   this->engine_->SetQualityTier(ParseQualityTier(_tier));
+  this->MarkViewportDirty(3);
 }
 
 void FilamentWebApp::SetFeature(uint32_t _mask, uint32_t _values)
@@ -819,6 +903,7 @@ void FilamentWebApp::SetFeature(uint32_t _mask, uint32_t _values)
   if (!this->engine_)
     return;
   this->engine_->ApplyFeatureMask(_mask, _values);
+  this->MarkViewportDirty(3);
 }
 
 void FilamentWebApp::SetExposureEv(float _ev100)
@@ -826,6 +911,7 @@ void FilamentWebApp::SetExposureEv(float _ev100)
   if (!this->engine_)
     return;
   this->engine_->SetExposureEv(_ev100);
+  this->MarkViewportDirty(2);
 }
 
 void FilamentWebApp::SetIblIntensity(float _lux)
@@ -833,6 +919,7 @@ void FilamentWebApp::SetIblIntensity(float _lux)
   if (!this->engine_)
     return;
   this->engine_->SetIblIntensityLux(_lux);
+  this->MarkViewportDirty(2);
 }
 
 void FilamentWebApp::ResetDefaults()
@@ -840,6 +927,7 @@ void FilamentWebApp::ResetDefaults()
   if (!this->engine_)
     return;
   this->engine_->ResetQualityDefaults();
+  this->MarkViewportDirty(3);
 }
 
 void FilamentWebApp::SetCameraPose(
@@ -856,6 +944,7 @@ void FilamentWebApp::SetCameraPose(
   this->orbit_.SetFromGzPose(gz::math::Pose3d(_px, _py, _pz, q.W(), q.X(), q.Y(), q.Z()));
   if (this->engine_ && this->mainView_)
     this->engine_->SetCameraWorldPose(*this->mainView_, this->orbit_.ComputeGzPose());
+  this->MarkViewportDirty(2);
 }
 
 void FilamentWebApp::OrbitPanZoom(uint32_t _mode, float _dx, float _dy)
@@ -863,6 +952,7 @@ void FilamentWebApp::OrbitPanZoom(uint32_t _mode, float _dx, float _dy)
   this->orbit_.ApplyOrbitPanZoom(_mode, _dx, _dy);
   if (this->engine_ && this->mainView_)
     this->engine_->SetCameraWorldPose(*this->mainView_, this->orbit_.ComputeGzPose());
+  this->MarkViewportDirty(2);
 }
 
 void FilamentWebApp::ResetCamera()
@@ -870,6 +960,7 @@ void FilamentWebApp::ResetCamera()
   this->orbit_.Reset();
   if (this->engine_ && this->mainView_)
     this->engine_->SetCameraWorldPose(*this->mainView_, this->orbit_.ComputeGzPose());
+  this->MarkViewportDirty(2);
 }
 
 void FilamentWebApp::SetViewportSize(uint32_t _width, uint32_t _height)
@@ -881,13 +972,22 @@ void FilamentWebApp::SetViewportSize(uint32_t _width, uint32_t _height)
   js_set_canvas_backing_size(
       this->canvasSelector_.c_str(), this->explicitWidth_, this->explicitHeight_);
   this->SyncCanvasSize();
+  this->MarkViewportDirty(3);
 }
 
 void FilamentWebApp::SetSelectedEntity(uint64_t _entityId)
 {
+  if (this->selectedEntityId_ == _entityId)
+    return;
   this->selectedEntityId_ = _entityId;
+  this->selectionOverlayDirty_ = true;
   if (_entityId == 0 && this->engine_ && this->selectionOverlay_)
+  {
     this->engine_->DestroyDynamicGeom(this->selectionOverlay_);
+    this->lastSelectionEntityId_ = 0;
+    this->lastSelectionAabb_ = fsrv::BvhAabb{};
+  }
+  this->MarkViewportDirty(2);
 }
 
 void FilamentWebApp::ClearSelection()
@@ -904,6 +1004,7 @@ void FilamentWebApp::SetForceArrow(
   this->forceStartGz_.Set(_sx, _sy, _sz);
   this->forceEndGz_.Set(_ex, _ey, _ez);
   this->forceArrowDirty_ = true;
+  this->MarkViewportDirty(2);
 }
 
 std::string FilamentWebApp::RayPickJson(float _u, float _v)
@@ -1089,13 +1190,16 @@ std::string FilamentWebApp::GetLiveStatsJson()
 
   const size_t pendingAssets =
       this->inflightById_.size() + this->completedFetches_.size();
-  char buf[512];
+  const bool viewportIdle =
+      this->hasRenderedViewport_ && !this->viewportDirty_ &&
+      this->viewportSettleFrames_ <= 0;
+  char buf[576];
   std::snprintf(
       buf, sizeof(buf),
       "{\"fps\":%.1f,\"frame_ms\":%.2f,\"visual_count\":%zu,\"mesh_count\":%zu,"
       "\"light_count\":%zu,\"node_count\":%zu,\"ws_connected\":%s,\"backend\":%s,"
       "\"tier\":%s,\"width\":%u,\"height\":%u,\"deltas_received\":%llu,"
-      "\"pending_assets\":%zu}",
+      "\"pending_assets\":%zu,\"rendered_frames\":%llu,\"viewport_idle\":%s}",
       CleanNum(fps),
       CleanNum(this->emaFrameMs_),
       visualCount,
@@ -1108,7 +1212,9 @@ std::string FilamentWebApp::GetLiveStatsJson()
       static_cast<unsigned>(this->viewportWidth_),
       static_cast<unsigned>(this->viewportHeight_),
       static_cast<unsigned long long>(this->deltasReceived_),
-      pendingAssets);
+      pendingAssets,
+      static_cast<unsigned long long>(this->renderedFrames_),
+      viewportIdle ? "true" : "false");
   return std::string(buf);
 }
 
@@ -1205,10 +1311,23 @@ void FilamentWebApp::UpdateSelectionOverlay()
     return;
   if (this->selectedEntityId_ == 0)
   {
+    this->selectionOverlayDirty_ = false;
     if (this->selectionOverlay_)
+    {
       this->engine_->DestroyDynamicGeom(this->selectionOverlay_);
+      this->lastSelectionEntityId_ = 0;
+      this->lastSelectionAabb_ = fsrv::BvhAabb{};
+      this->MarkViewportDirty(2);
+    }
     return;
   }
+
+  if (!this->selectionOverlayDirty_ && this->selectionOverlay_ &&
+      this->lastSelectionEntityId_ == this->selectedEntityId_)
+  {
+    return;
+  }
+  this->selectionOverlayDirty_ = false;
 
   auto *world = this->FindNamespace("world");
   if (!world)
@@ -1267,7 +1386,25 @@ void FilamentWebApp::UpdateSelectionOverlay()
   if (!agg.Valid())
   {
     if (this->selectionOverlay_)
+    {
       this->engine_->DestroyDynamicGeom(this->selectionOverlay_);
+      this->lastSelectionEntityId_ = 0;
+      this->lastSelectionAabb_ = fsrv::BvhAabb{};
+      this->MarkViewportDirty(2);
+    }
+    return;
+  }
+
+  if (this->selectionOverlay_ &&
+      this->lastSelectionEntityId_ == this->selectedEntityId_ &&
+      this->lastSelectionAabb_.Valid() &&
+      std::abs(agg.bmin.x - this->lastSelectionAabb_.bmin.x) < 1e-4f &&
+      std::abs(agg.bmin.y - this->lastSelectionAabb_.bmin.y) < 1e-4f &&
+      std::abs(agg.bmin.z - this->lastSelectionAabb_.bmin.z) < 1e-4f &&
+      std::abs(agg.bmax.x - this->lastSelectionAabb_.bmax.x) < 1e-4f &&
+      std::abs(agg.bmax.y - this->lastSelectionAabb_.bmax.y) < 1e-4f &&
+      std::abs(agg.bmax.z - this->lastSelectionAabb_.bmax.z) < 1e-4f)
+  {
     return;
   }
 
@@ -1335,6 +1472,9 @@ void FilamentWebApp::UpdateSelectionOverlay()
   this->selectionOverlay_ = this->engine_->CreateOrUpdateDynamicGeom(
       std::move(this->selectionOverlay_), ::utils::Entity{}, dg, nullptr,
       /*depthCheckEnabled=*/false, /*visible=*/true, /*visFlags=*/0x1u);
+  this->lastSelectionEntityId_ = this->selectedEntityId_;
+  this->lastSelectionAabb_ = agg;
+  this->MarkViewportDirty(2);
 }
 
 void FilamentWebApp::UpdateForceArrowOverlay()
@@ -1348,7 +1488,10 @@ void FilamentWebApp::UpdateForceArrowOverlay()
   if (!this->forceArrowVisible_ || !std::isfinite(len) || len < 1e-4)
   {
     if (this->forceArrowOverlay_)
+    {
       this->engine_->DestroyDynamicGeom(this->forceArrowOverlay_);
+      this->MarkViewportDirty(2);
+    }
     return;
   }
 
@@ -1418,6 +1561,7 @@ void FilamentWebApp::UpdateForceArrowOverlay()
   this->forceArrowOverlay_ = this->engine_->CreateOrUpdateDynamicGeom(
       std::move(this->forceArrowOverlay_), ::utils::Entity{}, dg, nullptr,
       /*depthCheckEnabled=*/false, /*visible=*/true, /*visFlags=*/0x1u);
+  this->MarkViewportDirty(2);
 }
 
 // ============================================================================
@@ -2431,6 +2575,7 @@ std::vector<uint8_t> FilamentWebApp::HandleRendererSettings(
           req.quality_tier, static_cast<uint8_t>(proto::QualityTier::Ultra));
       this->engine_->SetQualityTier(
           static_cast<proto::QualityTier>(clampedTier));
+      this->MarkViewportDirty(3);
       rep.ok = 1;
       break;
     }
@@ -2441,10 +2586,12 @@ std::vector<uint8_t> FilamentWebApp::HandleRendererSettings(
         this->engine_->SetExposureEv(req.exposure_ev);
       if (req.has_ibl_intensity != 0u)
         this->engine_->SetIblIntensityLux(req.ibl_intensity);
+      this->MarkViewportDirty(3);
       rep.ok = 1;
       break;
     case proto::RendererSettingsOp::ResetDefaults:
       this->engine_->ResetQualityDefaults();
+      this->MarkViewportDirty(3);
       rep.ok = 1;
       break;
     default:
@@ -2548,9 +2695,10 @@ void FilamentWebApp::ApplyDeltaBatch(const proto::SceneDeltaBatch &_batch)
   }
 
   bool anyNodeTransform = false;
+  bool anyTransformVisualChange = false;
   for (const auto &tf : _batch.transforms)
   {
-    if (this->ApplyTransform(ns, tf))
+    if (this->ApplyTransform(ns, tf, anyTransformVisualChange))
       anyNodeTransform = true;
   }
 
@@ -2569,7 +2717,20 @@ void FilamentWebApp::ApplyDeltaBatch(const proto::SceneDeltaBatch &_batch)
       _batch.clear_namespace)
   {
     this->tlasDirty_ = true;
+    if (isWorld && this->selectedEntityId_ != 0)
+      this->selectionOverlayDirty_ = true;
   }
+
+  const bool anyVisualChange =
+      _batch.clear_namespace ||
+      (_batch.has_scene_config && (isWorld || !this->authoritativePresent_)) ||
+      !_batch.destroy_dynamic_geoms.empty() || !_batch.destroy_lights.empty() ||
+      !_batch.destroy_nodes.empty() || !_batch.materials.empty() ||
+      !_batch.nodes.empty() || !_batch.lights.empty() ||
+      !_batch.dynamic_geoms.empty() || !_batch.visual_flags.empty() ||
+      anyTransformVisualChange;
+  if (anyVisualChange)
+    this->MarkViewportDirty(_batch.nodes.empty() ? 2 : 3);
 }
 
 void FilamentWebApp::ClearNamespace(const std::string &_nsPrefix)
@@ -2605,6 +2766,7 @@ void FilamentWebApp::ClearNamespace(const std::string &_nsPrefix)
     this->sceneSkyEnabled_ = true;
   }
   this->tlasDirty_ = true;
+  this->MarkViewportDirty(3);
 }
 
 void FilamentWebApp::RemoveClient(
@@ -2888,7 +3050,9 @@ void FilamentWebApp::UpsertNode(
 }
 
 bool FilamentWebApp::ApplyTransform(
-    NamespaceState &_ns, const proto::TransformUpdate &_t)
+    NamespaceState &_ns,
+    const proto::TransformUpdate &_t,
+    bool &_outVisualChanged)
 {
   const auto pose = FromWirePose(_t.local_pose);
   const gz::math::Vector3d scale(_t.local_scale.x, _t.local_scale.y, _t.local_scale.z);
@@ -2896,10 +3060,12 @@ bool FilamentWebApp::ApplyTransform(
   if (auto it = _ns.nodes.find(_t.node_id); it != _ns.nodes.end())
   {
     auto &rec = it->second;
-    rec.spec.local_pose = _t.local_pose;
-    rec.spec.local_scale = _t.local_scale;
-    if (_t.reparent)
-      rec.spec.parent_id = _t.parent_id;
+    const auto oldPose = FromWirePose(rec.spec.local_pose);
+    const gz::math::Vector3d oldScale(
+        rec.spec.local_scale.x, rec.spec.local_scale.y, rec.spec.local_scale.z);
+    const bool reparentChanged = (_t.reparent && _t.parent_id != rec.spec.parent_id);
+    const bool poseChanged = !PoseNearlyEqual(pose, oldPose);
+    const bool scaleChanged = !ScaleNearlyEqual(scale, oldScale);
 
     const float linMag2 =
         _t.linear_velocity.x * _t.linear_velocity.x +
@@ -2913,6 +3079,14 @@ bool FilamentWebApp::ApplyTransform(
     rec.linearVel.Set(_t.linear_velocity.x, _t.linear_velocity.y, _t.linear_velocity.z);
     rec.angularVel.Set(_t.angular_velocity.x, _t.angular_velocity.y, _t.angular_velocity.z);
 
+    if (!poseChanged && !scaleChanged && !reparentChanged)
+      return false;
+
+    rec.spec.local_pose = _t.local_pose;
+    rec.spec.local_scale = _t.local_scale;
+    if (_t.reparent)
+      rec.spec.parent_id = _t.parent_id;
+
     if (rec.visual)
     {
       const auto parentEnt = this->ResolveParentEntity(_ns, rec.spec.parent_id);
@@ -2923,9 +3097,27 @@ bool FilamentWebApp::ApplyTransform(
       this->engine_->SetVisualTransform(*rec.visual, parentEnt, pose, effScale);
     }
 
+    // Only recompute poses for sensors whose ancestor chain contains _t.node_id.
     for (auto &[sid, srec] : _ns.sensors)
     {
       if (!srec || srec->spec.parent_id == 0)
+        continue;
+      bool isAncestor = false;
+      uint64_t cur = srec->spec.parent_id;
+      int guard = 0;
+      while (cur != 0 && guard++ < 64)
+      {
+        if (cur == _t.node_id)
+        {
+          isAncestor = true;
+          break;
+        }
+        const auto *pNode = this->FindNodeInScope(_ns, cur);
+        if (!pNode)
+          break;
+        cur = pNode->spec.parent_id;
+      }
+      if (!isAncestor)
         continue;
       const gz::math::Pose3d swp =
           this->ComputeNodeWorldPose(_ns, srec->spec.parent_id) *
@@ -2934,11 +3126,18 @@ bool FilamentWebApp::ApplyTransform(
       if (srec->camView)
         this->engine_->SetCameraWorldPose(*srec->camView, swp);
     }
+    _outVisualChanged = true;
     return true;
   }
 
   if (auto lit = _ns.lights.find(_t.node_id); lit != _ns.lights.end())
   {
+    const auto oldPose = FromWirePose(lit->second.spec.local_pose);
+    const bool reparentChanged =
+        (_t.reparent && _t.parent_id != lit->second.spec.parent_id);
+    if (!reparentChanged && PoseNearlyEqual(pose, oldPose))
+      return false;
+
     lit->second.spec.local_pose = _t.local_pose;
     if (_t.reparent)
       lit->second.spec.parent_id = _t.parent_id;
@@ -2947,12 +3146,18 @@ bool FilamentWebApp::ApplyTransform(
       const auto parentEnt = this->ResolveParentEntity(_ns, lit->second.spec.parent_id);
       this->engine_->SetLightPose(*lit->second.handle, parentEnt, pose);
     }
+    _outVisualChanged = true;
     return false;
   }
 
   if (auto sit = _ns.sensors.find(_t.node_id); sit != _ns.sensors.end() && sit->second)
   {
     auto &rec = *sit->second;
+    const auto oldPose = FromWirePose(rec.spec.local_pose);
+    const bool reparentChanged = (_t.reparent && _t.parent_id != rec.spec.parent_id);
+    if (!reparentChanged && PoseNearlyEqual(pose, oldPose))
+      return false;
+
     rec.spec.local_pose = _t.local_pose;
     if (_t.reparent)
       rec.spec.parent_id = _t.parent_id;
@@ -3311,6 +3516,7 @@ void FilamentWebApp::DrainCompletedFetches()
   // Upload at most 1 heavy glTF/GLB per rAF tick so large multi-asset scenes
   // (e.g., 487k-tri Warehouse) stream in progressively without stalling rAF.
   bool processedHeavyGltf = false;
+  bool anyApplied = false;
   while (!this->completedFetches_.empty())
   {
     if (processedHeavyGltf &&
@@ -3332,6 +3538,7 @@ void FilamentWebApp::DrainCompletedFetches()
         {
           this->engine_->SetSkyEnabled(
               !this->sceneHasSkyConfig_ || this->sceneSkyEnabled_);
+          anyApplied = true;
         }
       }
     }
@@ -3340,6 +3547,7 @@ void FilamentWebApp::DrainCompletedFetches()
       const bool srgb = (cf.kind == FetchKind::TextureSrgb);
       this->engine_->LoadTexture2DFromMemory(
           cf.cacheKey, cf.mainBytes.data(), cf.mainBytes.size(), srgb);
+      anyApplied = true;
       // Re-apply material override to any node referencing this texture
       for (auto &[nsName, ns] : this->namespaces_)
       {
@@ -3390,7 +3598,12 @@ void FilamentWebApp::DrainCompletedFetches()
         }
       }
       if (attachedAny)
+      {
         this->tlasDirty_ = true;
+        if (this->selectedEntityId_ != 0)
+          this->selectionOverlayDirty_ = true;
+        anyApplied = true;
+      }
     }
     else if (cf.kind == FetchKind::GltfMesh)
     {
@@ -3425,12 +3638,19 @@ void FilamentWebApp::DrainCompletedFetches()
         }
       }
       if (attachedAny)
+      {
         this->tlasDirty_ = true;
+        if (this->selectedEntityId_ != 0)
+          this->selectionOverlayDirty_ = true;
+        anyApplied = true;
+      }
     }
     cf.mainBytes.clear();
     cf.mainBytes.shrink_to_fit();
     cf.extFiles.clear();
   }
+  if (anyApplied)
+    this->MarkViewportDirty(3);
 }
 
 // ============================================================================

@@ -2105,7 +2105,11 @@ void FilamentSceneEngine::ApplyViewportQualityToView(FilamentCameraView &_cv)
       ao.intensity = 1.0f;
       ao.power = 1.0f;
       ao.quality = View::QualityLevel::MEDIUM;
+#ifdef __EMSCRIPTEN__
+      ao.lowPassFilter = View::QualityLevel::MEDIUM;
+#else
       ao.lowPassFilter = View::QualityLevel::HIGH;
+#endif
       ao.upsampling = View::QualityLevel::MEDIUM;
       ao.bentNormals = false;
     }
@@ -4824,10 +4828,17 @@ void FilamentSceneEngine::ConfigureLightShadows(
                       _type == filament::LightManager::Type::SUN);
   if (isDir)
   {
+#ifdef __EMSCRIPTEN__
+    _opts.mapSize = (tier >= proto::QualityTier::High) ? 2048u : 1024u;
+    _opts.shadowCascades = (tier == proto::QualityTier::Ultra)
+                               ? 4u
+                               : ((tier == proto::QualityTier::High) ? 3u : 2u);
+#else
     _opts.mapSize = (tier >= proto::QualityTier::Medium) ? 2048u : 1024u;
     _opts.shadowCascades = (tier >= proto::QualityTier::High)
                                ? 4u
                                : ((tier == proto::QualityTier::Medium) ? 3u : 2u);
+#endif
     filament::LightManager::ShadowCascades::computePracticalSplits(
         _opts.cascadeSplitPositions, _opts.shadowCascades, 0.1f, 120.0f, 0.92f);
     _opts.shadowFar = 120.0f;
@@ -4836,12 +4847,21 @@ void FilamentSceneEngine::ConfigureLightShadows(
   else if (_type == filament::LightManager::Type::SPOT ||
            _type == filament::LightManager::Type::FOCUSED_SPOT)
   {
+#ifdef __EMSCRIPTEN__
+    if (tier <= proto::QualityTier::Medium)
+      _opts.mapSize = 512u;
+    else if (manyLocalShadows && tier < proto::QualityTier::Ultra)
+      _opts.mapSize = 512u;
+    else
+      _opts.mapSize = 1024u;
+#else
     if (tier == proto::QualityTier::Low)
       _opts.mapSize = 512u;
     else if (manyLocalShadows && tier < proto::QualityTier::Ultra)
       _opts.mapSize = 512u;
     else
       _opts.mapSize = 1024u;
+#endif
     _opts.shadowBulbRadius = std::max(0.25f, _bulbRadius);
   }
   else
@@ -5193,8 +5213,14 @@ std::unique_ptr<FilamentCameraView> FilamentSceneEngine::CreateCameraView(
       msaa.enabled = false;
       cv->view->setMultiSampleAntiAliasingOptions(msaa);
     }
+#ifdef __EMSCRIPTEN__
+    // Offscreen WebGL2 RGB sensors run inside their own BeginFrame/EndFrame;
+    // disabling shadows avoids re-rasterizing full-scene shadow maps per sensor frame.
+    cv->view->setShadowingEnabled(false);
+#else
     cv->view->setShadowingEnabled(
         (this->quality_.enabledFeatures & proto::kFeatureShadows) != 0u);
+#endif
     cv->view->setShadowType(filament::View::ShadowType::PCF);
   }
   return cv;
@@ -5355,8 +5381,12 @@ void FilamentSceneEngine::RenderColorView(FilamentCameraView &_cv)
   {
     _cv.view->setPostProcessingEnabled(true);
     _cv.view->setColorGrading(this->colorGrading_);
+#ifdef __EMSCRIPTEN__
+    _cv.view->setShadowingEnabled(false);
+#else
     _cv.view->setShadowingEnabled(
         (this->quality_.enabledFeatures & proto::kFeatureShadows) != 0u);
+#endif
     if (_cv.camera)
       this->ApplyExposureToCamera(_cv.camera, this->quality_.exposureEv);
   }
