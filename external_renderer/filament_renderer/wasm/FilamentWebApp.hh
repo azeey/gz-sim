@@ -131,6 +131,7 @@ class FilamentWebApp
     gz::math::Vector3d geomScale{1.0, 1.0, 1.0};
     fsrv::MaterialParamsCache baseMaterial;
     bool hasCustomMaterial = false;
+    bool isGuiOverlay = false;
     bool hasVelocity = false;
     gz::math::Vector3d linearVel{0.0, 0.0, 0.0};
     gz::math::Vector3d angularVel{0.0, 0.0, 0.0};

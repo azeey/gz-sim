@@ -283,6 +283,50 @@ EM_JS(void, js_set_canvas_backing_size, (const char *selectorPtr, uint32_t w, ui
   if (el.height !== (h | 0)) el.height = h | 0;
 });
 
+bool IsGuiOnlyNodeSpec(const proto::NodeUpsert &_n)
+{
+  if (_n.visibility_flags == 0x1u)
+    return true;
+  if (_n.name.rfind("nav_goal_", 0) == 0)
+    return true;
+  for (const auto &kv : _n.properties)
+  {
+    if (kv.key == "gz:gui_overlay" &&
+        kv.type == proto::PropertyValueType::Bool && kv.bool_val)
+    {
+      return true;
+    }
+  }
+  return false;
+}
+
+EM_JS(int, js_resolve_static_asset_url, (const char *uriPtr, char *outBuf, int outCap), {
+  const raw = UTF8ToString(uriPtr);
+  const fn = (typeof globalThis !== 'undefined' &&
+              typeof globalThis.__gzResolveAssetUrl === 'function')
+      ? globalThis.__gzResolveAssetUrl
+      : null;
+  if (!fn || !raw) return 0;
+  let resolved = null;
+  try {
+    resolved = fn(raw);
+    if ((!resolved || typeof resolved !== 'string' || resolved.length === 0) &&
+        raw.includes('/assets/resolve') && raw.includes('uri=')) {
+      const q = raw.slice(raw.indexOf('?') + 1);
+      const params = new URLSearchParams(q);
+      const inner = params.get('uri');
+      if (inner) resolved = fn(inner);
+    }
+  } catch (_e) {
+    return 0;
+  }
+  if (typeof resolved !== 'string' || resolved.length === 0) return 0;
+  const len = lengthBytesUTF8(resolved);
+  if (len + 1 > outCap) return 0;
+  stringToUTF8(resolved, outBuf, outCap);
+  return len;
+});
+
 EM_JS(void, js_fetch_single_asset, (uint32_t reqId, const char *urlPtr), {
   const url = UTF8ToString(urlPtr);
   (async () => {
@@ -757,7 +801,7 @@ void FilamentWebApp::SetEnvMap(const std::string &_url)
   if (this->engine_ && this->engine_->HasHdrSource() &&
       this->engine_->LoadedHdrPath() == trimmed)
   {
-    this->engine_->SetSkyEnabled(true);
+    this->engine_->SetSkyEnabled(!this->sceneHasSkyConfig_ || this->sceneSkyEnabled_);
     return;
   }
   this->RequestFetchHdr(trimmed);
@@ -1027,6 +1071,8 @@ std::string FilamentWebApp::GetLiveStatsJson()
     lightCount += ns.lights.size();
     for (const auto &[nid, rec] : ns.nodes)
     {
+      if (rec.isGuiOverlay)
+        continue;
       if (rec.spec.is_visual)
         ++visualCount;
       if (rec.visual && !rec.visual->renderableEntities.empty())
@@ -1714,6 +1760,8 @@ proto::SceneMetaReply FilamentWebApp::BuildSceneMetaReply()
   rep.entries.reserve(world->nodes.size() + world->lights.size());
   for (const auto &[nodeId, rec] : world->nodes)
   {
+    if (rec.isGuiOverlay || rec.spec.visibility_flags == 0x1u)
+      continue;
     proto::SceneMetaEntry entry;
     entry.entity_id = rec.spec.entity_id;
     entry.visual_id = rec.spec.node_id;
@@ -1993,9 +2041,12 @@ std::vector<uint8_t> FilamentWebApp::HandleSensorBatch(
         rec->camView = this->engine_->CreateCameraView(false);
       if (rec->camView)
       {
+        const uint32_t sensorMask =
+            ((rec->spec.visibility_mask != 0u) ? rec->spec.visibility_mask : 0xFFFFFFFFu) &
+            ~0x1u;
         this->engine_->ConfigureCameraView(
             *rec->camView, bp.w, bp.h, bp.hfov, baseNear, baseFar,
-            rec->spec.is_orthographic, rec->spec.visibility_mask,
+            rec->spec.is_orthographic, sensorMask,
             bp.wantColor, bp.wantDepth, bp.wantFlat);
         this->engine_->SetCameraWorldPose(*rec->camView, bp.pose);
       }
@@ -2116,7 +2167,8 @@ std::vector<uint8_t> FilamentWebApp::HandleSensorBatch(
     const auto &s = bp.rec->spec;
     const float rMin = static_cast<float>((s.range_min > 0.0) ? s.range_min : 0.05);
     const float rMax = static_cast<float>((s.range_max > rMin) ? s.range_max : 100.0);
-    const uint32_t visMask = (s.visibility_mask != 0u) ? s.visibility_mask : 0xFFFFFFFFu;
+    const uint32_t visMask =
+        ((s.visibility_mask != 0u) ? s.visibility_mask : 0xFFFFFFFFu) & ~0x1u;
     if (s.has_ray_table && s.ray_table.ray_count > 0 &&
         s.ray_table.ray_dirs.size() >= static_cast<size_t>(s.ray_table.ray_count) * 3u)
     {
@@ -2716,13 +2768,33 @@ void FilamentWebApp::UpsertNode(
   if (!rec.visual)
     return;
 
+  bool guiOverlay = IsGuiOnlyNodeSpec(_n);
+  if (!guiOverlay && _n.parent_id != 0)
+  {
+    uint64_t cur = _n.parent_id;
+    int guard = 0;
+    while (cur != 0 && guard++ < 64)
+    {
+      const auto *parent = this->FindNodeInScope(_ns, cur);
+      if (!parent)
+        break;
+      if (parent->isGuiOverlay)
+      {
+        guiOverlay = true;
+        break;
+      }
+      cur = parent->spec.parent_id;
+    }
+  }
+  rec.isGuiOverlay = guiOverlay;
   rec.visual->visible = _n.visible;
   rec.visual->wireframe = _n.wireframe;
-  rec.visual->castShadows = _n.cast_shadows;
+  rec.visual->castShadows = guiOverlay ? false : _n.cast_shadows;
   rec.visual->depthCheckEnabled = _n.depth_check_enabled;
   rec.visual->transparency = std::clamp(_n.transparency, 0.0f, 1.0f);
   rec.visual->visibilityFlags =
-      (_n.visibility_flags != 0u) ? _n.visibility_flags : 0xFFFFFFFFu;
+      guiOverlay ? 0x1u
+                 : ((_n.visibility_flags != 0u) ? _n.visibility_flags : 0xFFFFFFFFu);
   rec.visual->label = _n.label;
   rec.visual->hasTemperature = _n.has_temperature;
   rec.visual->temperature = _n.has_temperature ? _n.temperature : 295.0f;
@@ -2796,7 +2868,7 @@ void FilamentWebApp::UpsertNode(
 
   this->engine_->ApplyVisualVisualState(
       *rec.visual, _n.visible, rec.visual->visibilityFlags, _n.wireframe,
-      _n.cast_shadows, _n.depth_check_enabled, rec.visual->transparency);
+      rec.visual->castShadows, _n.depth_check_enabled, rec.visual->transparency);
 
   const auto parentEnt = this->ResolveParentEntity(_ns, _n.parent_id);
   const gz::math::Vector3d effScale(
@@ -3006,7 +3078,11 @@ void FilamentWebApp::ApplyVisualFlags(
     if (!rec || !rec->visual)
       continue;
     if (_f.mask_bits & proto::kVisualFlagVisibilityMask)
+    {
       rec->spec.visibility_flags = _f.visibility_mask;
+      if (_f.visibility_mask == 0x1u)
+        rec->isGuiOverlay = true;
+    }
     if (_f.mask_bits & proto::kVisualFlagVisible)
       rec->spec.visible = _f.visible;
     if (_f.mask_bits & proto::kVisualFlagWireframe)
@@ -3017,10 +3093,14 @@ void FilamentWebApp::ApplyVisualFlags(
       rec->spec.transparency = std::clamp(_f.transparency_override, 0.0f, 1.0f);
     if (_f.mask_bits & proto::kVisualFlagCastShadows)
       rec->spec.cast_shadows = _f.cast_shadows;
+    const uint32_t effVisFlags =
+        rec->isGuiOverlay
+            ? 0x1u
+            : (rec->spec.visibility_flags ? rec->spec.visibility_flags : 0xFFFFFFFFu);
+    const bool effCastShadows = rec->isGuiOverlay ? false : rec->spec.cast_shadows;
     this->engine_->ApplyVisualVisualState(
-        *rec->visual, rec->spec.visible,
-        rec->spec.visibility_flags ? rec->spec.visibility_flags : 0xFFFFFFFFu,
-        rec->spec.wireframe, rec->spec.cast_shadows,
+        *rec->visual, rec->spec.visible, effVisFlags,
+        rec->spec.wireframe, effCastShadows,
         rec->spec.depth_check_enabled, rec->spec.transparency);
   }
 }
@@ -3089,6 +3169,12 @@ void FilamentWebApp::DestroyDynamicGeom(NamespaceState &_ns, uint64_t _geomId)
 std::string FilamentWebApp::BuildAssetResolveUrl(
     const std::string &_uri, bool _jsonMode) const
 {
+  char resolvedBuf[2048];
+  const int rlen =
+      js_resolve_static_asset_url(_uri.c_str(), resolvedBuf, sizeof(resolvedBuf));
+  if (rlen > 0)
+    return std::string(resolvedBuf, static_cast<size_t>(rlen));
+
   if (_uri.rfind("http://", 0) == 0 || _uri.rfind("https://", 0) == 0)
     return _uri;
   if (!_uri.empty() && _uri[0] == '/')
@@ -3290,7 +3376,7 @@ void FilamentWebApp::DrainCompletedFetches()
             rec.pendingMeshUri.clear();
             this->engine_->ApplyVisualVisualState(
                 *rec.visual, rec.spec.visible, rec.visual->visibilityFlags,
-                rec.spec.wireframe, rec.spec.cast_shadows,
+                rec.spec.wireframe, rec.visual->castShadows,
                 rec.spec.depth_check_enabled, rec.visual->transparency);
             const auto parentEnt = this->ResolveParentEntity(ns, rec.spec.parent_id);
             const gz::math::Vector3d effScale(
@@ -3325,7 +3411,7 @@ void FilamentWebApp::DrainCompletedFetches()
             rec.pendingMeshUri.clear();
             this->engine_->ApplyVisualVisualState(
                 *rec.visual, rec.spec.visible, rec.visual->visibilityFlags,
-                rec.spec.wireframe, rec.spec.cast_shadows,
+                rec.spec.wireframe, rec.visual->castShadows,
                 rec.spec.depth_check_enabled, rec.visual->transparency);
             const auto parentEnt = this->ResolveParentEntity(ns, rec.spec.parent_id);
             const gz::math::Vector3d effScale(
@@ -3514,6 +3600,11 @@ void FilamentWebApp::CollectAllActiveVisuals(
   {
     for (auto &[nid, rec] : ns.nodes)
     {
+      if (rec.isGuiOverlay ||
+          (rec.visual && rec.visual->visibilityFlags == 0x1u))
+      {
+        continue;
+      }
       if (rec.visual && rec.visual->inScene && !rec.visual->primSlots.empty())
         _out.push_back(rec.visual.get());
     }
@@ -3531,6 +3622,8 @@ void FilamentWebApp::EnsureTlasBuilt()
     for (auto &[nid, rec] : ns.nodes)
     {
       if (!rec.visual || !rec.visual->visible)
+        continue;
+      if (rec.isGuiOverlay || rec.visual->visibilityFlags == 0x1u)
         continue;
       if (rec.visual->blasList.empty())
         continue;

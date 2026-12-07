@@ -564,9 +564,13 @@ class FilamentSceneEngine
   filament::Skybox *hdrSkybox_ = nullptr;
   filament::Skybox *colorSkybox_ = nullptr;
 
-  // Dynamic visibility layer mapping (layers 0..6 for gz flags, layer 7 = sky)
+  // Dynamic visibility layer mapping:
+  //   bits 0..5 = general Gazebo visibility flag groups
+  //   bit 6     = kGuiOverlayLayer (exclusively GZ_VISIBILITY_GUI == 0x1u)
+  //   bit 7     = kSkyLayer (skybox only)
+  static constexpr uint8_t kGuiOverlayLayer = 0x40u;
   static constexpr uint8_t kSkyLayer = 0x80u;
-  std::array<uint32_t, 7> layerFlagValues_{};
+  std::array<uint32_t, 6> layerFlagValues_{};
   int xrayVisualCount_ = 0;
 };
 

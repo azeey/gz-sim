@@ -2618,7 +2618,12 @@ uint8_t FilamentSceneEngine::AllocVisualLayer(uint32_t _gzFlags)
 {
   if (_gzFlags == 0u)
     return 0u;
-  for (int i = 0; i < 7; ++i)
+  // Reserve kGuiOverlayLayer exclusively for GZ_VISIBILITY_GUI (0x1u) overlays
+  // so GUI-only items (selection wireframe, force arrow, nav_goal beacon, grid)
+  // can never collide with world visibility masks or leak into sensor views.
+  if (_gzFlags == 0x1u)
+    return kGuiOverlayLayer;
+  for (int i = 0; i < 6; ++i)
   {
     if (this->layerFlagValues_[i] == _gzFlags)
       return static_cast<uint8_t>(1u << i);
@@ -2628,8 +2633,8 @@ uint8_t FilamentSceneEngine::AllocVisualLayer(uint32_t _gzFlags)
       return static_cast<uint8_t>(1u << i);
     }
   }
-  this->layerFlagValues_[6] |= _gzFlags;
-  return static_cast<uint8_t>(1u << 6);
+  this->layerFlagValues_[5] |= _gzFlags;
+  return static_cast<uint8_t>(1u << 5);
 }
 
 uint8_t FilamentSceneEngine::MaskToColorLayers(uint32_t _gzMask) const
@@ -2640,11 +2645,13 @@ uint8_t FilamentSceneEngine::MaskToColorLayers(uint32_t _gzMask) const
 uint8_t FilamentSceneEngine::MaskToSensorLayers(uint32_t _gzMask) const
 {
   uint8_t layers = 0u;
-  for (int i = 0; i < 7; ++i)
+  for (int i = 0; i < 6; ++i)
   {
     if ((this->layerFlagValues_[i] & _gzMask) != 0u)
       layers |= static_cast<uint8_t>(1u << i);
   }
+  if ((_gzMask & 0x1u) != 0u)
+    layers |= kGuiOverlayLayer;
   return layers;
 }
 
@@ -5358,7 +5365,9 @@ void FilamentSceneEngine::RenderColorView(FilamentCameraView &_cv)
 
   _cv.view->setRenderTarget(_cv.colorTarget.target);
   _cv.view->setViewport({0, 0, _cv.width, _cv.height});
-  _cv.view->setVisibleLayers(0xff, this->MaskToColorLayers(_cv.visibilityMask));
+  const uint32_t effMask =
+      _cv.isViewport ? _cv.visibilityMask : (_cv.visibilityMask & ~0x1u);
+  _cv.view->setVisibleLayers(0xff, this->MaskToColorLayers(effMask));
 
   filament::Renderer::ClearOptions clear;
   clear.clearColor = {this->bgColor_[0], this->bgColor_[1],
@@ -5444,7 +5453,9 @@ void FilamentSceneEngine::RenderDepthView(
   _cv.view->setPostProcessingEnabled(false);
   _cv.view->setRenderTarget(_cv.depthTarget.target);
   _cv.view->setViewport({0, 0, _cv.width, _cv.height});
-  _cv.view->setVisibleLayers(0xff, this->MaskToSensorLayers(_cv.visibilityMask));
+  const uint32_t effMask =
+      _cv.isViewport ? _cv.visibilityMask : (_cv.visibilityMask & ~0x1u);
+  _cv.view->setVisibleLayers(0xff, this->MaskToSensorLayers(effMask));
 
   filament::Renderer::ClearOptions clear;
   if (this->packedFloatTargets_)
@@ -5530,7 +5541,9 @@ void FilamentSceneEngine::RenderFlatPassView(
   _cv.view->setPostProcessingEnabled(false);
   _cv.view->setRenderTarget(_cv.flatTarget.target);
   _cv.view->setViewport({0, 0, _cv.width, _cv.height});
-  _cv.view->setVisibleLayers(0xff, this->MaskToSensorLayers(_cv.visibilityMask));
+  const uint32_t effMask =
+      _cv.isViewport ? _cv.visibilityMask : (_cv.visibilityMask & ~0x1u);
+  _cv.view->setVisibleLayers(0xff, this->MaskToSensorLayers(effMask));
 
   filament::Renderer::ClearOptions clear;
   clear.clearColor = {_clearColor.x, _clearColor.y, _clearColor.z, _clearColor.w};
