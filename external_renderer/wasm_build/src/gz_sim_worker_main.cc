@@ -85,6 +85,18 @@ void gz_wasm_set_paused(int _paused)
 }
 
 EMSCRIPTEN_KEEPALIVE
+int gz_wasm_is_paused()
+{
+  return (gEngine && gEngine->IsPaused()) ? 1 : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE
+void gz_wasm_set_sensors_enabled(int _enabled)
+{
+  EnsureEngine().SetSensorsEnabled(_enabled != 0);
+}
+
+EMSCRIPTEN_KEEPALIVE
 void gz_wasm_reset()
 {
   if (!gEngine)

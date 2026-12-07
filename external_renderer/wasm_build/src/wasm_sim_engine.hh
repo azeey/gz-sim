@@ -217,6 +217,10 @@ class WasmSimEngine
   public: void SetPaused(bool _paused);
   public: bool IsPaused() const { return this->paused; }
 
+  /// \brief Enable/disable GPU/CPU sensor rendering RPCs over sab_control.
+  public: void SetSensorsEnabled(bool _enabled);
+  public: bool AreSensorsEnabled() const { return this->sensorsEnabled; }
+
   /// \brief Apply a wrench directly (also called via `/world/<w>/wrench`).
   public: bool ApplyEntityWrench(
       uint64_t _entityId,
@@ -330,6 +334,7 @@ class WasmSimEngine
   private: std::string assetBaseUrl;
   private: double stepSize = 0.002;
   private: bool paused = false;
+  private: bool sensorsEnabled = true;
   private: uint32_t pendingForceSteps = 0;
   private: uint32_t sensorTimeoutMs = 250;
   private: double sensorBackoffUntilRealTime = 0.0;

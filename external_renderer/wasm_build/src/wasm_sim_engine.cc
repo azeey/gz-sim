@@ -2062,6 +2062,27 @@ void WasmSimEngine::SetPaused(bool _paused)
 {
   this->paused = _paused;
   this->stats.paused = _paused;
+  if (_paused)
+  {
+    this->stats.realTimeFactor = 0.0;
+    this->rtfWindowSim = 0.0;
+    this->rtfWindowReal = 0.0;
+  }
+  this->PublishStats();
+}
+
+//////////////////////////////////////////////////
+void WasmSimEngine::SetSensorsEnabled(bool _enabled)
+{
+  if (this->sensorsEnabled == _enabled)
+    return;
+  this->sensorsEnabled = _enabled;
+  if (_enabled)
+  {
+    this->sensorBackoffUntilRealTime = 0.0;
+    for (auto &s : this->sensors)
+      s.lastTriggerSimTime = -1e9;
+  }
   this->PublishStats();
 }
 
@@ -2738,8 +2759,10 @@ void WasmSimEngine::Step(uint32_t _numSteps, double _realDtSec, bool _forceStep)
     this->EmitTransformDelta(false);
   }
 
-  // Trigger due GPU sensors over sab_control -> Bevy/Filament -> sab_sensor_pool
-  if (!this->sensors.empty() && this->sabConnected)
+  // Trigger due GPU/CPU sensors over sab_control -> Bevy/Filament -> sab_sensor_pool
+  // ONLY when sensorsEnabled is true AND simulation is actively advancing (0% sensor cost when OFF or paused)
+  if (this->sensorsEnabled && !this->sensors.empty() && this->sabConnected &&
+      (!this->paused || stepsToRun > 0))
   {
     this->TriggerDueSensors();
   }
@@ -2752,18 +2775,20 @@ void WasmSimEngine::Step(uint32_t _numSteps, double _realDtSec, bool _forceStep)
     this->rtfWindowReal = 0.0;
   }
 
-  // Publish stats & dynamic poses (~15 Hz)
+  // Publish stats calmly (~6.7 Hz playing, ~2 Hz paused) and dynamic poses (~6.7 Hz playing)
+  const double statsInterval = this->paused ? 0.50 : 0.15;
   if (this->lastStatsRealTime < 0.0 ||
-      this->stats.realTime - this->lastStatsRealTime >= 0.066 ||
+      this->stats.realTime - this->lastStatsRealTime >= statsInterval ||
       _forceStep)
   {
     this->lastStatsRealTime = this->stats.realTime;
     this->PublishStats();
   }
 
-  if (this->lastPosePubRealTime < 0.0 ||
-      this->stats.realTime - this->lastPosePubRealTime >= 0.1 ||
-      _forceStep)
+  if ((!this->paused || _forceStep) &&
+      (this->lastPosePubRealTime < 0.0 ||
+       this->stats.realTime - this->lastPosePubRealTime >= 0.15 ||
+       _forceStep))
   {
     this->lastPosePubRealTime = this->stats.realTime;
     this->PublishDynamicPoses();
@@ -2794,7 +2819,8 @@ void WasmSimEngine::EmitTransformDelta(bool _forceAll)
         pose.Rot().X() * lk.lastBroadcastPose.Rot().X() +
         pose.Rot().Y() * lk.lastBroadcastPose.Rot().Y() +
         pose.Rot().Z() * lk.lastBroadcastPose.Rot().Z());
-    if (!_forceAll && dp < 1e-10 && dq > 0.9999995)
+    // 0.1 mm / ~0.08 deg deadband suppresses sleeping contact micro-jitter deltas
+    if (!_forceAll && dp < 1e-8 && dq > 0.999999)
       continue;
 
     lk.lastBroadcastPose = pose;
@@ -3140,6 +3166,7 @@ std::string WasmSimEngine::GetStatsJson() const
       << ",\"real_time\":" << this->stats.realTime
       << ",\"iterations\":" << this->stats.iterations
       << ",\"paused\":" << (this->stats.paused ? "true" : "false")
+      << ",\"sensors_enabled\":" << (this->sensorsEnabled ? "true" : "false")
       << ",\"real_time_factor\":" << this->stats.realTimeFactor
       << ",\"step_size\":" << std::setprecision(6) << this->stats.stepSize
       << ",\"delta_batches_sent\":" << this->stats.deltaBatchesSent
@@ -3229,6 +3256,12 @@ void WasmSimEngine::HandlePortMessageJson(const std::string &_json)
     std::string topic, dataRaw;
     if (JsonGetString(_json, "topic", topic) && JsonExtractRaw(_json, "data", dataRaw))
       this->transportNode.OnPortPublish(topic, dataRaw);
+  }
+  else if (type == "set_sensors_enabled")
+  {
+    bool enabled = true;
+    if (JsonGetBool(_json, "enabled", enabled))
+      this->SetSensorsEnabled(enabled);
   }
   else if (type == "req")
   {

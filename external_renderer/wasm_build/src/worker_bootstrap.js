@@ -133,9 +133,12 @@
     }
   }
 
-  function scheduleTick() {
+  function scheduleTick(delayOverrideMs) {
     stopLoop();
-    loopTimer = setTimeout(runTick, 8);
+    var delayMs = typeof delayOverrideMs === 'number'
+      ? delayOverrideMs
+      : (wasmModule && typeof wasmModule._gz_wasm_is_paused === 'function' && wasmModule._gz_wasm_is_paused() ? 120 : 16);
+    loopTimer = setTimeout(runTick, delayMs);
   }
 
   function runTick() {
@@ -143,8 +146,17 @@
     if (!wasmModule) return;
 
     var now = performance.now();
+    var isPaused = typeof wasmModule._gz_wasm_is_paused === 'function' && wasmModule._gz_wasm_is_paused() !== 0;
     var realDt = lastTickMs > 0 ? Math.min(0.05, Math.max(0.001, (now - lastTickMs) / 1000)) : 0.016;
     lastTickMs = now;
+
+    if (isPaused) {
+      simAccumulator = 0;
+      // Still process any pending single-step / stats heartbeat cleanly at ~8 Hz idle (~0% CPU)
+      wasmModule._gz_wasm_step(0, realDt, 0);
+      scheduleTick();
+      return;
+    }
 
     var stepSize = wasmModule._gz_wasm_get_step_size();
     if (!(stepSize > 0.00001 && stepSize <= 0.1)) stepSize = 0.002;
@@ -222,6 +234,10 @@
         }
       }
 
+      if (typeof msg.sensorsEnabled === 'boolean' && typeof mod._gz_wasm_set_sensors_enabled === 'function') {
+        mod._gz_wasm_set_sensors_enabled(msg.sensorsEnabled ? 1 : 0);
+      }
+
       var ok = mod.ccall(
         'gz_wasm_load_sdf',
         'number',
@@ -259,6 +275,10 @@
       ['string'],
       [JSON.stringify(msg)]
     );
+    // Wake immediately if sleeping on paused timer so play/step/reset/sensors have 0ms latency
+    if (loopTimer !== null && (msg.type === 'req' || msg.type === 'set_sensors_enabled' || msg.type === 'pub')) {
+      scheduleTick(0);
+    }
   }
 
   self.onmessage = function (ev) {

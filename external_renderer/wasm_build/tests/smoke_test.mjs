@@ -1031,6 +1031,17 @@ async function main() {
     assert.equal(lidarRing.totalPinCount(), 0, "Leaked pin count on Lidar ring after warehouse");
     assert.equal(portEvents.errors.length, 0, `Worker errors during warehouse: ${JSON.stringify(portEvents.errors)}`);
 
+    // Verify set_sensors_enabled: false drops SensorBatchTrigger RPCs to 0, and true resumes cleanly
+    channel.port1.postMessage({ type: "set_sensors_enabled", enabled: false });
+    const trigBeforeOff = rendererStats.sensorTriggers;
+    const offRes = await stepWorker(100, 0.4); // 0.4s sim time (would fire >=3 triggers if enabled)
+    assert.equal(offRes.stats.sensors_enabled, false, "Expected stats.sensors_enabled === false");
+    assert.equal(rendererStats.sensorTriggers, trigBeforeOff, "Expected 0 SensorBatchTrigger RPCs when sensors disabled");
+    channel.port1.postMessage({ type: "set_sensors_enabled", enabled: true });
+    const onRes = await stepWorker(50, 0.2);
+    assert.equal(onRes.stats.sensors_enabled, true, "Expected stats.sensors_enabled === true after re-enable");
+    assert.ok(rendererStats.sensorTriggers > trigBeforeOff, "Expected SensorBatchTrigger RPCs to resume immediately on re-enable");
+
     console.log(
       `[TEST 5] warehouse_intralogistics.sdf verified: 10 lights, all GLB/STL/PNG URIs, ` +
       `compute RTF=${(whRtf * 100).toFixed(0)}%, cube_dx=+${cubeDx.toFixed(3)}m, ` +
