@@ -3297,19 +3297,42 @@ void FilamentSceneEngine::DestroyVisual(std::unique_ptr<FilamentVisualHandle> &_
       this->scene_->removeEntities(
           _vis->renderableEntities.data(), _vis->renderableEntities.size());
     }
-    // Restore original gltfio material instances before recycling
+    // Pass 1: Restore original gltfio material instances on EVERY primitive
+    // before destroying any shared custom override MaterialInstance (Filament
+    // panics if a MaterialInstance is destroyed while still bound to a sibling
+    // primitive on the same gltfInstance).
+    std::vector<filament::MaterialInstance *> overridesToDestroy;
     for (auto &slot : _vis->primSlots)
     {
-      if (slot.originalMat && rm.hasComponent(slot.entity))
+      if (rm.hasComponent(slot.entity))
       {
-        rm.setMaterialInstanceAt(
-            rm.getInstance(slot.entity), slot.primitiveIndex, slot.originalMat);
+        if (slot.originalMat)
+        {
+          rm.setMaterialInstanceAt(
+              rm.getInstance(slot.entity), slot.primitiveIndex, slot.originalMat);
+        }
+        else if (slot.overrideMat)
+        {
+          rm.clearMaterialInstanceAt(
+              rm.getInstance(slot.entity), slot.primitiveIndex);
+        }
       }
+      slot.currentMat = slot.originalMat;
       if (slot.ownsOverrideMat && slot.overrideMat)
-        this->engine_->destroy(slot.overrideMat);
+      {
+        if (std::find(overridesToDestroy.begin(), overridesToDestroy.end(),
+                      slot.overrideMat) == overridesToDestroy.end())
+        {
+          overridesToDestroy.push_back(slot.overrideMat);
+        }
+      }
       slot.overrideMat = nullptr;
       slot.ownsOverrideMat = false;
     }
+    // Pass 2: Safe to destroy owned override MaterialInstances now that all
+    // primitives have been rebound.
+    for (auto *mi : overridesToDestroy)
+      this->engine_->destroy(mi);
     const ::utils::Entity instRoot = _vis->gltfInstance->getRoot();
     if (tm.hasComponent(instRoot))
       tm.setParent(tm.getInstance(instRoot), {});

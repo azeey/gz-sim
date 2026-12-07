@@ -665,6 +665,7 @@ bool WasmSimEngine::LoadSdfString(
   this->models.clear();
   this->links.clear();
   this->sensors.clear();
+  this->sensorPoolCache.Clear();
   this->loadWarnings.clear();
   this->cameraPoseOpt.reset();
   this->entityIdToLinkIdx.clear();

@@ -3162,6 +3162,7 @@ void FilamentWebApp::ClearNamespace(const std::string &_nsPrefix)
     this->SetTransformGizmo(0u, false, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0u);
     this->sceneHasSkyConfig_ = false;
     this->sceneSkyEnabled_ = true;
+    this->failedKeys_.clear();
   }
   this->tlasDirty_ = true;
   this->MarkViewportDirty(3);

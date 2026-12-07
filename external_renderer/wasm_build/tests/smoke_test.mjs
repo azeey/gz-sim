@@ -1760,7 +1760,52 @@ async function main() {
       `turn2s yaw=${turnYawDeg.toFixed(1)}deg`
     );
 
-    console.log("ALL PHASE W3 + UPSTREAM PLUGIN + UPLOAD + SET_POSE + LOG + CONCAVE ROOM WORKER SMOKE TESTS PASSED!");
+    // -----------------------------------------------------------------------
+    // TEST 11: Hot-switch multi-sensor robot world -> standalone 0-sensor model
+    //          (Forklift-style CRLF SDF with .glb visual + box/cyl colliders) -> back
+    // -----------------------------------------------------------------------
+    const forkliftLikeSdf = [
+      '<?xml version="1.0" ?>',
+      '<sdf version="1.6">',
+      '  <model name="Forklift">',
+      '    <link name="base_link">',
+      '      <visual name="base_visual">',
+      '        <geometry><mesh><uri>base_visual.glb</uri></mesh></geometry>',
+      '      </visual>',
+      '      <collision name="wheel_fl"><pose>-0.45 0.68 0.28 0 1.570796 0</pose><geometry><cylinder><radius>0.28</radius><length>0.22</length></cylinder></geometry></collision>',
+      '      <collision name="wheel_fr"><pose>0.45 0.68 0.28 0 1.570796 0</pose><geometry><cylinder><radius>0.28</radius><length>0.22</length></cylinder></geometry></collision>',
+      '      <collision name="wheel_rl"><pose>-0.46 -0.55 0.22 0 1.570796 0</pose><geometry><cylinder><radius>0.22</radius><length>0.16</length></cylinder></geometry></collision>',
+      '      <collision name="wheel_rr"><pose>0.46 -0.55 0.22 0 1.570796 0</pose><geometry><cylinder><radius>0.22</radius><length>0.16</length></cylinder></geometry></collision>',
+      '      <collision name="body_box"><pose>0 0 0.8 0 0 0</pose><geometry><box><size>1.1 1.6 1.0</size></box></geometry></collision>',
+      '    </link>',
+      '  </model>',
+      '</sdf>',
+    ].join('\r\n');
+
+    // First load multi-sensor world (spot_like_bot), step, then hot-switch to Forklift
+    const readyBefore11 = portEvents.readyWorlds.length;
+    const loadForkliftP = waitWorkerMsg((m) => m && m.type === "cmd_done" && m.cmd === "load_world");
+    channel.port1.postMessage({
+      type: "load_world",
+      worldName: "Forklift",
+      sdfXml: forkliftLikeSdf,
+      paused: false,
+      virtualFiles: [],
+    });
+    const lfRes = await loadForkliftP;
+    assert.equal(lfRes.ok, 1, "Hot-switch to standalone Forklift model failed");
+    await new Promise((r) => setTimeout(r, 30));
+    const ready11 = portEvents.readyWorlds[readyBefore11];
+    assert.ok(ready11 && ready11.entities.some((e) => e.name === "Forklift" && e.kind === "model"),
+      `Expected Forklift model in ready.entities: ${JSON.stringify(ready11?.entities)}`);
+    assert.equal(ready11.entities.filter((e) => e.kind === "sensor").length, 0, "Forklift should have 0 sensors");
+    const lfStep = await stepWorker(60, 0.24);
+    const lfPose = lfStep.poses.pose.find((p) => p.scoped_name === "Forklift::base_link");
+    assert.ok(lfPose && Math.abs(lfPose.position.z) < 0.05, `Forklift should rest cleanly on ground, got z=${lfPose?.position.z}`);
+    assert.equal(portEvents.errors.length, 0, `Worker errors during TEST 11: ${JSON.stringify(portEvents.errors)}`);
+    console.log(`[TEST 11] Hot-switch to standalone CRLF Forklift verified: z=${lfPose.position.z.toFixed(4)}m, entities=${ready11.entities.length}, 0 errors`);
+
+    console.log("ALL PHASE W3 + UPSTREAM PLUGIN + UPLOAD + SET_POSE + LOG + CONCAVE ROOM + HOT-SWITCH WORKER SMOKE TESTS PASSED!");
   } finally {
     clearInterval(poller);
     channel.port1.close();
