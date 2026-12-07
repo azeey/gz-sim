@@ -273,7 +273,8 @@ class WasmSimEngine
   public: SimStatsSnapshot Stats() const { return this->stats; }
 
   private: void PerformHandshake(uint64_t _timeoutMs);
-  private: void EmitInitialSceneDelta(const std::string &_sceneJson);
+  private: void EmitInitialSceneDelta(
+      const std::string &_sceneJson, const std::string &_entitiesJson);
   private: void EmitTransformDelta(bool _forceAll = false);
   private: void TriggerDueSensors();
   private: void PublishStats();

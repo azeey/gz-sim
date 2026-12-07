@@ -74,6 +74,10 @@ constexpr uint32_t kPfFloat32R = 8u;
 constexpr uint32_t kPfFloat32Rgb = 10u;
 constexpr uint32_t kPfR8G8B8A8 = 12u;
 
+// Gazebo visibility bitmasks (GZ_VISIBILITY_GUI = 0x1, GUI-only overlays excluded from sensors)
+constexpr uint32_t kVisibilityGui = 0x00000001u;
+constexpr uint32_t kSensorVisibilityMask = 0xFFFFFFFEu;  // ~GZ_VISIBILITY_GUI
+
 // Reserved visual-only Wire v2 IDs for the glowing Nav Goal beacon
 constexpr uint64_t kNavBeaconRootNodeId = 900001ull;
 constexpr uint64_t kNavBeaconOuterDiscNodeId = 900002ull;
@@ -707,24 +711,47 @@ bool WasmSimEngine::LoadSdfString(
   this->ecm.CreateEntityWithId(worldEntityId);
   this->ecm.CreateComponent(worldEntityId, gz::sim::components::Name(this->worldName));
 
+  // Structured hierarchical entity tree JSON for gzweb Entity Tree
+  // (excludes GUI-only overlay nodes such as nav_goal_*)
+  std::ostringstream entitiesJson;
+  entitiesJson << "[{\"id\":" << worldEntityId
+               << ",\"name\":\"" << gz::transport::wasm::MessagePortNode::EscapeJson(this->worldName)
+               << "\",\"parent_id\":0,\"kind\":\"world\"}";
+
   // Lights from SDF world
   for (size_t li = 0; li < sdfWorld->LightCount(); ++li)
   {
     const sdf::Light *light = sdfWorld->LightByIndex(li);
     if (!light)
       continue;
+    const uint64_t lightEntityId = nextEntityId++;
     remote::LightUpsert lu;
     lu.light_id = nextLightId++;
     lu.parent_id = 0;
     lu.name = light->Name();
     const auto lightPose = ResolvePose(light->SemanticPose());
     lu.local_pose = ToWirePose(lightPose);
+    const char *lightTypeStr = "point";
     switch (light->Type())
     {
-      case sdf::LightType::DIRECTIONAL: lu.kind = remote::LightKind::Directional; break;
-      case sdf::LightType::SPOT: lu.kind = remote::LightKind::Spot; break;
-      default: lu.kind = remote::LightKind::Point; break;
+      case sdf::LightType::DIRECTIONAL:
+        lu.kind = remote::LightKind::Directional;
+        lightTypeStr = "directional";
+        break;
+      case sdf::LightType::SPOT:
+        lu.kind = remote::LightKind::Spot;
+        lightTypeStr = "spot";
+        break;
+      default:
+        lu.kind = remote::LightKind::Point;
+        lightTypeStr = "point";
+        break;
     }
+    entitiesJson << ",{\"id\":" << lightEntityId
+                 << ",\"name\":\"" << gz::transport::wasm::MessagePortNode::EscapeJson(light->Name())
+                 << "\",\"parent_id\":" << worldEntityId
+                 << ",\"kind\":\"light\",\"light_type\":\"" << lightTypeStr
+                 << "\",\"light_id\":" << lu.light_id << "}";
     gz::math::Vector3d dir = light->Direction();
     if (dir.Length() > 1e-6)
       dir.Normalize();
@@ -793,6 +820,12 @@ bool WasmSimEngine::LoadSdfString(
               << "\",\"is_static\":" << (sdfModel->Static() ? "true" : "false")
               << ",\"link\":[";
     bool firstLinkJson = true;
+
+    entitiesJson << ",{\"id\":" << modelEntityId
+                 << ",\"name\":\"" << gz::transport::wasm::MessagePortNode::EscapeJson(sdfModel->Name())
+                 << "\",\"parent_id\":" << worldEntityId
+                 << ",\"kind\":\"model\",\"is_static\":"
+                 << (sdfModel->Static() ? "true" : "false") << "}";
 
     for (size_t lki = 0; lki < sdfModel->LinkCount(); ++lki)
     {
@@ -872,6 +905,14 @@ bool WasmSimEngine::LoadSdfString(
                 << ",\"name\":\"" << gz::transport::wasm::MessagePortNode::EscapeJson(sdfLink->Name())
                 << "\"}";
 
+      entitiesJson << ",{\"id\":" << linkEntityId
+                   << ",\"name\":\"" << gz::transport::wasm::MessagePortNode::EscapeJson(sdfLink->Name())
+                   << "\",\"parent_id\":" << modelEntityId
+                   << ",\"kind\":\"link\",\"model_id\":" << modelEntityId
+                   << ",\"visual_id\":" << linkNodeId
+                   << ",\"scoped_name\":\"" << gz::transport::wasm::MessagePortNode::EscapeJson(lrecRef.scopedName)
+                   << "\"}";
+
       // Create link parent node in GZR2 (direct child of root so TransformUpdate is pure world pose)
       remote::NodeUpsert linkNode;
       linkNode.node_id = linkNodeId;
@@ -899,6 +940,14 @@ bool WasmSimEngine::LoadSdfString(
         this->entityIdToLinkIdx[visNodeId] = linkIdx;
         const std::string visScopedName = linkScopedName + "::" + sdfVis->Name();
         this->nameToLinkIdx[visScopedName] = linkIdx;
+
+        entitiesJson << ",{\"id\":" << visEntityId
+                     << ",\"name\":\"" << gz::transport::wasm::MessagePortNode::EscapeJson(sdfVis->Name())
+                     << "\",\"parent_id\":" << linkEntityId
+                     << ",\"kind\":\"visual\",\"model_id\":" << modelEntityId
+                     << ",\"visual_id\":" << visNodeId
+                     << ",\"scoped_name\":\"" << gz::transport::wasm::MessagePortNode::EscapeJson(visScopedName)
+                     << "\"}";
 
         // Material
         uint64_t matId = 0;
@@ -1101,6 +1150,7 @@ bool WasmSimEngine::LoadSdfString(
         su.parent_id = linkNodeId;
         su.name = linkScopedName + "::" + sdfSens->Name();
         su.is_viewport = false;
+        su.visibility_mask = kSensorVisibilityMask;  // Exclude GUI-only overlays (GZ_VISIBILITY_GUI)
         su.local_pose = ToWirePose(srec.localPose);
 
         if (stype == sdf::SensorType::CAMERA ||
@@ -1194,6 +1244,21 @@ bool WasmSimEngine::LoadSdfString(
           su.output_mask = srec.outputMask;
           su.pixel_format = srec.pixelFormat;
         }
+
+        const uint64_t sensorEntityId = nextEntityId++;
+        const char *sensorTypeStr = "camera";
+        if (stype == sdf::SensorType::DEPTH_CAMERA) sensorTypeStr = "depth_camera";
+        else if (stype == sdf::SensorType::RGBD_CAMERA) sensorTypeStr = "rgbd_camera";
+        else if (stype == sdf::SensorType::GPU_LIDAR) sensorTypeStr = "gpu_lidar";
+        entitiesJson << ",{\"id\":" << sensorEntityId
+                     << ",\"name\":\"" << gz::transport::wasm::MessagePortNode::EscapeJson(sdfSens->Name())
+                     << "\",\"parent_id\":" << linkEntityId
+                     << ",\"kind\":\"sensor\",\"model_id\":" << modelEntityId
+                     << ",\"sensor_id\":" << srec.sensorId
+                     << ",\"sensor_type\":\"" << sensorTypeStr
+                     << "\",\"topic\":\"" << gz::transport::wasm::MessagePortNode::EscapeJson(srec.baseTopic)
+                     << "\",\"scoped_name\":\"" << gz::transport::wasm::MessagePortNode::EscapeJson(su.name)
+                     << "\"}";
 
         batch.sensors.push_back(std::move(su));
         this->sensors.push_back(std::move(srec));
@@ -1450,7 +1515,9 @@ bool WasmSimEngine::LoadSdfString(
 
     this->models.push_back(std::move(mrec));
   }
-  sceneJson << "]}";
+  entitiesJson << "]";
+  const std::string entitiesJsonStr = entitiesJson.str();
+  sceneJson << "],\"entities\":" << entitiesJsonStr << "}";
 
   // Seed initial robot poses into DriveToPoseController immediately
   this->PublishNavRobotPoses();
@@ -1461,7 +1528,7 @@ bool WasmSimEngine::LoadSdfString(
   this->RegisterTopicsAndServices();
 
   // Publish initial GZR2 SceneDeltaBatch over sab_control + announce ready on MessagePort
-  this->EmitInitialSceneDelta(sceneJson.str());
+  this->EmitInitialSceneDelta(sceneJson.str(), entitiesJsonStr);
   this->PublishStats();
   this->PublishDynamicPoses();
   return true;
@@ -1707,7 +1774,8 @@ std::string WasmSimEngine::GetPluginsJson() const
 }
 
 //////////////////////////////////////////////////
-void WasmSimEngine::EmitInitialSceneDelta(const std::string &_sceneJson)
+void WasmSimEngine::EmitInitialSceneDelta(
+    const std::string &_sceneJson, const std::string &_entitiesJson)
 {
   if (this->sabConnected && this->deltaPub)
   {
@@ -1715,8 +1783,13 @@ void WasmSimEngine::EmitInitialSceneDelta(const std::string &_sceneJson)
     if (this->deltaPub->Publish(payload))
       ++this->stats.deltaBatchesSent;
   }
-  this->transportNode.PostReady(this->worldName, this->GetPluginsJson());
+  this->transportNode.PostReady(this->worldName, this->GetPluginsJson(), _entitiesJson);
   this->transportNode.PostSceneInfo(this->worldName, _sceneJson);
+  this->transportNode.PublishJson(
+      "/world/" + this->worldName + "/scene/info",
+      "gz.msgs.Scene",
+      _sceneJson,
+      true);
 }
 
 //////////////////////////////////////////////////
@@ -1867,6 +1940,9 @@ void WasmSimEngine::UpdateNavGoalBeacon(bool _visible, bool _reached)
     rootNode.is_visual = false;
     rootNode.local_pose = ToWirePose(rootPose);
     rootNode.geom_kind = remote::GeometryKind::None;
+    rootNode.visibility_flags = kVisibilityGui;
+    rootNode.cast_shadows = false;
+    rootNode.properties.push_back(remote::PropertyKV::Bool("gz:gui_overlay", true));
     batch.nodes.push_back(std::move(rootNode));
 
     remote::NodeUpsert outerDisc;
@@ -1880,8 +1956,10 @@ void WasmSimEngine::UpdateNavGoalBeacon(bool _visible, bool _reached)
     outerDisc.geom_params[0] = 0.76f;  // diameter (radius 0.38m)
     outerDisc.geom_params[1] = 0.014f;
     outerDisc.material_id = outerMatId;
+    outerDisc.visibility_flags = kVisibilityGui;
     outerDisc.cast_shadows = false;
     outerDisc.transparency = 0.24f;
+    outerDisc.properties.push_back(remote::PropertyKV::Bool("gz:gui_overlay", true));
     batch.nodes.push_back(std::move(outerDisc));
 
     remote::NodeUpsert innerDisc;
@@ -1895,7 +1973,9 @@ void WasmSimEngine::UpdateNavGoalBeacon(bool _visible, bool _reached)
     innerDisc.geom_params[0] = 0.30f;  // diameter (radius 0.15m)
     innerDisc.geom_params[1] = 0.022f;
     innerDisc.material_id = coreMatId;
+    innerDisc.visibility_flags = kVisibilityGui;
     innerDisc.cast_shadows = false;
+    innerDisc.properties.push_back(remote::PropertyKV::Bool("gz:gui_overlay", true));
     batch.nodes.push_back(std::move(innerDisc));
 
     remote::NodeUpsert stem;
@@ -1909,7 +1989,9 @@ void WasmSimEngine::UpdateNavGoalBeacon(bool _visible, bool _reached)
     stem.geom_params[0] = 0.044f;
     stem.geom_params[1] = 0.32f;
     stem.material_id = outerMatId;
+    stem.visibility_flags = kVisibilityGui;
     stem.cast_shadows = false;
+    stem.properties.push_back(remote::PropertyKV::Bool("gz:gui_overlay", true));
     batch.nodes.push_back(std::move(stem));
 
     remote::NodeUpsert orb;
@@ -1922,7 +2004,9 @@ void WasmSimEngine::UpdateNavGoalBeacon(bool _visible, bool _reached)
     orb.geom_kind = remote::GeometryKind::Sphere;
     orb.geom_params[0] = 0.16f;  // diameter (radius 0.08m)
     orb.material_id = coreMatId;
+    orb.visibility_flags = kVisibilityGui;
     orb.cast_shadows = false;
+    orb.properties.push_back(remote::PropertyKV::Bool("gz:gui_overlay", true));
     batch.nodes.push_back(std::move(orb));
 
     this->navBeacon.spawned = true;

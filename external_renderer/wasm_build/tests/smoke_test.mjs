@@ -429,6 +429,8 @@ async function main() {
     sawDamagedHelmetUri: false,
     sawNavBeaconCyan: false,
     sawNavBeaconGreen: false,
+    sawNavBeaconGuiOverlayTag: false,
+    sawSensorVisibilityMask: false,
     warehouseUrisSeen: new Set(),
     warehouseLightsSeen: new Set(),
   };
@@ -453,6 +455,13 @@ async function main() {
         }
         if (ascii.includes("nav_goal_green_outer")) {
           rendererStats.sawNavBeaconGreen = true;
+        }
+        if (ascii.includes("gz:gui_overlay")) {
+          rendererStats.sawNavBeaconGuiOverlayTag = true;
+        }
+        // Check for ~GZ_VISIBILITY_GUI (0xFFFFFFFE LE: fe ff ff ff) on SensorUpsert batches
+        if (ascii.includes("rgbd_camera") && Buffer.from(rec.payload).includes(Buffer.from([0xfe, 0xff, 0xff, 0xff]))) {
+          rendererStats.sawSensorVisibilityMask = true;
         }
         for (const u of [
           "model://warehouse/simple_warehouse.glb",
@@ -1023,6 +1032,27 @@ async function main() {
     // -----------------------------------------------------------------------
     const readyWh = portEvents.readyWorlds.find((r) => r.world === "warehouse_intralogistics");
     assert.ok(readyWh && Array.isArray(readyWh.plugins), "ready(warehouse_intralogistics) must include plugins array");
+    assert.ok(Array.isArray(readyWh.entities) && readyWh.entities.length > 20, "ready(warehouse_intralogistics) must include hierarchical entities array");
+    const whSceneInfo = portEvents.sceneInfos.find((s) => s.world === "warehouse_intralogistics");
+    assert.ok(whSceneInfo && Array.isArray(whSceneInfo.scene.entities), "scene_info(warehouse_intralogistics) must include hierarchical entities array");
+    assert.equal(whSceneInfo.scene.entities.length, readyWh.entities.length, "ready.entities and scene_info.scene.entities must match");
+    const entById = new Map();
+    for (const ent of readyWh.entities) {
+      assert.ok(!entById.has(ent.id), `Duplicate entity id ${ent.id} in hierarchical tree`);
+      assert.ok(!String(ent.name).startsWith("nav_goal_"), `GUI overlay ${ent.name} must NOT appear in entity tree`);
+      entById.set(ent.id, ent);
+    }
+    for (const ent of readyWh.entities) {
+      if (ent.kind === "world") assert.equal(ent.parent_id, 0);
+      else assert.ok(entById.has(ent.parent_id), `Orphan entity ${ent.name} parent_id=${ent.parent_id}`);
+    }
+    assert.equal(readyWh.entities.filter((e) => e.kind === "light").length, 10, "Expected 10 lights in warehouse tree");
+    assert.ok(readyWh.entities.filter((e) => e.kind === "model").length >= 12, "Expected >=12 models in warehouse tree");
+    assert.ok(readyWh.entities.filter((e) => e.kind === "visual" && e.visual_id > 0).length >= 20, "Expected >=20 visuals with visual_id in warehouse tree");
+    const whSensors = readyWh.entities.filter((e) => e.kind === "sensor");
+    assert.equal(whSensors.length, 2, `Expected 2 sensors in warehouse tree, got ${whSensors.length}`);
+    assert.ok(rendererStats.sawSensorVisibilityMask, "Expected SensorUpsert visibility_mask=0xFFFFFFFE (~GZ_VISIBILITY_GUI)");
+
     const plugNames = readyWh.plugins.map((p) => p.name);
     assert.ok(plugNames.includes("gz::sim::systems::DiffDrive"), `Missing DiffDrive in ready.plugins: ${JSON.stringify(plugNames)}`);
     assert.ok(
@@ -1089,6 +1119,7 @@ async function main() {
     assert.ok(err1 < 0.20, `Expected Dingo Goal 1 distance error < 0.20m, got ${err1.toFixed(3)}m`);
     assert.ok(rendererStats.sawNavBeaconCyan, "Expected cyan Nav Goal beacon in GZR2 SceneDeltaBatch");
     assert.ok(rendererStats.sawNavBeaconGreen, "Expected emerald green Nav Goal beacon on arrival");
+    assert.ok(rendererStats.sawNavBeaconGuiOverlayTag, "Expected gz:gui_overlay + GZ_VISIBILITY_GUI on Nav Goal beacon");
     assert.ok(odomNew1.length >= 10, `Expected >=10 real DiffDrive /odom messages, got ${odomNew1.length}`);
     assert.ok(portEvents.cmdVelMsgs.length > cmdVelBeforeNav1, "Expected live /cmd_vel messages from DriveToPoseController");
     assert.ok(

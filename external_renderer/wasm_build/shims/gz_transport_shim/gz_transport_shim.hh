@@ -208,7 +208,8 @@ class MessagePortNode
 
   public: void PostReady(
       const std::string &_worldName,
-      const std::string &_pluginsJson = "[]") const
+      const std::string &_pluginsJson = "[]",
+      const std::string &_entitiesJson = "[]") const
   {
     std::string msg = "{\"type\":\"ready\",\"world\":\"";
     msg += EscapeJson(_worldName);
@@ -226,6 +227,8 @@ class MessagePortNode
     }
     msg += "],\"plugins\":";
     msg += (_pluginsJson.empty() ? "[]" : _pluginsJson);
+    msg += ",\"entities\":";
+    msg += (_entitiesJson.empty() ? "[]" : _entitiesJson);
     msg += "}";
     this->PostRawJson(msg);
   }
