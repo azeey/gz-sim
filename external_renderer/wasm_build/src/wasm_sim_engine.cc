@@ -17,6 +17,7 @@
 #include <gz/common/Console.hh>
 #include <gz/common/MeshManager.hh>
 #include <gz/math/Color.hh>
+#include <gz/math/Inertial.hh>
 #include <gz/math/eigen3/Conversions.hh>
 #include <gz/msgs/Utility.hh>
 #include <gz/msgs/boolean.pb.h>
@@ -46,6 +47,7 @@
 #include <sdf/Geometry.hh>
 #include <sdf/Gui.hh>
 #include <sdf/Joint.hh>
+#include <sdf/JointAxis.hh>
 #include <sdf/Lidar.hh>
 #include <sdf/Light.hh>
 #include <sdf/Link.hh>
@@ -60,6 +62,7 @@
 #include <sdf/Scene.hh>
 #include <sdf/Sensor.hh>
 #include <sdf/Sphere.hh>
+#include <sdf/Surface.hh>
 #include <sdf/Visual.hh>
 #include <sdf/World.hh>
 
@@ -809,8 +812,11 @@ bool WasmSimEngine::LoadSdfString(
   }
 
   // Sanitize <collision><geometry><mesh> BEFORE MuJoCo world construction:
-  // load valid .stl/.obj meshes from virtual MEMFS if present, otherwise substitute
-  // a safe primitive <box> collider so world load never aborts on .dae/.glb meshes.
+  // 1) For large concave/hollow static meshes (e.g. warehouse buildings whose
+  //    single MuJoCo convex hull would seal the interior into a solid brick),
+  //    decompose occupied surfaces into merged tight <box> colliders.
+  // 2) Otherwise load valid .stl/.obj meshes from virtual MEMFS if present, or
+  //    substitute a safe primitive <box> collider so world load never aborts on .dae/.glb.
   std::function<void(sdf::Model *)> sanitizeModelCollisions = [&](sdf::Model *_model)
   {
     if (!_model)
@@ -820,7 +826,8 @@ bool WasmSimEngine::LoadSdfString(
       sdf::Link *lk = _model->LinkByIndex(lki);
       if (!lk)
         continue;
-      for (uint64_t ci = 0; ci < lk->CollisionCount(); ++ci)
+      const uint64_t origColCount = lk->CollisionCount();
+      for (uint64_t ci = 0; ci < origColCount; ++ci)
       {
         sdf::Collision *col = lk->CollisionByIndex(ci);
         if (!col || !col->Geom())
@@ -845,10 +852,64 @@ bool WasmSimEngine::LoadSdfString(
         if (!meshShape)
           continue;
         const std::string uri = meshShape->Uri();
+        const gz::math::Vector3d sc = meshShape->Scale();
+
+        if (_model->Static())
+        {
+          std::vector<DecomposedBox> boxes;
+          std::string decompSummary;
+          if (TryDecomposeConcaveStaticMesh(uri, boxes, &decompSummary) && !boxes.empty())
+          {
+            const gz::math::Pose3d colPose = ResolvePose(col->SemanticPose());
+            const std::string baseColName = col->Name();
+            std::optional<sdf::Surface> savedSurface;
+            if (col->Surface())
+              savedSurface.emplace(*col->Surface());
+
+            auto makeBoxGeom = [&](const DecomposedBox &_b) -> sdf::Geometry
+            {
+              sdf::Box b;
+              b.SetSize(gz::math::Vector3d(
+                  std::max(0.02, _b.sx * std::abs(sc.X())),
+                  std::max(0.02, _b.sy * std::abs(sc.Y())),
+                  std::max(0.02, _b.sz * std::abs(sc.Z()))));
+              sdf::Geometry g;
+              g.SetType(sdf::GeometryType::BOX);
+              g.SetBoxShape(b);
+              return g;
+            };
+            auto makeBoxPose = [&](const DecomposedBox &_b) -> gz::math::Pose3d
+            {
+              return colPose * gz::math::Pose3d(
+                  _b.cx * sc.X(), _b.cy * sc.Y(), _b.cz * sc.Z(), 0.0, 0.0, 0.0);
+            };
+
+            col->SetRawPose(makeBoxPose(boxes[0]));
+            col->SetPoseRelativeTo("");
+            col->SetGeom(makeBoxGeom(boxes[0]));
+
+            for (size_t bi = 1; bi < boxes.size(); ++bi)
+            {
+              sdf::Collision extraCol;
+              extraCol.SetName(baseColName + "_decomp_" + std::to_string(bi));
+              extraCol.SetRawPose(makeBoxPose(boxes[bi]));
+              extraCol.SetPoseRelativeTo("");
+              extraCol.SetGeom(makeBoxGeom(boxes[bi]));
+              if (savedSurface)
+                extraCol.SetSurface(*savedSurface);
+              lk->AddCollision(extraCol);
+            }
+
+            gzmsg << "Decomposed concave static collision mesh '" << uri << "' on '"
+                  << _model->Name() << "::" << lk->Name() << "' into " << decompSummary
+                  << "." << std::endl;
+            continue;
+          }
+        }
+
         const auto *loadedMesh = gz::common::MeshManager::Instance()->Load(uri);
         if (!loadedMesh)
         {
-          const gz::math::Vector3d sc = meshShape->Scale();
           const double bx = std::clamp(std::abs(sc.X()) * 0.5, 0.05, 5.0);
           const double by = std::clamp(std::abs(sc.Y()) * 0.5, 0.05, 5.0);
           const double bz = std::clamp(std::abs(sc.Z()) * 0.5, 0.05, 5.0);
@@ -872,6 +933,161 @@ bool WasmSimEngine::LoadSdfString(
   for (uint64_t mi = 0; mi < sdfWorld->ModelCount(); ++mi)
   {
     sanitizeModelCollisions(sdfWorld->ModelByIndex(mi));
+  }
+
+  // Tune ODE-authored wheeled robot joints for MuJoCo stability & responsiveness:
+  // 1) SDF ball joints have no <axis> in ODE/DART (ignored there), but MuJoCo
+  //    copies <axis><dynamics><damping> onto 3-DOF ball joints — clamping huge
+  //    damping on sphere caster balls prevents locked casters.
+  // 2) gz-physics-mujoco computes velocity-servo gain kv = J_wheel / (0.05*dt)
+  //    from the wheel's diagonal inertia alone; tiny synthetic wheel inertias
+  //    (e.g. 3e-5 kg*m^2 on a 46 kg robot) with high passive joint damping/low
+  //    effort limits stall DiffDrive unless wheel inertia & effort are sane.
+  std::function<void(sdf::Model *)> tuneMujocoRobotJoints = [&](sdf::Model *_model)
+  {
+    if (!_model || _model->Static())
+      return;
+
+    // 1. Clamp spurious huge <damping> on sphere-caster BALL joints
+    bool tunedCasters = false;
+    for (uint64_t ji = 0; ji < _model->JointCount(); ++ji)
+    {
+      sdf::Joint *j = _model->JointByIndex(ji);
+      if (!j || j->Type() != sdf::JointType::BALL || !j->Axis(0))
+        continue;
+      const sdf::Link *childLk = _model->LinkByName(j->ChildName());
+      bool isSphereCaster = false;
+      if (childLk)
+      {
+        for (uint64_t ci = 0; ci < childLk->CollisionCount(); ++ci)
+        {
+          if (const auto *c = childLk->CollisionByIndex(ci);
+              c && c->Geom() && c->Geom()->Type() == sdf::GeometryType::SPHERE)
+          {
+            isSphereCaster = true;
+            break;
+          }
+        }
+      }
+      if (isSphereCaster && (j->Axis(0)->Damping() > 0.05 || j->Axis(0)->Friction() > 0.05))
+      {
+        sdf::JointAxis axisCopy = *j->Axis(0);
+        axisCopy.SetDamping(std::min(axisCopy.Damping(), 0.01));
+        axisCopy.SetFriction(std::min(axisCopy.Friction(), 0.01));
+        j->SetAxis(0, axisCopy);
+        tunedCasters = true;
+      }
+    }
+
+    // 2. Inspect DiffDrive plugins for driven wheel joints
+    std::unordered_set<std::string> drivenWheelJoints;
+    double wheelRadius = 0.15;
+    for (const auto &plug : _model->Plugins())
+    {
+      const bool isDiffDrive =
+          plug.Filename().find("diff-drive") != std::string::npos ||
+          plug.Name().find("DiffDrive") != std::string::npos;
+      if (!isDiffDrive || !plug.Element())
+        continue;
+      auto elem = plug.Element();
+      if (elem->HasElement("wheel_radius"))
+      {
+        const double r = elem->Get<double>("wheel_radius");
+        if (r > 0.01 && r < 2.0)
+          wheelRadius = r;
+      }
+      for (const char *tag : {"left_joint", "right_joint"})
+      {
+        for (auto je = elem->FindElement(tag); je != nullptr; je = je->GetNextElement(tag))
+        {
+          const std::string jn = je->Get<std::string>();
+          if (!jn.empty())
+            drivenWheelJoints.insert(jn);
+        }
+      }
+    }
+
+    bool tunedWheels = false;
+    if (!drivenWheelJoints.empty())
+    {
+      double totalMass = 0.0;
+      for (uint64_t lki = 0; lki < _model->LinkCount(); ++lki)
+      {
+        if (const sdf::Link *lk = _model->LinkByIndex(lki))
+          totalMass += std::max(0.0, lk->Inertial().MassMatrix().Mass());
+      }
+      const double reflectedI = 0.5 * std::max(1.0, totalMass) * wheelRadius * wheelRadius;
+      const double minWheelIzz = std::clamp(0.03 * reflectedI, 0.002, 0.06);
+      const double minWheelEffort = std::max(15.0, 0.5 * totalMass * 2.0 * wheelRadius + 12.0);
+
+      for (uint64_t ji = 0; ji < _model->JointCount(); ++ji)
+      {
+        sdf::Joint *j = _model->JointByIndex(ji);
+        if (!j || drivenWheelJoints.count(j->Name()) == 0)
+          continue;
+
+        if (j->Axis(0))
+        {
+          sdf::JointAxis axisCopy = *j->Axis(0);
+          bool changed = false;
+          if (axisCopy.Damping() > 0.15)
+          {
+            axisCopy.SetDamping(0.15);
+            changed = true;
+          }
+          if (axisCopy.Friction() > 0.05)
+          {
+            axisCopy.SetFriction(0.05);
+            changed = true;
+          }
+          if (std::isfinite(axisCopy.Effort()) && axisCopy.Effort() >= 0.0 &&
+              axisCopy.Effort() < minWheelEffort)
+          {
+            axisCopy.SetEffort(minWheelEffort);
+            changed = true;
+          }
+          if (changed)
+          {
+            j->SetAxis(0, axisCopy);
+            tunedWheels = true;
+          }
+        }
+
+        if (sdf::Link *wheelLk = _model->LinkByName(j->ChildName()))
+        {
+          gz::math::Inertiald iner = wheelLk->Inertial();
+          gz::math::MassMatrix3d mm = iner.MassMatrix();
+          const double curMin = std::min({mm.Ixx(), mm.Iyy(), mm.Izz()});
+          if (curMin < minWheelIzz * 0.5)
+          {
+            const double newIzz = std::max(mm.Izz(), minWheelIzz);
+            const double newIxy = std::max(std::max(mm.Ixx(), mm.Iyy()), 0.65 * newIzz);
+            mm.SetDiagonalMoments(gz::math::Vector3d(newIxy, newIxy, newIzz));
+            mm.SetOffDiagonalMoments(gz::math::Vector3d::Zero);
+            if (iner.SetMassMatrix(mm))
+            {
+              wheelLk->SetInertial(iner);
+              tunedWheels = true;
+            }
+          }
+        }
+      }
+    }
+
+    if (tunedCasters || tunedWheels)
+    {
+      gzmsg << "Adapted ODE wheel/caster dynamics on '" << _model->Name()
+            << "' for MuJoCo velocity-servo stability." << std::endl;
+    }
+
+    for (uint64_t nmi = 0; nmi < _model->ModelCount(); ++nmi)
+    {
+      tuneMujocoRobotJoints(_model->ModelByIndex(nmi));
+    }
+  };
+  for (uint64_t mi = 0; mi < sdfWorld->ModelCount(); ++mi)
+  {
+    tuneMujocoRobotJoints(sdfWorld->ModelByIndex(mi));
   }
 
   // Extract physics step size from SDF (clamped to sane MuJoCo range)

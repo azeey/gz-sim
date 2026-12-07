@@ -680,6 +680,545 @@ void EnsureVirtualMeshLoaderRegistered()
   store.loaderRegistered = true;
 }
 
+namespace
+{
+
+struct RawTri
+{
+  double v[3][3];
+};
+
+bool LoadRawTrianglesForDecomposition(
+    const std::string &_filePath, std::vector<RawTri> &_trisOut)
+{
+  _trisOut.clear();
+  const std::string lower = ToLower(_filePath);
+  auto endsWith = [&](const char *_ext)
+  {
+    const size_t n = std::strlen(_ext);
+    return lower.size() >= n && lower.compare(lower.size() - n, n, _ext) == 0;
+  };
+
+  std::ifstream ifs(_filePath, std::ios::binary | std::ios::ate);
+  if (!ifs.is_open())
+    return false;
+  const std::streamoff fsize = ifs.tellg();
+  if (fsize <= 0 || fsize > 16 * 1024 * 1024)
+    return false;
+  ifs.seekg(0, std::ios::beg);
+
+  if (endsWith(".stl"))
+  {
+    bool isBinary = false;
+    uint32_t triCount = 0;
+    if (fsize >= 84)
+    {
+      uint8_t hdr[84];
+      if (ifs.read(reinterpret_cast<char *>(hdr), 84))
+      {
+        std::memcpy(&triCount, hdr + 80, sizeof(uint32_t));
+        const uint64_t expected = 84ull + static_cast<uint64_t>(triCount) * 50ull;
+        if (triCount > 0 && expected == static_cast<uint64_t>(fsize))
+          isBinary = true;
+      }
+      ifs.clear();
+      ifs.seekg(0, std::ios::beg);
+    }
+
+    if (isBinary)
+    {
+      if (triCount > 150000u)
+        return false;
+      std::vector<uint8_t> buf(static_cast<size_t>(fsize));
+      if (!ifs.read(reinterpret_cast<char *>(buf.data()), fsize))
+        return false;
+      _trisOut.reserve(triCount);
+      for (uint32_t t = 0; t < triCount; ++t)
+      {
+        const uint8_t *p = buf.data() + 84u + static_cast<size_t>(t) * 50u;
+        RawTri tri{};
+        bool finite = true;
+        for (int k = 0; k < 3; ++k)
+        {
+          float xyz[3];
+          std::memcpy(xyz, p + 12 + k * 12, 12);
+          for (int a = 0; a < 3; ++a)
+          {
+            tri.v[k][a] = static_cast<double>(xyz[a]);
+            if (!std::isfinite(tri.v[k][a]))
+              finite = false;
+          }
+        }
+        if (finite)
+          _trisOut.push_back(tri);
+      }
+      return !_trisOut.empty();
+    }
+
+    // ASCII STL
+    std::string line;
+    RawTri tri{};
+    int vk = 0;
+    while (std::getline(ifs, line))
+    {
+      std::istringstream ls(line);
+      std::string tok;
+      if (!(ls >> tok) || tok != "vertex")
+        continue;
+      double x = 0.0, y = 0.0, z = 0.0;
+      if (ls >> x >> y >> z && std::isfinite(x) && std::isfinite(y) && std::isfinite(z))
+      {
+        tri.v[vk][0] = x;
+        tri.v[vk][1] = y;
+        tri.v[vk][2] = z;
+        if (++vk == 3)
+        {
+          _trisOut.push_back(tri);
+          vk = 0;
+          if (_trisOut.size() > 150000u)
+            return false;
+        }
+      }
+    }
+    return !_trisOut.empty();
+  }
+
+  if (endsWith(".obj"))
+  {
+    ifs.close();
+    tinyobj::attrib_t attrib;
+    std::vector<tinyobj::shape_t> shapes;
+    std::vector<tinyobj::material_t> materials;
+    std::string warn, err;
+    if (!tinyobj::LoadObj(&attrib, &shapes, &materials, &warn, &err, _filePath.c_str(), nullptr, true))
+      return false;
+    const size_t nVerts = attrib.vertices.size() / 3u;
+    for (const auto &shape : shapes)
+    {
+      size_t off = 0;
+      for (size_t f = 0; f < shape.mesh.num_face_vertices.size(); ++f)
+      {
+        const size_t fv = static_cast<size_t>(shape.mesh.num_face_vertices[f]);
+        if (fv == 3 && off + 3 <= shape.mesh.indices.size())
+        {
+          RawTri tri{};
+          bool ok = true;
+          for (int k = 0; k < 3; ++k)
+          {
+            const int vi = shape.mesh.indices[off + k].vertex_index;
+            if (vi < 0 || static_cast<size_t>(vi) >= nVerts)
+            {
+              ok = false;
+              break;
+            }
+            for (int a = 0; a < 3; ++a)
+            {
+              tri.v[k][a] = static_cast<double>(attrib.vertices[static_cast<size_t>(vi) * 3u + a]);
+              if (!std::isfinite(tri.v[k][a]))
+                ok = false;
+            }
+          }
+          if (ok)
+          {
+            _trisOut.push_back(tri);
+            if (_trisOut.size() > 150000u)
+              return false;
+          }
+        }
+        off += fv;
+      }
+    }
+    return !_trisOut.empty();
+  }
+
+  return false;
+}
+
+struct CellBounds
+{
+  bool occupied = false;
+  double minX = std::numeric_limits<double>::infinity();
+  double minY = std::numeric_limits<double>::infinity();
+  double minZ = std::numeric_limits<double>::infinity();
+  double maxX = -std::numeric_limits<double>::infinity();
+  double maxY = -std::numeric_limits<double>::infinity();
+  double maxZ = -std::numeric_limits<double>::infinity();
+
+  void AddPoint(double _x, double _y, double _z)
+  {
+    occupied = true;
+    minX = std::min(minX, _x);
+    minY = std::min(minY, _y);
+    minZ = std::min(minZ, _z);
+    maxX = std::max(maxX, _x);
+    maxY = std::max(maxY, _y);
+    maxZ = std::max(maxZ, _z);
+  }
+
+  void Merge(const CellBounds &_other)
+  {
+    if (!_other.occupied)
+      return;
+    occupied = true;
+    minX = std::min(minX, _other.minX);
+    minY = std::min(minY, _other.minY);
+    minZ = std::min(minZ, _other.minZ);
+    maxX = std::max(maxX, _other.maxX);
+    maxY = std::max(maxY, _other.maxY);
+    maxZ = std::max(maxZ, _other.maxZ);
+  }
+};
+
+void BuildGreedyBoxesFromGrid(
+    const std::vector<CellBounds> &_grid,
+    int _nx, int _ny, int _nz,
+    bool _mergeInZ,
+    bool _padDownwardZ,
+    std::vector<DecomposedBox> &_out)
+{
+  const size_t total = static_cast<size_t>(_nx) * _ny * _nz;
+  std::vector<uint8_t> visited(total, 0u);
+  auto idx = [&](int x, int y, int z) -> size_t
+  {
+    return (static_cast<size_t>(z) * _ny + y) * _nx + x;
+  };
+
+  // Compatibility checks guarantee greedy merges NEVER inflate a thin wall or floor
+  // into adjacent empty air (e.g. a wall at x=15 never merges with an overhang at x=13,
+  // and a floor at z=0.10 never merges with a platform at z=2.5).
+  auto compatX = [&](const CellBounds &_ref, const CellBounds &_cand) -> bool
+  {
+    const double tolZ = _mergeInZ ? 0.25 : 0.05;
+    return std::abs(_cand.minY - _ref.minY) <= 0.25 &&
+           std::abs(_cand.maxY - _ref.maxY) <= 0.25 &&
+           std::abs(_cand.minZ - _ref.minZ) <= tolZ &&
+           std::abs(_cand.maxZ - _ref.maxZ) <= tolZ;
+  };
+  auto compatY = [&](const CellBounds &_ref, const CellBounds &_cand) -> bool
+  {
+    const double tolZ = _mergeInZ ? 0.25 : 0.05;
+    return std::abs(_cand.minX - _ref.minX) <= 0.25 &&
+           std::abs(_cand.maxX - _ref.maxX) <= 0.25 &&
+           std::abs(_cand.minZ - _ref.minZ) <= tolZ &&
+           std::abs(_cand.maxZ - _ref.maxZ) <= tolZ;
+  };
+  auto compatZ = [&](const CellBounds &_ref, const CellBounds &_cand) -> bool
+  {
+    return std::abs(_cand.minX - _ref.minX) <= 0.25 &&
+           std::abs(_cand.maxX - _ref.maxX) <= 0.25 &&
+           std::abs(_cand.minY - _ref.minY) <= 0.25 &&
+           std::abs(_cand.maxY - _ref.maxY) <= 0.25;
+  };
+
+  for (int z = 0; z < _nz; ++z)
+  {
+    for (int y = 0; y < _ny; ++y)
+    {
+      for (int x = 0; x < _nx; ++x)
+      {
+        const size_t i0 = idx(x, y, z);
+        if (!_grid[i0].occupied || visited[i0])
+          continue;
+
+        const CellBounds &seed = _grid[i0];
+
+        // Expand along +X (matching Y/Z bounds)
+        int x1 = x + 1;
+        while (x1 < _nx &&
+               _grid[idx(x1, y, z)].occupied &&
+               !visited[idx(x1, y, z)] &&
+               compatX(seed, _grid[idx(x1, y, z)]))
+        {
+          ++x1;
+        }
+
+        // Expand along +Y (matching each column's X/Z bounds)
+        int y1 = y + 1;
+        while (y1 < _ny)
+        {
+          bool rowOk = true;
+          for (int ix = x; ix < x1; ++ix)
+          {
+            const size_t ci = idx(ix, y1, z);
+            if (!_grid[ci].occupied || visited[ci] || !compatY(_grid[idx(ix, y, z)], _grid[ci]))
+            {
+              rowOk = false;
+              break;
+            }
+          }
+          if (!rowOk) break;
+          ++y1;
+        }
+
+        // Expand along +Z (disabled for thin horizontal floor/roof slabs; matching X/Y bounds for walls)
+        int z1 = z + 1;
+        if (_mergeInZ)
+        {
+          while (z1 < _nz)
+          {
+            bool sliceOk = true;
+            for (int iy = y; iy < y1 && sliceOk; ++iy)
+            {
+              for (int ix = x; ix < x1; ++ix)
+              {
+                const size_t ci = idx(ix, iy, z1);
+                if (!_grid[ci].occupied || visited[ci] || !compatZ(_grid[idx(ix, iy, z)], _grid[ci]))
+                {
+                  sliceOk = false;
+                  break;
+                }
+              }
+            }
+            if (!sliceOk) break;
+            ++z1;
+          }
+        }
+
+        CellBounds merged;
+        for (int iz = z; iz < z1; ++iz)
+        {
+          for (int iy = y; iy < y1; ++iy)
+          {
+            for (int ix = x; ix < x1; ++ix)
+            {
+              const size_t ci = idx(ix, iy, iz);
+              visited[ci] = 1u;
+              merged.Merge(_grid[ci]);
+            }
+          }
+        }
+
+        if (!merged.occupied)
+          continue;
+
+        constexpr double kMinThick = 0.02;
+        if (merged.maxX - merged.minX < kMinThick)
+        {
+          const double mid = 0.5 * (merged.minX + merged.maxX);
+          merged.minX = mid - 0.5 * kMinThick;
+          merged.maxX = mid + 0.5 * kMinThick;
+        }
+        if (merged.maxY - merged.minY < kMinThick)
+        {
+          const double mid = 0.5 * (merged.minY + merged.maxY);
+          merged.minY = mid - 0.5 * kMinThick;
+          merged.maxY = mid + 0.5 * kMinThick;
+        }
+        if (merged.maxZ - merged.minZ < kMinThick)
+        {
+          if (_padDownwardZ)
+          {
+            // Keep top walkable floor surface at exact triangle Z
+            merged.minZ = merged.maxZ - kMinThick;
+          }
+          else
+          {
+            const double mid = 0.5 * (merged.minZ + merged.maxZ);
+            merged.minZ = mid - 0.5 * kMinThick;
+            merged.maxZ = mid + 0.5 * kMinThick;
+          }
+        }
+
+        DecomposedBox box;
+        box.cx = 0.5 * (merged.minX + merged.maxX);
+        box.cy = 0.5 * (merged.minY + merged.maxY);
+        box.cz = 0.5 * (merged.minZ + merged.maxZ);
+        box.sx = merged.maxX - merged.minX;
+        box.sy = merged.maxY - merged.minY;
+        box.sz = merged.maxZ - merged.minZ;
+        _out.push_back(box);
+      }
+    }
+  }
+}
+
+}  // namespace
+
+bool TryDecomposeConcaveStaticMesh(
+    const std::string &_uri,
+    std::vector<DecomposedBox> &_boxesOut,
+    std::string *_summaryOut)
+{
+  _boxesOut.clear();
+  const std::string resolved = ResolveVirtualFilePath(_uri);
+  if (resolved.empty())
+    return false;
+
+  std::vector<RawTri> tris;
+  if (!LoadRawTrianglesForDecomposition(resolved, tris) || tris.size() < 8u)
+    return false;
+
+  AabbAccumulator aabb;
+  for (const auto &t : tris)
+  {
+    for (int k = 0; k < 3; ++k)
+      aabb.Add(t.v[k][0], t.v[k][1], t.v[k][2]);
+  }
+  if (!aabb.Valid())
+    return false;
+
+  const double ex = aabb.maxX - aabb.minX;
+  const double ey = aabb.maxY - aabb.minY;
+  const double ez = aabb.maxZ - aabb.minZ;
+  const double maxDim = std::max({ex, ey, ez});
+  const double vol = ex * ey * ez;
+  // Only decompose large static structures (buildings, rooms, enclosures, walls);
+  // keep small static props as tight single convex hulls.
+  if (maxDim < 2.5 || vol < 4.0)
+    return false;
+
+  auto runVoxelPass = [&](double _cellSize, std::vector<DecomposedBox> &_boxes,
+                          double &_fillRatioOut, double &_emptyInteriorOut) -> bool
+  {
+    _boxes.clear();
+    const int nx = std::clamp(static_cast<int>(std::ceil(ex / _cellSize)), 1, 64);
+    const int ny = std::clamp(static_cast<int>(std::ceil(ey / _cellSize)), 1, 64);
+    const int nz = std::clamp(static_cast<int>(std::ceil(ez / _cellSize)), 1, 32);
+    if (nx < 3 && ny < 3 && nz < 3)
+      return false;
+
+    const double dx = ex / nx;
+    const double dy = ey / ny;
+    const double dz = ez / nz;
+    const double minCell = std::max(0.05, std::min({dx, dy, dz}));
+
+    const size_t total = static_cast<size_t>(nx) * ny * nz;
+    std::vector<CellBounds> horizGrid(total);
+    std::vector<CellBounds> wallGrid(total);
+
+    auto idx = [&](int x, int y, int z) -> size_t
+    {
+      return (static_cast<size_t>(z) * ny + y) * nx + x;
+    };
+    auto toCell = [&](double _val, double _lo, double _span, int _n) -> int
+    {
+      if (_span <= 1e-9) return 0;
+      const int c = static_cast<int>(std::floor(((_val - _lo) / _span) * _n));
+      return std::clamp(c, 0, _n - 1);
+    };
+
+    for (const auto &t : tris)
+    {
+      const double ax = t.v[1][0] - t.v[0][0];
+      const double ay = t.v[1][1] - t.v[0][1];
+      const double az = t.v[1][2] - t.v[0][2];
+      const double bx = t.v[2][0] - t.v[0][0];
+      const double by = t.v[2][1] - t.v[0][1];
+      const double bz = t.v[2][2] - t.v[0][2];
+      const double cx = ay * bz - az * by;
+      const double cy = az * bx - ax * bz;
+      const double cz = ax * by - ay * bx;
+      const double area2 = std::sqrt(cx * cx + cy * cy + cz * cz);
+      if (area2 < 1e-6)
+        continue;
+      const double triMinZ = std::min({t.v[0][2], t.v[1][2], t.v[2][2]});
+      const double triMaxZ = std::max({t.v[0][2], t.v[1][2], t.v[2][2]});
+      const bool isHoriz = ((std::abs(cz) / area2) > 0.95) && ((triMaxZ - triMinZ) < 0.05);
+      auto &targetGrid = isHoriz ? horizGrid : wallGrid;
+
+      const double e0 = std::sqrt(ax * ax + ay * ay + az * az);
+      const double e1 = std::sqrt(bx * bx + by * by + bz * bz);
+      const double cx2 = t.v[2][0] - t.v[1][0];
+      const double cy2 = t.v[2][1] - t.v[1][1];
+      const double cz2 = t.v[2][2] - t.v[1][2];
+      const double e2 = std::sqrt(cx2 * cx2 + cy2 * cy2 + cz2 * cz2);
+      const double maxEdge = std::max({e0, e1, e2});
+      const int steps = std::clamp(static_cast<int>(std::ceil(maxEdge / (0.45 * minCell))), 1, 48);
+
+      for (int i = 0; i <= steps; ++i)
+      {
+        const double u = static_cast<double>(i) / steps;
+        for (int j = 0; j <= steps - i; ++j)
+        {
+          const double v = static_cast<double>(j) / steps;
+          const double w = 1.0 - u - v;
+          const double px = w * t.v[0][0] + u * t.v[1][0] + v * t.v[2][0];
+          const double py = w * t.v[0][1] + u * t.v[1][1] + v * t.v[2][1];
+          const double pz = w * t.v[0][2] + u * t.v[1][2] + v * t.v[2][2];
+          const int ix = toCell(px, aabb.minX, ex, nx);
+          const int iy = toCell(py, aabb.minY, ey, ny);
+          const int iz = toCell(pz, aabb.minZ, ez, nz);
+          targetGrid[idx(ix, iy, iz)].AddPoint(px, py, pz);
+        }
+      }
+    }
+
+    size_t occCount = 0;
+    size_t interiorTotal = 0;
+    size_t interiorEmpty = 0;
+    for (int z = 0; z < nz; ++z)
+    {
+      for (int y = 0; y < ny; ++y)
+      {
+        for (int x = 0; x < nx; ++x)
+        {
+          const size_t ci = idx(x, y, z);
+          const bool occ = horizGrid[ci].occupied || wallGrid[ci].occupied;
+          if (occ) ++occCount;
+          const bool isInterior =
+              (nx < 3 || (x > 0 && x < nx - 1)) &&
+              (ny < 3 || (y > 0 && y < ny - 1)) &&
+              (nz < 3 || (z > 0 && z < nz - 1));
+          if (isInterior)
+          {
+            ++interiorTotal;
+            if (!occ) ++interiorEmpty;
+          }
+        }
+      }
+    }
+
+    _fillRatioOut = static_cast<double>(occCount) / static_cast<double>(total);
+    _emptyInteriorOut = (interiorTotal > 0)
+        ? (static_cast<double>(interiorEmpty) / static_cast<double>(interiorTotal))
+        : 0.0;
+
+    // Only treat as hollow/concave when a large fraction of the bounding box is empty air
+    if (_fillRatioOut >= 0.45 && _emptyInteriorOut < 0.35)
+      return false;
+
+    BuildGreedyBoxesFromGrid(horizGrid, nx, ny, nz, /*_mergeInZ=*/false, /*_padDownwardZ=*/true, _boxes);
+    BuildGreedyBoxesFromGrid(wallGrid, nx, ny, nz, /*_mergeInZ=*/true, /*_padDownwardZ=*/false, _boxes);
+    return _boxes.size() >= 2u;
+  };
+
+  double cellSize = std::max(0.4, maxDim / 48.0);
+  double fillRatio = 1.0;
+  double emptyInterior = 0.0;
+  std::vector<DecomposedBox> boxes;
+  if (!runVoxelPass(cellSize, boxes, fillRatio, emptyInterior))
+    return false;
+
+  // Keep MuJoCo geom count compact by coarsening slightly if needed
+  if (boxes.size() > 220u)
+  {
+    std::vector<DecomposedBox> coarseBoxes;
+    double cFill = 1.0, cEmpty = 0.0;
+    if (runVoxelPass(cellSize * 1.5, coarseBoxes, cFill, cEmpty) &&
+        coarseBoxes.size() >= 2u && coarseBoxes.size() < boxes.size())
+    {
+      boxes = std::move(coarseBoxes);
+      fillRatio = cFill;
+      emptyInterior = cEmpty;
+    }
+  }
+
+  if (boxes.size() < 2u || boxes.size() > 512u)
+    return false;
+
+  _boxesOut = std::move(boxes);
+  if (_summaryOut)
+  {
+    std::ostringstream oss;
+    oss << _boxesOut.size() << " boxes (fill="
+        << static_cast<int>(std::round(fillRatio * 100.0))
+        << "%, interior_open="
+        << static_cast<int>(std::round(emptyInterior * 100.0)) << "%)";
+    *_summaryOut = oss.str();
+  }
+  return true;
+}
+
 }  // namespace wasm
 }  // namespace sim
 }  // namespace gz

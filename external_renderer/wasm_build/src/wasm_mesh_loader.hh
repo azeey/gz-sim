@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace gz
 {
@@ -11,6 +12,16 @@ namespace sim
 {
 namespace wasm
 {
+
+struct DecomposedBox
+{
+  double cx = 0.0;
+  double cy = 0.0;
+  double cz = 0.0;
+  double sx = 0.0;
+  double sy = 0.0;
+  double sz = 0.0;
+};
 
 /// \brief Remove all files under `/virtual_world` in Emscripten MEMFS and
 /// clear any cached virtual collision meshes in gz::common::MeshManager.
@@ -29,6 +40,15 @@ void EnsureVirtualMeshLoaderRegistered();
 /// \brief Resolve a Gazebo mesh URI against registered `/virtual_world/` files.
 /// Returns the absolute MEMFS path if found, or empty string if not found.
 std::string ResolveVirtualFilePath(const std::string &_uri);
+
+/// \brief Inspect a static collision mesh (`.stl` / `.obj`) and, when it is
+/// large & concave/hollow (e.g. a warehouse building whose MuJoCo convex hull
+/// would seal the room into a solid brick), decompose its occupied surface into
+/// merged tight axis-aligned boxes preserving open walkable interior space.
+bool TryDecomposeConcaveStaticMesh(
+    const std::string &_uri,
+    std::vector<DecomposedBox> &_boxesOut,
+    std::string *_summaryOut = nullptr);
 
 }  // namespace wasm
 }  // namespace sim

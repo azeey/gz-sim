@@ -1568,7 +1568,199 @@ async function main() {
       `0 fixed-joint step logs + unique multi-sensor topics verified!`
     );
 
-    console.log("ALL PHASE W3 + UPSTREAM PLUGIN + UPLOAD + SET_POSE + LOG WORKER SMOKE TESTS PASSED!");
+    // -----------------------------------------------------------------------
+    // TEST 10: Concave Static Building STL -> Greedy Box Decomposition +
+    //          ODE Heavy DiffDrive / High-Damping Ball Caster MuJoCo Stability
+    //          (regression test for Fuel "Tugbot in Warehouse")
+    // -----------------------------------------------------------------------
+    function buildHollowRoomStl() {
+      // 12m x 12m x 4m hollow building (X=[-6,6], Y=[-6,6], Z=[0,4]):
+      // flat floor at z=0, roof at z=4, 4 vertical exterior walls (0.2m thick).
+      const tris = [];
+      const addQuad = (a, b, c, d) => {
+        tris.push([a, b, c], [a, c, d]);
+      };
+      const addBoxTris = (x0, y0, z0, x1, y1, z1) => {
+        addQuad([x0,y0,z1], [x1,y0,z1], [x1,y1,z1], [x0,y1,z1]); // +Z
+        addQuad([x0,y0,z0], [x0,y1,z0], [x1,y1,z0], [x1,y0,z0]); // -Z
+        addQuad([x1,y0,z0], [x1,y1,z0], [x1,y1,z1], [x1,y0,z1]); // +X
+        addQuad([x0,y0,z0], [x0,y0,z1], [x0,y1,z1], [x0,y1,z0]); // -X
+        addQuad([x0,y1,z0], [x0,y1,z1], [x1,y1,z1], [x1,y1,z0]); // +Y
+        addQuad([x0,y0,z0], [x1,y0,z0], [x1,y0,z1], [x0,y0,z1]); // -Y
+      };
+      // Floor at z=0.0, Roof at z=4.0
+      addQuad([-6,-6,0], [6,-6,0], [6,6,0], [-6,6,0]);
+      addQuad([-6,-6,4], [-6,6,4], [6,6,4], [6,-6,4]);
+      // 4 exterior walls
+      addBoxTris(5.8, -6, 0, 6.0, 6, 4);   // +X wall
+      addBoxTris(-6.0, -6, 0, -5.8, 6, 4); // -X wall
+      addBoxTris(-6, 5.8, 0, 6, 6.0, 4);   // +Y wall
+      addBoxTris(-6, -6.0, 0, 6, -5.8, 4); // -Y wall
+
+      const buf = new ArrayBuffer(84 + tris.length * 50);
+      const dv = new DataView(buf);
+      dv.setUint32(80, tris.length, true);
+      for (let i = 0; i < tris.length; i++) {
+        let off = 84 + i * 50 + 12;
+        for (const v of tris[i]) {
+          dv.setFloat32(off + 0, v[0], true);
+          dv.setFloat32(off + 4, v[1], true);
+          dv.setFloat32(off + 8, v[2], true);
+          off += 12;
+        }
+      }
+      return new Uint8Array(buf);
+    }
+
+    const tugRoomSdf = `<?xml version="1.0" ?>
+<sdf version="1.7">
+  <world name="tugbot_room_test">
+    <gravity>0 0 -9.8</gravity>
+    <physics type="ode"><max_step_size>0.01</max_step_size></physics>
+    <model name="ground_plane">
+      <static>true</static>
+      <link name="link">
+        <collision name="c"><geometry><plane><normal>0 0 1</normal><size>100 100</size></plane></geometry></collision>
+      </link>
+    </model>
+    <model name="hollow_warehouse">
+      <static>true</static>
+      <link name="base">
+        <collision name="wh_col"><geometry><mesh><uri>Warehouse/meshes/hollow_room.stl</uri></mesh></geometry></collision>
+      </link>
+    </model>
+    <model name="heavy_tug">
+      <pose>0 0 0.05 0 0 0</pose>
+      <self_collide>false</self_collide>
+      <link name="base_link">
+        <inertial><mass>46.2</mass><inertia><ixx>1.55</ixx><ixy>0</ixy><ixz>0</ixz><iyy>1.55</iyy><iyz>0</iyz><izz>1.55</izz></inertia></inertial>
+        <collision name="body_col"><pose>0 0 0.25 0 0 0</pose><geometry><box><size>0.6 0.45 0.35</size></box></geometry></collision>
+      </link>
+      <link name="wheel_left">
+        <pose>0 0.257 0.195 -1.570796327 0 0</pose>
+        <inertial><mass>0.1</mass><inertia><ixx>0.0000175</ixx><ixy>0</ixy><ixz>0</ixz><iyy>0.0000175</iyy><iyz>0</iyz><izz>0.00003125</izz></inertia></inertial>
+        <collision name="wl_col"><geometry><cylinder><radius>0.195</radius><length>0.05</length></cylinder></geometry></collision>
+      </link>
+      <link name="wheel_right">
+        <pose>0 -0.257 0.195 1.570796327 0 0</pose>
+        <inertial><mass>0.1</mass><inertia><ixx>0.0000175</ixx><ixy>0</ixy><ixz>0</ixz><iyy>0.0000175</iyy><iyz>0</iyz><izz>0.00003125</izz></inertia></inertial>
+        <collision name="wr_col"><geometry><cylinder><radius>0.195</radius><length>0.05</length></cylinder></geometry></collision>
+      </link>
+      <link name="wheel_front">
+        <pose>0.18 0 0.035 0 0 0</pose>
+        <inertial><mass>0.1</mass><inertia><ixx>0.0001</ixx><ixy>0</ixy><ixz>0</ixz><iyy>0.0001</iyy><iyz>0</iyz><izz>0.0001</izz></inertia></inertial>
+        <collision name="wf_col"><geometry><sphere><radius>0.035</radius></sphere></geometry></collision>
+      </link>
+      <link name="wheel_back">
+        <pose>-0.20 0 0.035 0 0 0</pose>
+        <inertial><mass>0.1</mass><inertia><ixx>0.0001</ixx><ixy>0</ixy><ixz>0</ixz><iyy>0.0001</iyy><iyz>0</iyz><izz>0.0001</izz></inertia></inertial>
+        <collision name="wb_col"><geometry><sphere><radius>0.035</radius></sphere></geometry></collision>
+      </link>
+      <joint name="wheel_left_joint" type="revolute">
+        <parent>base_link</parent><child>wheel_left</child>
+        <axis><xyz>0 0 1</xyz><limit><effort>9.6</effort></limit><dynamics><damping>3.0</damping><friction>0.5</friction></dynamics></axis>
+      </joint>
+      <joint name="wheel_right_joint" type="revolute">
+        <parent>base_link</parent><child>wheel_right</child>
+        <axis><xyz>0 0 -1</xyz><limit><effort>9.6</effort></limit><dynamics><damping>3.0</damping><friction>0.5</friction></dynamics></axis>
+      </joint>
+      <joint name="wheel_front_joint" type="ball">
+        <parent>base_link</parent><child>wheel_front</child>
+        <axis><dynamics><damping>10</damping></dynamics></axis>
+      </joint>
+      <joint name="wheel_back_joint" type="ball">
+        <parent>base_link</parent><child>wheel_back</child>
+        <axis><dynamics><damping>10</damping></dynamics></axis>
+      </joint>
+      <plugin filename="ignition-gazebo-diff-drive-system" name="ignition::gazebo::systems::DiffDrive">
+        <left_joint>wheel_left_joint</left_joint>
+        <right_joint>wheel_right_joint</right_joint>
+        <wheel_separation>0.5605</wheel_separation>
+        <wheel_radius>0.195</wheel_radius>
+      </plugin>
+    </model>
+  </world>
+</sdf>`;
+
+    const loadTugRoomP = waitWorkerMsg((m) => m && m.type === "cmd_done" && m.cmd === "load_world");
+    channel.port1.postMessage({
+      type: "load_world",
+      worldName: "tugbot_room_test",
+      sdfXml: tugRoomSdf,
+      paused: false,
+      virtualFiles: [
+        { path: "Warehouse/meshes/hollow_room.stl", bytes: buildHollowRoomStl() },
+      ],
+    });
+    const ltrRes = await loadTugRoomP;
+    assert.equal(ltrRes.ok, 1, "Hollow warehouse + heavy tugbot world failed to load");
+    await new Promise((r) => setTimeout(r, 30));
+    assert.ok(
+      portEvents.logs.some((l) => l.message.includes("Decomposed concave static collision mesh") && l.message.includes("hollow_room.stl")),
+      "Expected concave static mesh decomposition log for hollow_room.stl"
+    );
+    assert.ok(
+      portEvents.logs.some((l) => l.message.includes("Adapted ODE wheel/caster dynamics on 'heavy_tug'")),
+      "Expected ODE wheel/caster adaptation log for heavy_tug"
+    );
+
+    // 10a. At-rest stability inside hollow room (zero jitter / zero hull ejection!)
+    const restZs10 = [];
+    let restPose10 = null;
+    for (let i = 0; i < 5; i++) {
+      const r = await stepWorker(20, 0.2);
+      restPose10 = r.poses.pose.find((p) => p.scoped_name === "heavy_tug::base_link");
+      restZs10.push(restPose10.position.z);
+    }
+    const zJitter10 = Math.max(...restZs10.slice(1)) - Math.min(...restZs10.slice(1));
+    assert.ok(Math.abs(restPose10.position.x) < 0.05 && Math.abs(restPose10.position.y) < 0.05,
+      `heavy_tug should rest steadily inside decomposed hollow room, got (${restPose10.position.x}, ${restPose10.position.y})`);
+    assert.ok(zJitter10 < 0.005, `heavy_tug at-rest Z jitter should be <5mm, got ${(zJitter10 * 1000).toFixed(2)}mm`);
+
+    // 10b. Drive forward (+X) smoothly via /model/heavy_tug/cmd_vel
+    channel.port1.postMessage({
+      type: "pub",
+      topic: "/model/heavy_tug/cmd_vel",
+      data: { linear: { x: 1.0, y: 0, z: 0 }, angular: { x: 0, y: 0, z: 0 } },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    const fwd10 = await stepWorker(200, 2.0);
+    const fwdPose10 = fwd10.poses.pose.find((p) => p.scoped_name === "heavy_tug::base_link");
+    assert.ok(fwdPose10.position.x > 1.3, `Expected heavy_tug to drive >1.3m in 2s, got x=${fwdPose10.position.x.toFixed(3)}m`);
+
+    // 10c. Keep driving forward into +X exterior wall (x=5.8) — must collide cleanly and NOT tunnel outside!
+    const wall10 = await stepWorker(600, 6.0);
+    const wallPose10 = wall10.poses.pose.find((p) => p.scoped_name === "heavy_tug::base_link");
+    assert.ok(wallPose10.position.x > 4.0 && wallPose10.position.x < 5.75,
+      `Expected heavy_tug to stop cleanly against decomposed +X wall (x=5.8), got x=${wallPose10.position.x.toFixed(3)}m`);
+
+    // 10d. Turn smoothly in place via /model/heavy_tug/cmd_vel
+    channel.port1.postMessage({
+      type: "pub",
+      topic: "/model/heavy_tug/cmd_vel",
+      data: { linear: { x: -0.5, y: 0, z: 0 }, angular: { x: 0, y: 0, z: 0 } },
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    await stepWorker(100, 1.0); // back slightly off the wall
+    channel.port1.postMessage({
+      type: "pub",
+      topic: "/model/heavy_tug/cmd_vel",
+      data: { linear: { x: 0, y: 0, z: 0 }, angular: { x: 0, y: 0, z: 1.0 } },
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    const turn10 = await stepWorker(200, 2.0);
+    const turnPose10 = turn10.poses.pose.find((p) => p.scoped_name === "heavy_tug::base_link");
+    const tq = turnPose10.orientation;
+    const turnYawDeg = Math.atan2(2 * (tq.w * tq.z + tq.x * tq.y), 1 - 2 * (tq.y * tq.y + tq.z * tq.z)) * 180 / Math.PI;
+    assert.ok(Math.abs(turnYawDeg) > 35.0, `Expected heavy_tug to turn >35deg in 2s, got ${turnYawDeg.toFixed(1)}deg`);
+    assert.equal(portEvents.errors.length, 0, `Worker errors during TEST 10: ${JSON.stringify(portEvents.errors)}`);
+    console.log(
+      `[TEST 10] Concave hollow room + heavy Tugbot verified: at-rest zJitter=${(zJitter10 * 1000).toFixed(2)}mm, ` +
+      `drive2s x=+${fwdPose10.position.x.toFixed(3)}m, wall-stop x=${wallPose10.position.x.toFixed(3)}m (<5.8m), ` +
+      `turn2s yaw=${turnYawDeg.toFixed(1)}deg`
+    );
+
+    console.log("ALL PHASE W3 + UPSTREAM PLUGIN + UPLOAD + SET_POSE + LOG + CONCAVE ROOM WORKER SMOKE TESTS PASSED!");
   } finally {
     clearInterval(poller);
     channel.port1.close();
