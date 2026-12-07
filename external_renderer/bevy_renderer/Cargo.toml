@@ -15,17 +15,32 @@ path = "src/main.rs"
 [dependencies]
 bevy = { version = "0.20.1", default-features = false, features = [
     "std",
-    "default_app",
-    "3d_api",
-    "3d_bevy_render",
+    "async_executor",
+    "bevy_asset",
+    "bevy_log",
+    "reflect_auto_register",
+    "bevy_camera",
+    "bevy_color",
+    "bevy_image",
+    "bevy_mesh",
+    "bevy_shader",
+    "bevy_material",
+    "bevy_window",
+    "bevy_light",
+    "bevy_mikktspace",
+    "bevy_render",
+    "bevy_core_pipeline",
+    "bevy_anti_alias",
+    "bevy_gltf",
+    "bevy_pbr",
+    "bevy_post_process",
     "scene",
     "png",
     "jpeg",
     "hdr",
+    "ktx2",
+    "zstd_rust",
     "tonemapping_luts",
-    "smaa_luts",
-    "area_light_luts",
-    "bluenoise_texture",
     "pbr_transmission_textures",
 ] }
 bytemuck = { version = "1.25.2", features = ["derive"] }
@@ -33,7 +48,13 @@ crossbeam-channel = "0.5.17"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "hdr"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-bevy = { version = "0.20.1", default-features = false, features = ["3d", "experimental_pbr_pcss"] }
+bevy = { version = "0.20.1", default-features = false, features = [
+    "3d",
+    "experimental_pbr_pcss",
+    "area_light_luts",
+    "bluenoise_texture",
+    "smaa_luts",
+] }
 wgpu = { version = "30", default-features = false }
 wgpu-hal = { version = "30", default-features = false }
 
@@ -91,6 +112,15 @@ cc = "1.5.1"
 [profile.release]
 opt-level = 3
 lto = "thin"
+strip = "symbols"
+
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
 
 [package.metadata.wasm-pack.profile.release]
 wasm-opt = false
