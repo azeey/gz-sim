@@ -42,6 +42,7 @@ bevy = { version = "0.20.1", default-features = false, features = [
     "zstd_rust",
     "tonemapping_luts",
     "pbr_transmission_textures",
+    "bluenoise_texture",
 ] }
 bytemuck = { version = "1.25.2", features = ["derive"] }
 crossbeam-channel = "0.5.17"
@@ -52,7 +53,6 @@ bevy = { version = "0.20.1", default-features = false, features = [
     "3d",
     "experimental_pbr_pcss",
     "area_light_luts",
-    "bluenoise_texture",
     "smaa_luts",
 ] }
 wgpu = { version = "30", default-features = false }

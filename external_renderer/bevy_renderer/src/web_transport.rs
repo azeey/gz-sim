@@ -128,11 +128,15 @@ pub fn extract_url_origin(url: &str) -> Option<&str> {
     }
 }
 
-/// Turn a relative `/assets/r/...` or absolute `http(s)://...` URL into an absolute
-/// HTTP(S) URL anchored against `asset_base_url`.
+/// Turn a relative `/assets/r/...`, `blob:...`, `data:...`, or absolute `http(s)://...` URL
+/// into a canonical fetchable URL anchored against `asset_base_url`.
 pub fn resolve_canonical_http_url(asset_base_url: &str, url: &str) -> String {
     let u = url.trim();
-    if u.starts_with("http://") || u.starts_with("https://") {
+    if u.starts_with("http://")
+        || u.starts_with("https://")
+        || u.starts_with("blob:")
+        || u.starts_with("data:")
+    {
         return u.to_string();
     }
     let base = asset_base_url.trim().trim_end_matches('/');
@@ -152,7 +156,11 @@ pub fn resolve_canonical_http_url(asset_base_url: &str, url: &str) -> String {
 /// Build the bridge `/assets/resolve?uri=...` URL for any host/SDF/model/file URI.
 pub fn build_asset_resolve_url(asset_base_url: &str, uri: &str, json_mode: bool) -> String {
     let trimmed = uri.trim();
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+    if trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("blob:")
+        || trimmed.starts_with("data:")
+    {
         return trimmed.to_string();
     }
     if trimmed.starts_with("/assets/") {
@@ -216,9 +224,11 @@ pub fn extract_json_string_field(json: &str, key: &str) -> Option<String> {
 mod wasm_impl {
     use std::cell::RefCell;
     use std::collections::HashSet;
+    use std::path::Path;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
 
+    use bevy::asset::io::memory::Dir as MemoryAssetDir;
     use bevy::platform::time::Instant;
     use bevy::prelude::*;
     use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
@@ -680,20 +690,25 @@ mod wasm_impl {
         },
     }
 
-    /// Deduplicated asynchronous HTTP asset fetcher for browser Wasm.
+    /// Deduplicated asynchronous HTTP / `blob:` asset fetcher for browser Wasm.
     #[derive(Resource)]
     pub struct WebAssetQueue {
         pub asset_base_url: String,
+        mem_dir: MemoryAssetDir,
+        next_mem_id: Arc<AtomicU64>,
         tx: Sender<WebAssetEvent>,
         pub rx: Receiver<WebAssetEvent>,
         in_flight_gltf: HashSet<String>,
         in_flight_mesh: HashSet<String>,
         in_flight_tex: HashSet<(String, bool)>,
+        ephemeral_gltf: HashSet<String>,
+        ephemeral_mesh: HashSet<String>,
+        ephemeral_tex: HashSet<(String, bool)>,
         in_flight_hdr: Arc<Mutex<HashSet<String>>>,
     }
 
     impl WebAssetQueue {
-        pub fn new(asset_base_url: String) -> Self {
+        pub fn new(asset_base_url: String, mem_dir: MemoryAssetDir) -> Self {
             let normalized = if asset_base_url.trim().is_empty() {
                 web_sys::window()
                     .and_then(|w| w.location().origin().ok())
@@ -712,18 +727,47 @@ mod wasm_impl {
             let (tx, rx) = unbounded();
             Self {
                 asset_base_url: normalized,
+                mem_dir,
+                next_mem_id: Arc::new(AtomicU64::new(1)),
                 tx,
                 rx,
                 in_flight_gltf: HashSet::new(),
                 in_flight_mesh: HashSet::new(),
                 in_flight_tex: HashSet::new(),
+                ephemeral_gltf: HashSet::new(),
+                ephemeral_mesh: HashSet::new(),
+                ephemeral_tex: HashSet::new(),
                 in_flight_hdr: Arc::new(Mutex::new(HashSet::new())),
+            }
+        }
+
+        /// Store raw asset bytes (e.g. a `.glb` / `.gltf` fetched from a browser `blob:` URL
+        /// produced by `ZipWorldLoader`) into the registered `"mem"` `MemoryAssetReader` and
+        /// return a `mem://u<id>.<ext>` asset path loadable by Bevy's native `AssetServer`.
+        pub fn insert_mem_asset(&self, ext: &str, bytes: Vec<u8>) -> String {
+            let id = self.next_mem_id.fetch_add(1, Ordering::Relaxed);
+            let filename = format!("u{id}.{ext}");
+            self.mem_dir.insert_asset(Path::new(&filename), bytes);
+            format!("mem://{filename}")
+        }
+
+        /// Clear in-flight tracking for ephemeral (`blob:` / `data:`) assets on world reload
+        /// so re-uploading a `.zip` with identical `model://` URIs always fetches fresh blobs.
+        pub fn clear_ephemeral_cache(&mut self) {
+            for u in self.ephemeral_gltf.drain() {
+                self.in_flight_gltf.remove(&u);
+            }
+            for u in self.ephemeral_mesh.drain() {
+                self.in_flight_mesh.remove(&u);
+            }
+            for k in self.ephemeral_tex.drain() {
+                self.in_flight_tex.remove(&k);
             }
         }
 
         /// Ask `globalThis.__gzResolveAssetUrl(rawUri)` (backed by static `asset-map.json`
         /// on Netlify / serverless deploys) to resolve an asset URI directly to `/assets/...`
-        /// without invoking `/assets/resolve`.
+        /// or `blob:...` without invoking `/assets/resolve`.
         fn try_js_resolve_asset_url(raw_uri: &str) -> Option<String> {
             let trimmed = raw_uri.trim();
             if trimmed.is_empty() {
@@ -760,9 +804,9 @@ mod wasm_impl {
         }
 
         /// Resolve a raw URI into `(fetch_url, is_direct_static_url)`.
-        /// Checks `globalThis.__gzResolveAssetUrl` first so static Netlify builds never
-        /// touch `/assets/resolve`, then checks already-direct URLs, then falls back to
-        /// `/assets/resolve?uri=...` for live `ws_bridge` / dev servers.
+        /// Checks `globalThis.__gzResolveAssetUrl` first so static Netlify builds and uploaded
+        /// `.zip` `blob:` assets never touch `/assets/resolve`, then checks already-direct URLs,
+        /// then falls back to `/assets/resolve?uri=...` for live `ws_bridge` / dev servers.
         fn resolve_web_asset_url(
             asset_base_url: &str,
             raw_uri: &str,
@@ -771,6 +815,9 @@ mod wasm_impl {
             let trimmed = raw_uri.trim();
             if let Some(mapped) = Self::try_js_resolve_asset_url(trimmed) {
                 return (resolve_canonical_http_url(asset_base_url, &mapped), true);
+            }
+            if trimmed.starts_with("blob:") || trimmed.starts_with("data:") {
+                return (trimmed.to_string(), true);
             }
             if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
                 if !trimmed.contains("/assets/resolve") {
@@ -790,7 +837,41 @@ mod wasm_impl {
             let uri_owned = uri.to_string();
             let tx = self.tx.clone();
             let (resolved_url, is_direct) = Self::resolve_web_asset_url(&base, &uri_owned, true);
+            if resolved_url.starts_with("blob:") || resolved_url.starts_with("data:") {
+                self.ephemeral_gltf.insert(uri_owned.clone());
+                let mem_dir = self.mem_dir.clone();
+                let next_mem_id = self.next_mem_id.clone();
+                wasm_bindgen_futures::spawn_local(async move {
+                    match fetch_bytes(&resolved_url).await {
+                        Ok((_, bytes)) => {
+                            let is_glb = bytes.starts_with(b"glTF")
+                                || !bytes
+                                    .iter()
+                                    .copied()
+                                    .find(|b| !b.is_ascii_whitespace())
+                                    .is_some_and(|b| b == b'{');
+                            let ext = if is_glb { "glb" } else { "gltf" };
+                            let id = next_mem_id.fetch_add(1, Ordering::Relaxed);
+                            let filename = format!("u{id}.{ext}");
+                            mem_dir.insert_asset(Path::new(&filename), bytes);
+                            let _ = tx.send(WebAssetEvent::GltfResolved {
+                                uri: uri_owned,
+                                canonical_url: format!("mem://{filename}"),
+                            });
+                        }
+                        Err(err) => {
+                            warn!(
+                                "[bevy-v2-web] Failed to fetch blob glTF '{uri_owned}' ({resolved_url}): {err}"
+                            );
+                        }
+                    }
+                });
+                return;
+            }
             if is_direct {
+                if resolved_url.contains("/__gz_virtual/") {
+                    self.ephemeral_gltf.insert(uri_owned.clone());
+                }
                 let _ = tx.send(WebAssetEvent::GltfResolved {
                     uri: uri_owned,
                     canonical_url: resolved_url,
@@ -824,6 +905,12 @@ mod wasm_impl {
                 return;
             }
             let (url, _) = Self::resolve_web_asset_url(&self.asset_base_url, uri, false);
+            if url.starts_with("blob:")
+                || url.starts_with("data:")
+                || url.contains("/__gz_virtual/")
+            {
+                self.ephemeral_mesh.insert(uri.to_string());
+            }
             let uri_owned = uri.to_string();
             let tx = self.tx.clone();
             wasm_bindgen_futures::spawn_local(async move {
@@ -847,6 +934,12 @@ mod wasm_impl {
                 return;
             }
             let (url, _) = Self::resolve_web_asset_url(&self.asset_base_url, uri, false);
+            if url.starts_with("blob:")
+                || url.starts_with("data:")
+                || url.contains("/__gz_virtual/")
+            {
+                self.ephemeral_tex.insert((uri.to_string(), is_srgb));
+            }
             let uri_owned = uri.to_string();
             let tx = self.tx.clone();
             wasm_bindgen_futures::spawn_local(async move {
@@ -904,7 +997,9 @@ mod wasm_impl {
         let win = web_sys::window().ok_or_else(|| "no browser window".to_string())?;
         let opts = RequestInit::new();
         opts.set_method("GET");
-        opts.set_mode(RequestMode::Cors);
+        if !url.starts_with("blob:") && !url.starts_with("data:") {
+            opts.set_mode(RequestMode::Cors);
+        }
         let req = Request::new_with_str_and_init(url, &opts)
             .map_err(|e| format!("Request::new failed: {:?}", e))?;
         let resp_val = JsFuture::from(win.fetch_with_request(&req))
@@ -998,6 +1093,17 @@ mod tests {
         assert_eq!(
             extract_resolve_uri_param("/assets/warehouse/simple_warehouse.glb"),
             None
+        );
+        assert_eq!(
+            resolve_canonical_http_url(
+                "http://127.0.0.1:8080",
+                "blob:http://127.0.0.1:8080/550e8400-e29b-41d4-a716-446655440000"
+            ),
+            "blob:http://127.0.0.1:8080/550e8400-e29b-41d4-a716-446655440000"
+        );
+        assert_eq!(
+            build_asset_resolve_url("http://127.0.0.1:8080", "data:model/gltf-binary;base64,AAA", true),
+            "data:model/gltf-binary;base64,AAA"
         );
     }
 }

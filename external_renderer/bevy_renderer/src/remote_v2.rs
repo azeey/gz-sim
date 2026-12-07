@@ -38,7 +38,6 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-#[cfg(not(target_arch = "wasm32"))]
 use bevy::anti_alias::taa::TemporalAntiAliasing;
 use bevy::asset::RenderAssetUsages;
 #[cfg(not(target_arch = "wasm32"))]
@@ -50,9 +49,9 @@ use bevy::camera::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 use bevy::camera::ShadowLodOrigin;
-use bevy::core_pipeline::prepass::{DepthPrepass, ViewPrepassTextures};
-#[cfg(not(target_arch = "wasm32"))]
-use bevy::core_pipeline::prepass::{MotionVectorPrepass, NormalPrepass};
+use bevy::core_pipeline::prepass::{
+    DepthPrepass, MotionVectorPrepass, NormalPrepass, ViewPrepassTextures,
+};
 use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::gltf::GltfAssetLabel;
 use bevy::image::{ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor};
@@ -70,11 +69,10 @@ use bevy::pbr::{
     ScreenSpaceTransmissionQuality,
 };
 #[cfg(target_arch = "wasm32")]
-use bevy::pbr::AtmosphereSettings;
+use bevy::pbr::{AtmosphereSettings, ScreenSpaceAmbientOcclusion};
 use bevy::platform::time::Instant;
 use bevy::post_process::bloom::Bloom;
 use bevy::prelude::*;
-#[cfg(not(target_arch = "wasm32"))]
 use bevy::render::camera::{MipBias, TemporalJitter};
 use bevy::render::extract_resource::{ExtractResource, ExtractResourcePlugin};
 use bevy::render::render_asset::RenderAssets;
@@ -96,13 +94,13 @@ use crate::camera_control::{MainViewportCamera, ViewportEnabled};
 use crate::embedded_ffi::{InProcApiHandle, InProcQueryable, InProcSubscription, parse_v2_endpoint};
 use crate::env_map::{bevy_to_gz_dir, gz_to_bevy_dir};
 use crate::gi_bake::GiBakeState;
-use crate::protocol::{QUALITY_AGX, QUALITY_BLOOM, QUALITY_IBL, QUALITY_MSAA, QUALITY_SHADOWS};
-#[cfg(not(target_arch = "wasm32"))]
-use crate::protocol::QUALITY_SSAO;
+use crate::protocol::{
+    QUALITY_AGX, QUALITY_BLOOM, QUALITY_IBL, QUALITY_MSAA, QUALITY_SHADOWS, QUALITY_SSAO,
+};
 use crate::protocol_v2::*;
-use crate::quality::{EnvMapOverride, EnvironmentSunLight, QualityState, QualityTier};
-#[cfg(not(target_arch = "wasm32"))]
-use crate::quality::SSAO_RADIUS;
+use crate::quality::{
+    EnvMapOverride, EnvironmentSunLight, QualityState, QualityTier, SSAO_RADIUS,
+};
 use crate::scene_sync::{SceneSyncState, SdfLightMeta};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::sensor_ring::{
@@ -5871,23 +5869,23 @@ impl V2ServerState {
                         guess_asset_kind(uri)
                     };
                     if !uri.is_empty() {
-                        match kind {
-                            AssetKind::MeshGltf => {
-                                is_gltf = true;
-                                if let Some(canonical_url) = self.web_resolved_gltf_urls.get(uri) {
-                                    let scene_handle: Handle<WorldAsset> = asset_server.load(
-                                        GltfAssetLabel::Scene(0).from_asset(canonical_url.clone()),
-                                    );
-                                    let ge = commands
-                                        .spawn((
-                                            WorldAssetRoot(scene_handle),
-                                            Transform::IDENTITY,
-                                            meta.clone(),
-                                            ChildOf(node_entity),
-                                        ))
-                                        .id();
-                                    mesh_child = Some(ge);
-                                } else {
+                        if let Some(canonical_url) = self.web_resolved_gltf_urls.get(uri) {
+                            is_gltf = true;
+                            let scene_handle: Handle<WorldAsset> = asset_server
+                                .load(GltfAssetLabel::Scene(0).from_asset(canonical_url.clone()));
+                            let ge = commands
+                                .spawn((
+                                    WorldAssetRoot(scene_handle),
+                                    Transform::IDENTITY,
+                                    meta.clone(),
+                                    ChildOf(node_entity),
+                                ))
+                                .id();
+                            mesh_child = Some(ge);
+                        } else {
+                            match kind {
+                                AssetKind::MeshGltf => {
+                                    is_gltf = true;
                                     self.pending_web_gltf
                                         .entry(uri.to_string())
                                         .or_default()
@@ -5899,35 +5897,8 @@ impl V2ServerState {
                                         });
                                     web_assets.request_gltf_resolve(uri);
                                 }
-                            }
-                            AssetKind::MeshObj | AssetKind::MeshStl | AssetKind::MeshCollada => {
-                                if let Some(mh) = self.mesh_uri_cache.get(uri).cloned() {
-                                    mesh_child = Some(spawn_mesh_child(
-                                        mh,
-                                        Quat::IDENTITY,
-                                        false,
-                                        commands,
-                                        materials,
-                                    ));
-                                } else {
-                                    self.pending_web_meshes
-                                        .entry(uri.to_string())
-                                        .or_default()
-                                        .push(PendingWebMesh {
-                                            ns_prefix: ns_prefix.to_string(),
-                                            node_id: n.node_id,
-                                            node_entity,
-                                            kind,
-                                            spec: n.clone(),
-                                            meta: meta.clone(),
-                                        });
-                                    web_assets.request_mesh_bytes(uri);
-                                }
-                            }
-                            _ => {
-                                if n.has_inline_mesh {
-                                    if let Some(m) = build_inline_mesh(&n.inline_mesh) {
-                                        let mh = meshes.add(m);
+                                AssetKind::MeshObj | AssetKind::MeshStl | AssetKind::MeshCollada => {
+                                    if let Some(mh) = self.mesh_uri_cache.get(uri).cloned() {
                                         mesh_child = Some(spawn_mesh_child(
                                             mh,
                                             Quat::IDENTITY,
@@ -5935,6 +5906,33 @@ impl V2ServerState {
                                             commands,
                                             materials,
                                         ));
+                                    } else {
+                                        self.pending_web_meshes
+                                            .entry(uri.to_string())
+                                            .or_default()
+                                            .push(PendingWebMesh {
+                                                ns_prefix: ns_prefix.to_string(),
+                                                node_id: n.node_id,
+                                                node_entity,
+                                                kind,
+                                                spec: n.clone(),
+                                                meta: meta.clone(),
+                                            });
+                                        web_assets.request_mesh_bytes(uri);
+                                    }
+                                }
+                                _ => {
+                                    if n.has_inline_mesh {
+                                        if let Some(m) = build_inline_mesh(&n.inline_mesh) {
+                                            let mh = meshes.add(m);
+                                            mesh_child = Some(spawn_mesh_child(
+                                                mh,
+                                                Quat::IDENTITY,
+                                                false,
+                                                commands,
+                                                materials,
+                                            ));
+                                        }
                                     }
                                 }
                             }
@@ -7877,10 +7875,7 @@ impl V2ServerState {
         {
             enabled |= FEATURE_IBL;
         }
-        #[cfg(not(target_arch = "wasm32"))]
         let ssao_on = (quality.flags & QUALITY_SSAO) != 0;
-        #[cfg(target_arch = "wasm32")]
-        let ssao_on = false;
         if ssao_on {
             enabled |= FEATURE_SSAO;
         }
@@ -7906,7 +7901,7 @@ impl V2ServerState {
         let (supported_features, backend_name) = (FEATURE_ALL_BEVY, "Bevy 0.20".to_string());
         #[cfg(target_arch = "wasm32")]
         let (supported_features, backend_name) = (
-            FEATURE_ALL_BEVY & !(FEATURE_SSAO | FEATURE_GI),
+            FEATURE_ALL_BEVY & !FEATURE_GI,
             "Bevy 0.20 WebGPU".to_string(),
         );
         RendererSettings {
@@ -7973,7 +7968,6 @@ impl V2ServerState {
                 }
 
                 // SSAO+TAA and 4x MSAA are mutually exclusive in Bevy (SSAO requires Msaa::Off).
-                #[cfg(not(target_arch = "wasm32"))]
                 {
                     let ssao_req_on = (mask & FEATURE_SSAO) != 0 && (vals & FEATURE_SSAO) != 0;
                     let ssao_req_off = (mask & FEATURE_SSAO) != 0 && (vals & FEATURE_SSAO) == 0;
@@ -7990,16 +7984,6 @@ impl V2ServerState {
                             quality.flags |= QUALITY_MSAA;
                             quality.flags &= !QUALITY_SSAO;
                         } else if msaa_req_off {
-                            quality.flags &= !QUALITY_MSAA;
-                        }
-                    }
-                }
-                #[cfg(target_arch = "wasm32")]
-                {
-                    if (mask & FEATURE_MSAA) != 0 {
-                        if (vals & FEATURE_MSAA) != 0 {
-                            quality.flags |= QUALITY_MSAA;
-                        } else {
                             quality.flags &= !QUALITY_MSAA;
                         }
                     }
@@ -8291,6 +8275,7 @@ impl V2ServerState {
         commands: &mut Commands,
         sync: &mut SceneSyncState,
         quality: &mut QualityState,
+        web_assets: &mut WebAssetQueue,
     ) {
         let ns_keys: Vec<String> = self.namespaces.keys().cloned().collect();
         for ns in ns_keys {
@@ -8302,6 +8287,20 @@ impl V2ServerState {
         self.world_epoch = self.world_epoch.wrapping_add(1).max(1);
         self.world_latest_seq = 0;
         self.deferred_sensor_batches.clear();
+        // Drop ephemeral in-memory / blob / virtual-upload asset cache entries so re-uploading
+        // custom .zip worlds never reuses stale URLs while static /assets/... stay warm.
+        self.web_resolved_gltf_urls.retain(|_, v| {
+            !v.starts_with("mem://")
+                && !v.starts_with("blob:")
+                && !v.starts_with("data:")
+                && !v.contains("/__gz_virtual/")
+        });
+        self.pending_web_gltf.clear();
+        self.pending_web_meshes.clear();
+        self.pending_web_textures.clear();
+        self.mesh_uri_cache.clear();
+        self.tex_cache.clear();
+        web_assets.clear_ephemeral_cache();
         self.cfg.endpoint = "sab://local".to_string();
         self.transport = V2Transport::open(&self.cfg.session, &self.cfg.endpoint);
         sync.geometry_version = sync.geometry_version.wrapping_add(1);
@@ -8940,10 +8939,7 @@ pub(crate) fn apply_v2_camera_quality(
 ) {
     let use_agx = (quality.flags & QUALITY_AGX) != 0;
     let use_bloom = is_viewport && (quality.flags & QUALITY_BLOOM) != 0;
-    #[cfg(not(target_arch = "wasm32"))]
     let use_ssao = is_viewport && (quality.flags & QUALITY_SSAO) != 0;
-    #[cfg(target_arch = "wasm32")]
-    let use_ssao = false;
     let use_msaa = is_viewport && (quality.flags & QUALITY_MSAA) != 0 && !use_ssao;
     let use_ibl = (quality.flags & QUALITY_IBL) != 0;
     let ibl_forced_off = quality.env_map_override == EnvMapOverride::Disabled
@@ -8959,12 +8955,9 @@ pub(crate) fn apply_v2_camera_quality(
     // target allocation, tile flush, and full-screen `tonemapping_pass`.
     let need_hdr = is_viewport || (!is_depth_only && want_sky);
 
-    #[cfg(not(target_arch = "wasm32"))]
     let ao_radius = gi
         .map(|g| g.ambient_occlusion_radius(SSAO_RADIUS))
         .unwrap_or(SSAO_RADIUS);
-    #[cfg(target_arch = "wasm32")]
-    let _ = gi;
 
     let tonemapping = match tonemapper_override.map(|s| s.to_ascii_lowercase()).as_deref() {
         Some("none") => Tonemapping::None,
@@ -9005,7 +8998,6 @@ pub(crate) fn apply_v2_camera_quality(
     }
 
     if is_viewport {
-        #[cfg(not(target_arch = "wasm32"))]
         if use_ssao {
             ecmd.insert((
                 Msaa::Off,
@@ -9025,10 +9017,6 @@ pub(crate) fn apply_v2_camera_quality(
                 .remove::<NormalPrepass>()
                 .remove::<MotionVectorPrepass>()
                 .insert(if use_msaa { Msaa::Sample4 } else { Msaa::Off });
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            ecmd.insert(if use_msaa { Msaa::Sample4 } else { Msaa::Off });
         }
     } else {
         ecmd.insert(Msaa::Off);
@@ -11472,6 +11460,50 @@ pub(crate) fn drain_web_assets_system(
             } => {
                 let waiters = state.pending_web_meshes.remove(&uri).unwrap_or_default();
                 if waiters.is_empty() {
+                    continue;
+                }
+                // If ZipWorldLoader converted a .dae/.obj into binary GLB (magic "glTF")
+                // under the original model://... URI, load it through Bevy's native GltfLoader!
+                if bytes.starts_with(b"glTF") {
+                    let mem_url = web_assets.insert_mem_asset("glb", bytes);
+                    state
+                        .web_resolved_gltf_urls
+                        .insert(uri.clone(), mem_url.clone());
+                    let mut spawned_any = false;
+                    for w in waiters {
+                        let is_live = state
+                            .namespaces
+                            .get(&w.ns_prefix)
+                            .and_then(|ns| ns.nodes.get(&w.node_id))
+                            .is_some_and(|r| r.entity == w.node_entity);
+                        if !is_live {
+                            continue;
+                        }
+                        let scene_handle: Handle<WorldAsset> =
+                            asset_server.load(GltfAssetLabel::Scene(0).from_asset(mem_url.clone()));
+                        let ge = commands
+                            .spawn((
+                                WorldAssetRoot(scene_handle),
+                                Transform::IDENTITY,
+                                w.meta,
+                                ChildOf(w.node_entity),
+                            ))
+                            .id();
+                        if let Some(rec) = state
+                            .namespaces
+                            .get_mut(&w.ns_prefix)
+                            .and_then(|ns| ns.nodes.get_mut(&w.node_id))
+                        {
+                            rec.mesh_child = Some(ge);
+                            rec.is_gltf = true;
+                        }
+                        spawned_any = true;
+                    }
+                    if spawned_any {
+                        sync.geometry_version = sync.geometry_version.wrapping_add(1);
+                        state.visual_flags_epoch = state.visual_flags_epoch.wrapping_add(1);
+                        info!("[bevy-v2-web] Loaded converted GLB mesh '{uri}' -> '{mem_url}'");
+                    }
                     continue;
                 }
                 let kind = waiters

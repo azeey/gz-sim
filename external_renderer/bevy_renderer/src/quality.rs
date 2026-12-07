@@ -98,24 +98,11 @@ impl QualityTier {
     }
 
     pub fn default_flags(self) -> u32 {
-        #[cfg(target_arch = "wasm32")]
-        {
-            match self {
-                Self::Low => QUALITY_IBL | QUALITY_AGX,
-                Self::Medium => QUALITY_IBL | QUALITY_AGX | QUALITY_SHADOWS,
-                Self::High | Self::Ultra => {
-                    QUALITY_IBL | QUALITY_AGX | QUALITY_SHADOWS | QUALITY_MSAA
-                }
-            }
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            match self {
-                Self::Low => QUALITY_IBL | QUALITY_AGX,
-                Self::Medium => QUALITY_IBL | QUALITY_AGX | QUALITY_SHADOWS,
-                Self::High => QUALITY_IBL | QUALITY_AGX | QUALITY_SHADOWS | QUALITY_SSAO,
-                Self::Ultra => QUALITY_IBL | QUALITY_AGX | QUALITY_SHADOWS | QUALITY_SSAO,
-            }
+        match self {
+            Self::Low => QUALITY_IBL | QUALITY_AGX,
+            Self::Medium => QUALITY_IBL | QUALITY_AGX | QUALITY_SHADOWS,
+            Self::High => QUALITY_IBL | QUALITY_AGX | QUALITY_SHADOWS | QUALITY_SSAO,
+            Self::Ultra => QUALITY_IBL | QUALITY_AGX | QUALITY_SHADOWS | QUALITY_SSAO,
         }
     }
 
@@ -332,7 +319,7 @@ pub fn apply_quality_settings_system(
     let viewport_active = vp_enabled.map(|v| v.0).unwrap_or(true);
     let flags = quality.flags;
     let use_ibl = (flags & QUALITY_IBL) != 0;
-    let use_ssao = cfg!(not(target_arch = "wasm32")) && (flags & QUALITY_SSAO) != 0;
+    let use_ssao = (flags & QUALITY_SSAO) != 0;
     let use_bloom = (flags & QUALITY_BLOOM) != 0;
     let use_agx = (flags & QUALITY_AGX) != 0;
     let use_shadows = (flags & QUALITY_SHADOWS) != 0;

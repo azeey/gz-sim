@@ -13,8 +13,11 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use bevy::asset::{AssetEventSystems, AssetMetaCheck};
+use bevy::anti_alias::taa::TemporalAntiAliasing;
+use bevy::asset::io::memory::{Dir as MemoryAssetDir, MemoryAssetReader};
 use bevy::asset::io::web::WebAssetPlugin;
+use bevy::asset::io::AssetSourceBuilder;
+use bevy::asset::{AssetEventSystems, AssetMetaCheck};
 use bevy::camera::{Exposure, Hdr, ShadowLodOrigin};
 use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::gltf::GltfPlugin;
@@ -37,9 +40,9 @@ use crate::env_map::{gz_to_bevy_dir, synthesize_studio_environment};
 use crate::gi_bake::GiBakeState;
 use crate::mipmap::{self, MipmapConfig};
 use crate::protocol_v2::{
-    FEATURE_ALL_BEVY, FEATURE_GI, FEATURE_SSAO, GZ_VISIBILITY_GUI, Pose3d,
-    RENDERER_OP_RESET_DEFAULTS, RENDERER_OP_SET_FEATURES, RENDERER_OP_SET_TIER, RayPickReply,
-    RendererSettingsRequest, SceneMetaEntry,
+    FEATURE_ALL_BEVY, FEATURE_GI, GZ_VISIBILITY_GUI, Pose3d, RENDERER_OP_RESET_DEFAULTS,
+    RENDERER_OP_SET_FEATURES, RENDERER_OP_SET_TIER, RayPickReply, RendererSettingsRequest,
+    SceneMetaEntry,
 };
 use crate::quality::{
     EnvMapOverride, EnvMapOneShotPlugin, QualityState, QualityTier, apply_quality_settings_system,
@@ -122,7 +125,7 @@ struct WebSharedBridge {
 
 impl Default for WebSharedBridge {
     fn default() -> Self {
-        let supported = FEATURE_ALL_BEVY & !(FEATURE_SSAO | FEATURE_GI);
+        let supported = FEATURE_ALL_BEVY & !FEATURE_GI;
         Self {
             cmds: Vec::new(),
             settings_json: format!(
@@ -443,7 +446,7 @@ fn spawn_web_viewport_camera_system(
             ev100: quality.exposure_ev,
         },
         Tonemapping::AgX,
-        Msaa::Sample4,
+        Msaa::Off,
         Projection::Perspective(PerspectiveProjection {
             fov: vfov.clamp(0.05, 3.0),
             aspect_ratio: aspect,
@@ -543,7 +546,10 @@ fn web_bridge_input_system(
     mut web_assets: ResMut<WebAssetQueue>,
     mut orbit: ResMut<OrbitCameraState>,
     mut overlay: ResMut<WebOverlayState>,
-    mut cam_q: Query<(&mut Transform, &mut Projection), With<MainViewportCamera>>,
+    mut cam_q: Query<
+        (&mut Transform, &mut Projection, Option<&mut TemporalAntiAliasing>),
+        With<MainViewportCamera>,
+    >,
     win_q: Query<&Window, With<PrimaryWindow>>,
 ) {
     let cmds: Vec<WebCmd> = if let Ok(mut g) = bridge().lock() {
@@ -552,6 +558,7 @@ fn web_bridge_input_system(
         Vec::new()
     };
 
+    let mut reset_taa_history = false;
     for cmd in cmds {
         match cmd {
             WebCmd::SetQualityTier(tier_str) => {
@@ -603,12 +610,14 @@ fn web_bridge_input_system(
             }
             WebCmd::SetCameraPose { pos_gz, quat_gz } => {
                 orbit.set_from_gz_pose(pos_gz, quat_gz, None);
+                reset_taa_history = true;
             }
             WebCmd::OrbitPanZoom { mode, dx, dy } => {
                 orbit.apply_orbit_pan_zoom(mode, dx, dy);
             }
             WebCmd::ResetCamera => {
                 orbit.reset();
+                reset_taa_history = true;
             }
             WebCmd::SetSelectedEntity(ent_opt) => {
                 overlay.selected_entity_id = ent_opt;
@@ -623,10 +632,11 @@ fn web_bridge_input_system(
                 overlay.force_end_gz = end_gz;
             }
             WebCmd::ReattachSab => {
-                state.reattach_sab_transport(&mut commands, &mut sync, &mut quality);
+                state.reattach_sab_transport(&mut commands, &mut sync, &mut quality, &mut web_assets);
                 overlay.selected_entity_id = None;
                 overlay.cached_entries.clear();
                 overlay.cached_meta_geom_ver = u64::MAX;
+                reset_taa_history = true;
             }
         }
     }
@@ -637,10 +647,15 @@ fn web_bridge_input_system(
         .map(|win| (win.width().max(1.0), win.height().max(1.0)))
         .unwrap_or((1280.0, 720.0));
     let aspect = (w / h).max(0.05);
-    if let Ok((mut tf, mut proj)) = cam_q.single_mut() {
+    if let Ok((mut tf, mut proj, taa_opt)) = cam_q.single_mut() {
         if orbit.dirty {
             *tf = orbit.compute_transform();
             orbit.dirty = false;
+        }
+        if reset_taa_history {
+            if let Some(mut taa) = taa_opt {
+                taa.reset = true;
+            }
         }
         let vfov = (2.0 * ((orbit.hfov_rad * 0.5).tan() / aspect).atan()).clamp(0.05, 3.0);
         if let Projection::Perspective(ref mut p) = *proj {
@@ -978,14 +993,27 @@ fn launch_bevy_v2_app(
             ..default()
         });
 
+    let mem_dir = MemoryAssetDir::default();
+    let mem_reader_dir = mem_dir.clone();
+
     let mut app = App::new();
-    app.add_plugins(default_plugins)
+    // Register in-memory "mem://" asset source BEFORE DefaultPlugins/AssetPlugin so
+    // uploaded .zip blob: assets (GLB / converted Collada .dae & .obj) load natively via GltfLoader.
+    app.register_asset_source(
+        "mem",
+        AssetSourceBuilder::new(move || {
+            Box::new(MemoryAssetReader {
+                root: mem_reader_dir.clone(),
+            })
+        }),
+    )
+        .add_plugins(default_plugins)
         .add_plugins(EnvMapOneShotPlugin)
         .add_plugins(RemoteV2Plugin { config: v2_cfg })
         .insert_resource(WebStartupConfig {
             env_map_url: env_map_url.to_string(),
         })
-        .insert_resource(WebAssetQueue::new(asset_base_url.to_string()))
+        .insert_resource(WebAssetQueue::new(asset_base_url.to_string(), mem_dir))
         .insert_resource(WebOverlayState::default())
         .insert_resource(OrbitCameraState::default())
         .insert_resource(ViewportEnabled(true))
