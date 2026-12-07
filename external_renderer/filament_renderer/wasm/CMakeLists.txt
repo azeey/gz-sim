@@ -125,7 +125,7 @@ target_link_libraries(gz_filament_renderer PRIVATE
 )
 
 set(EXPORTED_FUNCS
-  "'_malloc','_free','_gz_filament_start_sab','_gz_filament_set_env_map','_gz_filament_set_quality_tier','_gz_filament_set_feature','_gz_filament_set_exposure_ev','_gz_filament_set_ibl_intensity','_gz_filament_reset_defaults','_gz_filament_set_camera_pose','_gz_filament_orbit_pan_zoom','_gz_filament_reset_camera','_gz_filament_set_viewport_size','_gz_filament_set_selected_entity','_gz_filament_clear_selection','_gz_filament_set_force_arrow','_gz_filament_ray_pick','_gz_filament_unproject_drag_point','_gz_filament_get_renderer_settings_json','_gz_filament_get_live_stats_json','_gz_filament_get_sensor_stats_json','_gz_filament_get_scene_entities_json','_gz_filament_get_camera_pose_json','_gz_filament_on_fetch_single','_gz_filament_on_fetch_gltf'"
+  "'_malloc','_free','_gz_filament_start_sab','_gz_filament_set_env_map','_gz_filament_set_quality_tier','_gz_filament_set_feature','_gz_filament_set_exposure_ev','_gz_filament_set_ibl_intensity','_gz_filament_reset_defaults','_gz_filament_set_camera_pose','_gz_filament_orbit_pan_zoom','_gz_filament_reset_camera','_gz_filament_set_viewport_size','_gz_filament_set_selected_entity','_gz_filament_clear_selection','_gz_filament_set_force_arrow','_gz_filament_set_transform_gizmo','_gz_filament_get_entity_pose_json','_gz_filament_ray_pick','_gz_filament_unproject_drag_point','_gz_filament_get_renderer_settings_json','_gz_filament_get_live_stats_json','_gz_filament_get_sensor_stats_json','_gz_filament_get_scene_entities_json','_gz_filament_get_camera_pose_json','_gz_filament_on_fetch_single','_gz_filament_on_fetch_gltf'"
 )
 
 set_target_properties(gz_filament_renderer PROPERTIES

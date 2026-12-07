@@ -91,6 +91,12 @@ class FilamentWebApp
       bool _visible,
       float _sx, float _sy, float _sz,
       float _ex, float _ey, float _ez);
+  void SetTransformGizmo(
+      uint32_t _mode, bool _visible,
+      float _px, float _py, float _pz,
+      float _qx, float _qy, float _qz, float _qw,
+      float _scale, uint32_t _activeAxis);
+  std::string GetEntityPoseJson(uint64_t _entityId);
   std::string RayPickJson(float _u, float _v);
   std::string UnprojectDragPointJson(
       float _u, float _v, float _ax, float _ay, float _az);
@@ -308,6 +314,7 @@ class FilamentWebApp
   void MarkViewportDirty(int _frames = 2);
   void UpdateSelectionOverlay();
   void UpdateForceArrowOverlay();
+  void UpdateTransformGizmoOverlay();
   void RenderMainViewport();
 
   std::string canvasSelector_ = "#canvas";
@@ -354,6 +361,15 @@ class FilamentWebApp
   gz::math::Vector3d forceEndGz_{0.0, 0.0, 0.0};
   std::unique_ptr<fsrv::FilamentDynamicGeomHandle> forceArrowOverlay_;
   bool forceArrowDirty_ = false;
+
+  // Interactive Translate / Rotate 3D gizmo overlay (GUI-only layer, X-ray)
+  uint32_t gizmoMode_ = 0;
+  bool gizmoVisible_ = false;
+  gz::math::Pose3d gizmoPose_{gz::math::Pose3d::Zero};
+  float gizmoScale_ = 1.0f;
+  uint32_t gizmoActiveAxis_ = 0;
+  bool gizmoDirty_ = false;
+  std::unique_ptr<fsrv::FilamentDynamicGeomHandle> gizmoOverlay_;
 
   // Async HTTP fetch state
   uint32_t nextFetchId_ = 1;

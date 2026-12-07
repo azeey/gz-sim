@@ -345,6 +345,27 @@ class MessagePortNode
     this->PostRawJson(msg);
   }
 
+  public: static void PostLog(
+      const std::string &_level,
+      const std::string &_message,
+      const std::string &_source = "sim")
+  {
+    if (_message.empty())
+      return;
+    std::string msg = "{\"type\":\"log\",\"level\":\"";
+    msg += EscapeJson(_level);
+    msg += "\",\"source\":\"";
+    msg += EscapeJson(_source);
+    msg += "\",\"message\":\"";
+    msg += EscapeJson(_message);
+    msg += "\"}";
+#ifdef __EMSCRIPTEN__
+    EmPortPostJson(msg.c_str());
+#else
+    (void)msg;
+#endif
+  }
+
   public: static std::string EscapeJson(const std::string &_in)
   {
     std::string out;

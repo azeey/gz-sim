@@ -48,6 +48,7 @@ struct LinkRecord
   gz::math::Pose3d initialWorldPose;
   gz::math::Pose3d lastWorldPose;
   gz::math::Pose3d lastBroadcastPose;
+  bool forceEmitTransform = false;
 };
 
 struct ModelRecord
@@ -338,6 +339,7 @@ class WasmSimEngine
   private: uint32_t pendingForceSteps = 0;
   private: uint32_t sensorTimeoutMs = 250;
   private: double sensorBackoffUntilRealTime = 0.0;
+  private: size_t sensorRoundRobinCursor = 0;
   private: double lastStatsRealTime = -1.0;
   private: double lastPosePubRealTime = -1.0;
   private: double rtfWindowSim = 0.0;

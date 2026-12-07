@@ -618,6 +618,8 @@ async function main() {
     odomMsgs: [],
     cmdVelMsgs: [],
     reachedPoseMsgs: [],
+    replies: [],
+    logs: [],
     errors: [],
   };
 
@@ -625,6 +627,8 @@ async function main() {
     if (!msg) return;
     if (msg.type === "ready") portEvents.readyWorlds.push(msg);
     else if (msg.type === "scene_info") portEvents.sceneInfos.push(msg);
+    else if (msg.type === "rep") portEvents.replies.push(msg);
+    else if (msg.type === "log") portEvents.logs.push(msg);
     else if (msg.type === "error") portEvents.errors.push(msg);
     else if (msg.type === "pub") {
       if (msg.topic.endsWith("/stats")) portEvents.statsMsgs.push(msg);
@@ -1376,7 +1380,195 @@ async function main() {
       `default_sun injected, ${readyUp.warnings.length} clean warnings, 0 errors`
     );
 
-    console.log("ALL PHASE W3 + UPSTREAM PLUGIN + UPLOAD WORKER SMOKE TESTS PASSED!");
+    // -----------------------------------------------------------------------
+    // TEST 8: /world/<w>/set_pose (dynamic + static, paused, req + pub, reset)
+    //         AND Worker { type: "log", level, source: "sim", message } forwarding
+    // -----------------------------------------------------------------------
+    assert.ok(
+      portEvents.logs.some((l) => l.level === "info" && l.source === "sim" && l.message.includes("Loaded world 'shapes'")),
+      `Expected info sim log for shapes load, got ${portEvents.logs.length} logs`
+    );
+    assert.ok(
+      portEvents.logs.some((l) => l.level === "warn" && l.source === "sim" && l.message.includes("fancy.dae")),
+      "Expected warn sim log for .dae fallback collider"
+    );
+
+    const loadShapesPausedP = waitWorkerMsg((m) => m && m.type === "cmd_done" && m.cmd === "load_world");
+    channel.port1.postMessage({
+      type: "load_world",
+      worldName: "shapes",
+      sdfXml: fs.readFileSync(path.join(WORLDS_DIR, "shapes.sdf"), "utf8"),
+      paused: true,
+    });
+    const lspRes = await loadShapesPausedP;
+    assert.equal(lspRes.ok, 1, "Reloading shapes paused failed");
+    await new Promise((r) => setTimeout(r, 30));
+
+    // 8a. Dynamic model set_pose via req while PAUSED -> immediate GZR2 TransformUpdate + pose update
+    const deltasBeforeDyn = rendererStats.deltaBatches;
+    channel.port1.postMessage({
+      type: "req",
+      req_id: "sp_dyn_1",
+      service: "/world/shapes/set_pose",
+      data: {
+        name: "box",
+        position: { x: 2.5, y: -1.5, z: 1.75 },
+        orientation: { x: 0, y: 0, z: 0.7071068, w: 0.7071068 },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    const dynRep = portEvents.replies.find((r) => r.req_id === "sp_dyn_1");
+    assert.ok(dynRep && dynRep.ok && dynRep.data && dynRep.data.data === true, `Expected set_pose dynamic req reply, got ${JSON.stringify(dynRep)}`);
+    assert.ok(rendererStats.deltaBatches > deltasBeforeDyn, "Expected immediate GZR2 TransformUpdate for dynamic set_pose while paused");
+    const afterDyn = await stepWorker(0, 0.016);
+    const boxMoved = afterDyn.poses.pose.find((p) => p.name === "box");
+    assert.ok(
+      boxMoved &&
+      Math.abs(boxMoved.position.x - 2.5) < 1e-3 &&
+      Math.abs(boxMoved.position.y - (-1.5)) < 1e-3 &&
+      Math.abs(boxMoved.position.z - 1.75) < 1e-3 &&
+      Math.abs(Math.abs(boxMoved.orientation.z) - 0.7071068) < 1e-3,
+      `Unexpected dynamic box pose after paused set_pose: ${JSON.stringify(boxMoved)}`
+    );
+    // Single forced step verifies velocity was zeroed (no fly-away)
+    const afterOneStep = await stepWorker(1, 0.004, true);
+    const boxAfterStep = afterOneStep.poses.pose.find((p) => p.name === "box");
+    assert.ok(Math.abs(boxAfterStep.position.x - 2.5) < 0.01 && Math.abs(boxAfterStep.position.y - (-1.5)) < 0.01,
+      `Dynamic box should not fly away after set_pose: ${JSON.stringify(boxAfterStep)}`);
+
+    // 8b. Static model set_pose via pub (omitting orientation) while PAUSED -> immediate GZR2 TransformUpdate
+    const deltasBeforeStat = rendererStats.deltaBatches;
+    channel.port1.postMessage({
+      type: "pub",
+      topic: "/world/shapes/set_pose",
+      data: {
+        name: "ground_plane",
+        position: { x: 0.5, y: -0.25, z: -0.1 },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.ok(rendererStats.deltaBatches > deltasBeforeStat, "Expected immediate GZR2 TransformUpdate for static set_pose while paused");
+    const afterStat = await stepWorker(0, 0.016);
+    const groundMoved = afterStat.poses.pose.find((p) => p.name === "ground_plane");
+    assert.ok(
+      groundMoved &&
+      Math.abs(groundMoved.position.x - 0.5) < 1e-3 &&
+      Math.abs(groundMoved.position.y - (-0.25)) < 1e-3 &&
+      Math.abs(groundMoved.position.z - (-0.1)) < 1e-3 &&
+      Math.abs(Math.abs(groundMoved.orientation.w) - 1.0) < 1e-3,
+      `Unexpected static ground_plane pose after paused pub set_pose: ${JSON.stringify(groundMoved)}`
+    );
+
+    // 8c. Reset restores both moved dynamic AND moved static models cleanly
+    channel.port1.postMessage({
+      type: "req",
+      req_id: "reset_after_set_pose",
+      service: "/world/shapes/control",
+      data: { reset_all: true },
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    const afterReset8 = await stepWorker(0, 0.016);
+    const groundReset = afterReset8.poses.pose.find((p) => p.name === "ground_plane");
+    const boxReset8 = afterReset8.poses.pose.find((p) => p.name === "box");
+    assert.ok(Math.abs(groundReset.position.x) < 1e-3 && Math.abs(groundReset.position.z) < 1e-3, `Static model did not reset: ${JSON.stringify(groundReset)}`);
+    assert.ok(Math.abs(boxReset8.position.x) < 1e-3, `Dynamic model did not reset: ${JSON.stringify(boxReset8)}`);
+    console.log(
+      `[TEST 8] set_pose (paused dynamic req + paused static pub + reset) & Worker log forwarding verified ` +
+      `(total sim logs=${portEvents.logs.length})`
+    );
+
+    // -----------------------------------------------------------------------
+    // TEST 9: High-poly STL AABB hull (>8k tris), standalone articulated robot
+    //         auto-lift, fixed-joint 0-spam stepping, & multi-sensor unique topics
+    // -----------------------------------------------------------------------
+    function buildHighPolyStlBox(triCount = 10000) {
+      const buf = new ArrayBuffer(84 + triCount * 50);
+      const dv = new DataView(buf);
+      dv.setUint32(80, triCount, true);
+      for (let i = 0; i < triCount; i++) {
+        const t = i / triCount;
+        const x = -0.4 + 0.8 * ((i * 7) % 100) / 99;
+        const y = -0.3 + 0.6 * ((i * 13) % 100) / 99;
+        const z = -0.2 + 0.4 * t;
+        const off = 84 + i * 50 + 12;
+        dv.setFloat32(off + 0, x, true); dv.setFloat32(off + 4, y, true); dv.setFloat32(off + 8, z, true);
+        dv.setFloat32(off + 12, x + 0.01, true); dv.setFloat32(off + 16, y, true); dv.setFloat32(off + 20, z, true);
+        dv.setFloat32(off + 24, x, true); dv.setFloat32(off + 28, y + 0.01, true); dv.setFloat32(off + 32, z + 0.01, true);
+      }
+      return new Uint8Array(buf);
+    }
+
+    const spotLikeModelSdf = `<?xml version="1.0" ?>
+<sdf version="1.6">
+  <model name="spot_like_bot">
+    <link name="base_link">
+      <inertial><mass>10.0</mass><inertia><ixx>0.5</ixx><ixy>0</ixy><ixz>0</ixz><iyy>0.5</iyy><iyz>0</iyz><izz>0.5</izz></inertia></inertial>
+      <collision name="body_col"><geometry><box><size>0.7 0.3 0.2</size></box></geometry></collision>
+      <visual name="body_vis"><geometry><box><size>0.7 0.3 0.2</size></box></geometry></visual>
+      <sensor name="front_camera" type="rgbd_camera"><update_rate>15</update_rate><camera><image><width>320</width><height>240</height></image></camera></sensor>
+      <sensor name="left_camera" type="rgbd_camera"><update_rate>15</update_rate><camera><image><width>320</width><height>240</height></image></camera></sensor>
+      <sensor name="front_laser" type="gpu_lidar"><update_rate>10</update_rate><lidar><scan><horizontal><samples>640</samples></horizontal><vertical><samples>16</samples></vertical></scan></lidar></sensor>
+    </link>
+    <link name="payload">
+      <pose>0 0 0.2 0 0 0</pose>
+      <inertial><mass>2.0</mass><inertia><ixx>0.1</ixx><ixy>0</ixy><ixz>0</ixz><iyy>0.1</iyy><iyz>0</iyz><izz>0.1</izz></inertia></inertial>
+      <collision name="payload_col"><geometry><mesh><uri>meshes/heavy_payload.stl</uri></mesh></geometry></collision>
+    </link>
+    <joint name="payload_fixed_joint" type="fixed">
+      <parent>base_link</parent>
+      <child>payload</child>
+    </joint>
+    <link name="foot_leg">
+      <pose>0 0 -0.60 0 0 0</pose>
+      <inertial><mass>1.0</mass><inertia><ixx>0.05</ixx><ixy>0</ixy><ixz>0</ixz><iyy>0.05</iyy><iyz>0</iyz><izz>0.05</izz></inertia></inertial>
+      <collision name="foot_col"><geometry><sphere><radius>0.05</radius></sphere></geometry></collision>
+    </link>
+    <joint name="leg_fixed_joint" type="fixed">
+      <parent>base_link</parent>
+      <child>foot_leg</child>
+    </joint>
+  </model>
+</sdf>`;
+
+    const readyCountBefore9 = portEvents.readyWorlds.length;
+    const loadSpotLikeP = waitWorkerMsg((m) => m && m.type === "cmd_done" && m.cmd === "load_world");
+    channel.port1.postMessage({
+      type: "load_world",
+      worldName: "spot_like_bot",
+      sdfXml: spotLikeModelSdf,
+      paused: false,
+      virtualFiles: [
+        { path: "meshes/heavy_payload.stl", bytes: buildHighPolyStlBox(10000) },
+      ],
+    });
+    const lslRes = await loadSpotLikeP;
+    assert.equal(lslRes.ok, 1, "Spot-like standalone model with 10k-tri STL failed to load");
+    await new Promise((r) => setTimeout(r, 30));
+    const ready9 = portEvents.readyWorlds[readyCountBefore9];
+    assert.ok(ready9, "Expected ready message for spot-like standalone model");
+    const sensorTopics9 = ready9.topics.map((t) => t.topic);
+    assert.ok(sensorTopics9.includes("/rgbd_camera/image"), `Missing primary RGBD topic: ${JSON.stringify(sensorTopics9)}`);
+    assert.ok(sensorTopics9.includes("/left_camera/image"), `Missing disambiguated second RGBD topic: ${JSON.stringify(sensorTopics9)}`);
+    assert.ok(portEvents.logs.some((l) => l.message.includes("Simplified high-poly STL collision mesh")), "Expected AABB simplification warning log");
+    assert.ok(portEvents.logs.some((l) => l.message.includes("Elevated standalone model 'spot_like_bot'")), "Expected standalone auto-lift log");
+
+    const logsBeforeSpotStep = portEvents.logs.length;
+    const spotStep = await stepWorker(60, 0.24);
+    const logsDuringSpotStep = portEvents.logs.slice(logsBeforeSpotStep);
+    assert.equal(
+      logsDuringSpotStep.filter((l) => l.message.includes("fixed joint")).length,
+      0,
+      `Unexpected fixed-joint log flood during stepping: ${JSON.stringify(logsDuringSpotStep)}`
+    );
+    const spotBase = spotStep.poses.pose.find((p) => p.scoped_name === "spot_like_bot::base_link");
+    assert.ok(spotBase && spotBase.position.z > 0.25, `Standalone lifted robot should stay above ground_plane, got z=${spotBase?.position.z}`);
+    assert.equal(portEvents.errors.length, 0, `Worker errors during TEST 8/9: ${JSON.stringify(portEvents.errors)}`);
+    console.log(
+      `[TEST 9] High-poly 10k-tri STL AABB hull + standalone auto-lift (z=${spotBase.position.z.toFixed(3)}m) + ` +
+      `0 fixed-joint step logs + unique multi-sensor topics verified!`
+    );
+
+    console.log("ALL PHASE W3 + UPSTREAM PLUGIN + UPLOAD + SET_POSE + LOG WORKER SMOKE TESTS PASSED!");
   } finally {
     clearInterval(poller);
     channel.port1.close();

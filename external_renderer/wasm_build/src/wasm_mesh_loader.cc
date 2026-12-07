@@ -12,6 +12,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include <gz/common/Console.hh>
 #include <gz/common/Mesh.hh>
 #include <gz/common/MeshManager.hh>
 #include <tiny_obj_loader.h>
@@ -97,7 +98,7 @@ std::string StripUriScheme(const std::string &_uri)
   if (q != std::string::npos)
     s.resize(q);
 
-  for (const char *prefix : {"model://", "package://", "file://", "/virtual_world/"})
+  for (const char *prefix : {"https://", "http://", "model://", "package://", "file://", "/virtual_world/"})
   {
     const size_t n = std::strlen(prefix);
     if (s.size() >= n && s.compare(0, n, prefix) == 0)
@@ -107,6 +108,85 @@ std::string StripUriScheme(const std::string &_uri)
     }
   }
   return SanitizeRelPath(s);
+}
+
+constexpr uint32_t kMaxMujocoCollisionTriangles = 8000u;
+constexpr std::streamoff kMaxRawMeshBytes = 2 * 1024 * 1024;  // 2 MiB
+
+struct AabbAccumulator
+{
+  double minX = std::numeric_limits<double>::infinity();
+  double minY = std::numeric_limits<double>::infinity();
+  double minZ = std::numeric_limits<double>::infinity();
+  double maxX = -std::numeric_limits<double>::infinity();
+  double maxY = -std::numeric_limits<double>::infinity();
+  double maxZ = -std::numeric_limits<double>::infinity();
+  size_t count = 0;
+
+  void Add(double _x, double _y, double _z)
+  {
+    if (!std::isfinite(_x) || !std::isfinite(_y) || !std::isfinite(_z))
+      return;
+    minX = std::min(minX, _x);
+    minY = std::min(minY, _y);
+    minZ = std::min(minZ, _z);
+    maxX = std::max(maxX, _x);
+    maxY = std::max(maxY, _y);
+    maxZ = std::max(maxZ, _z);
+    ++count;
+  }
+
+  bool Valid() const
+  {
+    return count > 0 &&
+           std::isfinite(minX) && std::isfinite(minY) && std::isfinite(minZ) &&
+           std::isfinite(maxX) && std::isfinite(maxY) && std::isfinite(maxZ);
+  }
+};
+
+std::unique_ptr<gz::common::Mesh> MakeAabbBoxMesh(
+    const std::string &_name, const AabbAccumulator &_aabb)
+{
+  if (!_aabb.Valid())
+    return nullptr;
+
+  auto padAxis = [](double &_lo, double &_hi)
+  {
+    if (_hi - _lo < 1e-3)
+    {
+      const double mid = 0.5 * (_lo + _hi);
+      _lo = mid - 5e-4;
+      _hi = mid + 5e-4;
+    }
+  };
+  double x0 = _aabb.minX, x1 = _aabb.maxX;
+  double y0 = _aabb.minY, y1 = _aabb.maxY;
+  double z0 = _aabb.minZ, z1 = _aabb.maxZ;
+  padAxis(x0, x1);
+  padAxis(y0, y1);
+  padAxis(z0, z1);
+
+  auto mesh = std::make_unique<gz::common::Mesh>();
+  mesh->SetName(_name);
+  mesh->vertices = {
+    x0, y0, z0,  // 0
+    x1, y0, z0,  // 1
+    x1, y1, z0,  // 2
+    x0, y1, z0,  // 3
+    x0, y0, z1,  // 4
+    x1, y0, z1,  // 5
+    x1, y1, z1,  // 6
+    x0, y1, z1,  // 7
+  };
+  mesh->indices = {
+    0, 2, 1,  0, 3, 2,  // -Z
+    4, 5, 6,  4, 6, 7,  // +Z
+    0, 1, 5,  0, 5, 4,  // -Y
+    2, 3, 7,  2, 7, 6,  // +Y
+    0, 4, 7,  0, 7, 3,  // -X
+    1, 2, 6,  1, 6, 5,  // +X
+  };
+  return mesh;
 }
 
 bool ValidateMeshForMujoco(const gz::common::Mesh &_mesh)
@@ -203,23 +283,90 @@ std::unique_ptr<gz::common::Mesh> LoadStlFile(
     return nullptr;
   ifs.seekg(0, std::ios::beg);
 
+  // Peek 84-byte binary STL header before allocating whole file in Wasm RAM
+  bool isBinary = false;
+  uint32_t triCount = 0;
+  if (fsize >= 84)
+  {
+    uint8_t hdr[84];
+    if (ifs.read(reinterpret_cast<char *>(hdr), 84))
+    {
+      std::memcpy(&triCount, hdr + 80, sizeof(uint32_t));
+      const uint64_t expectedBytes = 84ull + static_cast<uint64_t>(triCount) * 50ull;
+      if (triCount > 0 && expectedBytes == static_cast<uint64_t>(fsize))
+        isBinary = true;
+    }
+    ifs.clear();
+    ifs.seekg(0, std::ios::beg);
+  }
+
+  // High-poly binary STL: stream exact 3D AABB in 64 KB chunks so MuJoCo qhull
+  // never OOMs on CAD meshes (e.g. 23 MB / 465k-tri Spot payload STL).
+  if (isBinary && (triCount > kMaxMujocoCollisionTriangles || fsize > kMaxRawMeshBytes))
+  {
+    ifs.seekg(84, std::ios::beg);
+    constexpr uint32_t kBatchTris = 1024u;
+    std::vector<uint8_t> chunk(kBatchTris * 50u);
+    AabbAccumulator aabb;
+    uint32_t remaining = triCount;
+    while (remaining > 0)
+    {
+      const uint32_t batch = std::min(remaining, kBatchTris);
+      const std::streamsize bytes = static_cast<std::streamsize>(batch) * 50;
+      if (!ifs.read(reinterpret_cast<char *>(chunk.data()), bytes))
+        break;
+      for (uint32_t t = 0; t < batch; ++t)
+      {
+        const uint8_t *triPtr = chunk.data() + static_cast<size_t>(t) * 50u;
+        for (int v = 0; v < 3; ++v)
+        {
+          float xyz[3];
+          std::memcpy(xyz, triPtr + 12 + v * 12, 12);
+          aabb.Add(static_cast<double>(xyz[0]),
+                   static_cast<double>(xyz[1]),
+                   static_cast<double>(xyz[2]));
+        }
+      }
+      remaining -= batch;
+    }
+    gzwarn << "Simplified high-poly STL collision mesh '" << _name << "' ("
+           << triCount << " triangles) to exact 12-triangle AABB hull for MuJoCo Wasm."
+           << std::endl;
+    return MakeAabbBoxMesh(_name, aabb);
+  }
+
+  // High-poly ASCII STL: stream vertices line-by-line into exact 3D AABB
+  if (!isBinary && fsize > kMaxRawMeshBytes)
+  {
+    AabbAccumulator aabb;
+    std::string line;
+    size_t vCount = 0;
+    while (std::getline(ifs, line))
+    {
+      std::istringstream ls(line);
+      std::string tok;
+      if (!(ls >> tok) || tok != "vertex")
+        continue;
+      double x = 0.0, y = 0.0, z = 0.0;
+      if (ls >> x >> y >> z)
+      {
+        aabb.Add(x, y, z);
+        ++vCount;
+      }
+    }
+    gzwarn << "Simplified large ASCII STL collision mesh '" << _name << "' ("
+           << (vCount / 3) << " triangles) to exact 12-triangle AABB hull for MuJoCo Wasm."
+           << std::endl;
+    return MakeAabbBoxMesh(_name, aabb);
+  }
+
   std::vector<uint8_t> buf(static_cast<size_t>(fsize));
   if (!ifs.read(reinterpret_cast<char *>(buf.data()), fsize))
     return nullptr;
 
   auto mesh = std::make_unique<gz::common::Mesh>();
   mesh->SetName(_name);
-
-  // Check binary STL layout: 80-byte header + uint32 triCount + triCount * 50 bytes
-  bool isBinary = false;
-  uint32_t triCount = 0;
-  if (buf.size() >= 84)
-  {
-    std::memcpy(&triCount, buf.data() + 80, sizeof(uint32_t));
-    const uint64_t expectedBytes = 84ull + static_cast<uint64_t>(triCount) * 50ull;
-    if (triCount > 0 && expectedBytes == static_cast<uint64_t>(buf.size()))
-      isBinary = true;
-  }
+  AabbAccumulator aabb;
 
   if (isBinary)
   {
@@ -234,9 +381,13 @@ std::unique_ptr<gz::common::Mesh> LoadStlFile(
         float xyz[3];
         std::memcpy(xyz, triPtr + 12 + v * 12, 12);
         const int idx = static_cast<int>(mesh->vertices.size() / 3);
-        mesh->vertices.push_back(static_cast<double>(xyz[0]));
-        mesh->vertices.push_back(static_cast<double>(xyz[1]));
-        mesh->vertices.push_back(static_cast<double>(xyz[2]));
+        const double x = static_cast<double>(xyz[0]);
+        const double y = static_cast<double>(xyz[1]);
+        const double z = static_cast<double>(xyz[2]);
+        aabb.Add(x, y, z);
+        mesh->vertices.push_back(x);
+        mesh->vertices.push_back(y);
+        mesh->vertices.push_back(z);
         mesh->indices.push_back(idx);
       }
     }
@@ -260,6 +411,7 @@ std::unique_ptr<gz::common::Mesh> LoadStlFile(
         double x = 0.0, y = 0.0, z = 0.0;
         if (ls >> x >> y >> z)
         {
+          aabb.Add(x, y, z);
           triVerts[vInTri * 3 + 0] = x;
           triVerts[vInTri * 3 + 1] = y;
           triVerts[vInTri * 3 + 2] = z;
@@ -279,14 +431,54 @@ std::unique_ptr<gz::common::Mesh> LoadStlFile(
     }
   }
 
+  if (mesh->IndexCount() / 3u > kMaxMujocoCollisionTriangles)
+  {
+    gzwarn << "Simplified high-poly STL collision mesh '" << _name << "' ("
+           << (mesh->IndexCount() / 3u) << " triangles) to exact 12-triangle AABB hull."
+           << std::endl;
+    return MakeAabbBoxMesh(_name, aabb);
+  }
   if (!ValidateMeshForMujoco(*mesh))
+  {
+    if (aabb.Valid())
+      return MakeAabbBoxMesh(_name, aabb);
     return nullptr;
+  }
   return mesh;
 }
 
 std::unique_ptr<gz::common::Mesh> LoadObjFile(
     const std::string &_filePath, const std::string &_name)
 {
+  std::ifstream sizeCheck(_filePath, std::ios::binary | std::ios::ate);
+  if (!sizeCheck.is_open())
+    return nullptr;
+  const std::streamoff fsize = sizeCheck.tellg();
+  if (fsize <= 0)
+    return nullptr;
+
+  // Large OBJ: stream vertex lines directly into exact 3D AABB without huge tinyobj RAM spikes
+  if (fsize > kMaxRawMeshBytes)
+  {
+    sizeCheck.seekg(0, std::ios::beg);
+    AabbAccumulator aabb;
+    std::string line;
+    while (std::getline(sizeCheck, line))
+    {
+      if (line.size() >= 2 && line[0] == 'v' && (line[1] == ' ' || line[1] == '\t'))
+      {
+        std::istringstream ls(line.c_str() + 2);
+        double x = 0.0, y = 0.0, z = 0.0;
+        if (ls >> x >> y >> z)
+          aabb.Add(x, y, z);
+      }
+    }
+    gzwarn << "Simplified large OBJ collision mesh '" << _name
+           << "' to exact 12-triangle AABB hull for MuJoCo Wasm." << std::endl;
+    return MakeAabbBoxMesh(_name, aabb);
+  }
+  sizeCheck.close();
+
   tinyobj::attrib_t attrib;
   std::vector<tinyobj::shape_t> shapes;
   std::vector<tinyobj::material_t> materials;
@@ -297,6 +489,14 @@ std::unique_ptr<gz::common::Mesh> LoadObjFile(
       _filePath.c_str(), nullptr, /*triangulate=*/true);
   if (!ok || attrib.vertices.empty())
     return nullptr;
+
+  AabbAccumulator aabb;
+  for (size_t i = 0; i + 2 < attrib.vertices.size(); i += 3)
+  {
+    aabb.Add(static_cast<double>(attrib.vertices[i + 0]),
+             static_cast<double>(attrib.vertices[i + 1]),
+             static_cast<double>(attrib.vertices[i + 2]));
+  }
 
   auto mesh = std::make_unique<gz::common::Mesh>();
   mesh->SetName(_name);
@@ -327,8 +527,19 @@ std::unique_ptr<gz::common::Mesh> LoadObjFile(
     }
   }
 
+  if (mesh->IndexCount() / 3u > kMaxMujocoCollisionTriangles)
+  {
+    gzwarn << "Simplified high-poly OBJ collision mesh '" << _name << "' ("
+           << (mesh->IndexCount() / 3u) << " triangles) to exact 12-triangle AABB hull."
+           << std::endl;
+    return MakeAabbBoxMesh(_name, aabb);
+  }
   if (!ValidateMeshForMujoco(*mesh))
+  {
+    if (aabb.Valid())
+      return MakeAabbBoxMesh(_name, aabb);
     return nullptr;
+  }
   return mesh;
 }
 

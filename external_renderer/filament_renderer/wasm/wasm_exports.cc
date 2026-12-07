@@ -155,6 +155,25 @@ void gz_filament_set_force_arrow(
 }
 
 EMSCRIPTEN_KEEPALIVE
+void gz_filament_set_transform_gizmo(
+    uint32_t _mode, int _visible,
+    float _px, float _py, float _pz,
+    float _qx, float _qy, float _qz, float _qw,
+    float _scale, uint32_t _activeAxis)
+{
+  FilamentWebApp::Instance().SetTransformGizmo(
+      _mode, _visible != 0, _px, _py, _pz, _qx, _qy, _qz, _qw, _scale,
+      _activeAxis);
+}
+
+EMSCRIPTEN_KEEPALIVE
+char *gz_filament_get_entity_pose_json(double _entityId)
+{
+  const uint64_t id = (_entityId > 0.0) ? static_cast<uint64_t>(_entityId) : 0ull;
+  return AllocCString(FilamentWebApp::Instance().GetEntityPoseJson(id));
+}
+
+EMSCRIPTEN_KEEPALIVE
 char *gz_filament_ray_pick(float _u, float _v)
 {
   return AllocCString(FilamentWebApp::Instance().RayPickJson(_u, _v));

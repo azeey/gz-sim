@@ -200,14 +200,18 @@
       simAccumulator = 0;
       lastTickMs = performance.now();
 
-      // Always clear prior virtual MEMFS files on world load, then mount any uploaded virtualFiles
+      // Always clear prior virtual MEMFS files on world load, then mount collision/SDF virtualFiles.
+      // Skip large pure-visual/media files (.glb/.dae/.png/etc.) that MuJoCo physics never reads.
       if (typeof mod._gz_wasm_clear_virtual_files === 'function') {
         mod._gz_wasm_clear_virtual_files();
       }
+      var skipVisualOnlyRe = /\.(glb|gltf|dae|png|jpe?g|webp|tga|bmp|ktx2|dds|mp4|ogg|wav)$/i;
       if (Array.isArray(msg.virtualFiles) && typeof mod._gz_wasm_add_virtual_file === 'function') {
         for (var vi = 0; vi < msg.virtualFiles.length; vi++) {
           var vf = msg.virtualFiles[vi];
           if (!vf || !vf.path || !vf.bytes) continue;
+          var vfPath = String(vf.path);
+          if (skipVisualOnlyRe.test(vfPath)) continue;
           var u8 =
             vf.bytes instanceof Uint8Array
               ? vf.bytes
@@ -227,7 +231,7 @@
               'gz_wasm_add_virtual_file',
               'number',
               ['string', 'number', 'number'],
-              [String(vf.path), ptr, u8.byteLength >>> 0]
+              [vfPath, ptr, u8.byteLength >>> 0]
             );
             mod._free(ptr);
           }
@@ -238,13 +242,21 @@
         mod._gz_wasm_set_sensors_enabled(msg.sensorsEnabled ? 1 : 0);
       }
 
-      var ok = mod.ccall(
-        'gz_wasm_load_sdf',
-        'number',
-        ['string', 'string', 'number'],
-        [xml, assetBaseUrl, msg.paused ? 1 : 0]
-      );
+      // Heap-allocate XML & assetBaseUrl so multi-MB expanded Fuel SDFs never touch the Wasm C stack
+      var xmlBytes = mod.lengthBytesUTF8(xml) + 1;
+      var baseBytes = mod.lengthBytesUTF8(assetBaseUrl) + 1;
+      var xmlPtr = mod._malloc(xmlBytes);
+      var basePtr = mod._malloc(baseBytes);
+      var ok = 0;
+      if (xmlPtr && basePtr) {
+        mod.stringToUTF8(xml, xmlPtr, xmlBytes);
+        mod.stringToUTF8(assetBaseUrl, basePtr, baseBytes);
+        ok = mod._gz_wasm_load_sdf(xmlPtr, basePtr, msg.paused ? 1 : 0);
+      }
+      if (xmlPtr) mod._free(xmlPtr);
+      if (basePtr) mod._free(basePtr);
       if (!ok) {
+        postPortMessage({ type: 'log', level: 'error', source: 'sim', message: 'Failed to load SDF world in MuJoCo Wasm.' });
         postPortMessage({ type: 'error', message: 'Failed to load SDF world in MuJoCo Wasm.' });
         return;
       }
@@ -255,7 +267,9 @@
       }
       scheduleTick();
     }).catch(function (err) {
-      postPortMessage({ type: 'error', message: String(err && err.message ? err.message : err) });
+      var errMsg = String(err && err.message ? err.message : err);
+      postPortMessage({ type: 'log', level: 'error', source: 'sim', message: errMsg });
+      postPortMessage({ type: 'error', message: errMsg });
     });
   }
 

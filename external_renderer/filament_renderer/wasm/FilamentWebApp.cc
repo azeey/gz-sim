@@ -707,10 +707,16 @@ void FilamentWebApp::ResetSceneForReattach()
   this->selectionOverlayDirty_ = false;
   this->forceArrowVisible_ = false;
   this->forceArrowDirty_ = true;
+  this->gizmoMode_ = 0;
+  this->gizmoVisible_ = false;
+  this->gizmoActiveAxis_ = 0;
+  this->gizmoDirty_ = false;
   if (this->engine_ && this->selectionOverlay_)
     this->engine_->DestroyDynamicGeom(this->selectionOverlay_);
   if (this->engine_ && this->forceArrowOverlay_)
     this->engine_->DestroyDynamicGeom(this->forceArrowOverlay_);
+  if (this->engine_ && this->gizmoOverlay_)
+    this->engine_->DestroyDynamicGeom(this->gizmoOverlay_);
   this->tlas_.Clear();
   this->tlasDirty_ = true;
   this->sensorFrames_ = 0;
@@ -762,6 +768,7 @@ void FilamentWebApp::TickFrame()
   this->SyncCanvasSize();
   this->UpdateSelectionOverlay();
   this->UpdateForceArrowOverlay();
+  this->UpdateTransformGizmoOverlay();
 
   // 4. Skip redundant viewport redraws when the scene & camera are completely
   //    idle (preserveDrawingBuffer=true retains the last frame on <canvas>).
@@ -1005,6 +1012,193 @@ void FilamentWebApp::SetForceArrow(
   this->forceEndGz_.Set(_ex, _ey, _ez);
   this->forceArrowDirty_ = true;
   this->MarkViewportDirty(2);
+}
+
+void FilamentWebApp::SetTransformGizmo(
+    uint32_t _mode, bool _visible,
+    float _px, float _py, float _pz,
+    float _qx, float _qy, float _qz, float _qw,
+    float _scale, uint32_t _activeAxis)
+{
+  const bool effVis = _visible && (_mode == 1u || _mode == 2u);
+  const float effScale =
+      (std::isfinite(_scale) && _scale > 0.0f)
+          ? std::clamp(_scale, 0.05f, 500.0f)
+          : 1.0f;
+
+  gz::math::Quaterniond q(
+      std::isfinite(_qw) ? _qw : 1.0,
+      std::isfinite(_qx) ? _qx : 0.0,
+      std::isfinite(_qy) ? _qy : 0.0,
+      std::isfinite(_qz) ? _qz : 0.0);
+  const double qn2 =
+      q.W() * q.W() + q.X() * q.X() + q.Y() * q.Y() + q.Z() * q.Z();
+  if (qn2 > 1e-12)
+    q.Normalize();
+  else
+    q = gz::math::Quaterniond::Identity;
+
+  const gz::math::Pose3d pose(
+      std::isfinite(_px) ? static_cast<double>(_px) : 0.0,
+      std::isfinite(_py) ? static_cast<double>(_py) : 0.0,
+      std::isfinite(_pz) ? static_cast<double>(_pz) : 0.0,
+      q.W(), q.X(), q.Y(), q.Z());
+
+  if (!effVis && !this->gizmoVisible_)
+    return;
+
+  if (effVis == this->gizmoVisible_ &&
+      _mode == this->gizmoMode_ &&
+      _activeAxis == this->gizmoActiveAxis_ &&
+      std::abs(effScale - this->gizmoScale_) < 1e-4f &&
+      PoseNearlyEqual(pose, this->gizmoPose_))
+  {
+    return;
+  }
+
+  this->gizmoMode_ = effVis ? _mode : 0u;
+  this->gizmoVisible_ = effVis;
+  this->gizmoPose_ = pose;
+  this->gizmoScale_ = effScale;
+  this->gizmoActiveAxis_ = _activeAxis;
+  this->gizmoDirty_ = true;
+  this->MarkViewportDirty(2);
+}
+
+std::string FilamentWebApp::GetEntityPoseJson(uint64_t _entityId)
+{
+  char buf[512];
+  auto notFound = [&]() -> std::string {
+    std::snprintf(
+        buf, sizeof(buf),
+        "{\"found\":false,\"entity_id\":%llu,\"name\":\"\","
+        "\"pos\":[0,0,0],\"quat\":[0,0,0,1],"
+        "\"aabb_min\":[0,0,0],\"aabb_max\":[0,0,0],\"radius\":0.5}",
+        static_cast<unsigned long long>(_entityId));
+    return std::string(buf);
+  };
+
+  auto *world = this->FindNamespace("world");
+  if (!world || _entityId == 0)
+    return notFound();
+
+  std::unordered_set<uint64_t> matchedRoots;
+  for (const auto &[nid, rec] : world->nodes)
+  {
+    if (rec.isGuiOverlay || rec.spec.visibility_flags == 0x1u)
+      continue;
+    if (rec.spec.entity_id == _entityId)
+      matchedRoots.insert(nid);
+  }
+  if (matchedRoots.empty())
+  {
+    if (auto nit = world->nodes.find(_entityId);
+        nit != world->nodes.end() &&
+        !nit->second.isGuiOverlay &&
+        nit->second.spec.visibility_flags != 0x1u)
+    {
+      matchedRoots.insert(_entityId);
+    }
+  }
+  if (matchedRoots.empty())
+    return notFound();
+
+  // Pick the topmost non-visual (model/link) node in the matched set, falling
+  // back to the lowest node_id if only visual nodes match.
+  uint64_t rootNodeId = 0;
+  bool rootIsTopmost = false;
+  bool rootIsNonVisual = false;
+  for (uint64_t nid : matchedRoots)
+  {
+    const auto &rec = world->nodes.at(nid);
+    const bool topmost = (matchedRoots.count(rec.spec.parent_id) == 0);
+    const bool nonVis = !rec.spec.is_visual;
+    const bool better =
+        (rootNodeId == 0) ||
+        (topmost != rootIsTopmost ? topmost :
+         (nonVis != rootIsNonVisual ? nonVis : (nid < rootNodeId)));
+    if (better)
+    {
+      rootNodeId = nid;
+      rootIsTopmost = topmost;
+      rootIsNonVisual = nonVis;
+    }
+  }
+
+  const auto &rootRec = world->nodes.at(rootNodeId);
+  const gz::math::Pose3d wp = this->ComputeNodeWorldPose(*world, rootNodeId);
+
+  fsrv::BvhAabb agg;
+  for (const auto &[nid, rec] : world->nodes)
+  {
+    if (rec.isGuiOverlay || rec.spec.visibility_flags == 0x1u)
+      continue;
+    if (!rec.visual || !rec.visual->unscaledLocalAabb.Valid())
+      continue;
+    bool belong = (matchedRoots.count(nid) > 0);
+    if (!belong)
+    {
+      uint64_t cur = rec.spec.parent_id;
+      int guard = 0;
+      while (cur != 0 && guard++ < 64)
+      {
+        if (matchedRoots.count(cur) > 0)
+        {
+          belong = true;
+          break;
+        }
+        auto pit = world->nodes.find(cur);
+        if (pit == world->nodes.end())
+          break;
+        cur = pit->second.spec.parent_id;
+      }
+    }
+    if (!belong)
+      continue;
+
+    const fsrv::BvhAabb &ub = rec.visual->unscaledLocalAabb;
+    const auto wm = this->ComputeNodeWorldMatrix(*world, nid);
+    const double xs[2] = {ub.bmin.x, ub.bmax.x};
+    const double ys[2] = {ub.bmin.y, ub.bmax.y};
+    const double zs[2] = {ub.bmin.z, ub.bmax.z};
+    for (int ix = 0; ix < 2; ++ix)
+      for (int iy = 0; iy < 2; ++iy)
+        for (int iz = 0; iz < 2; ++iz)
+        {
+          const gz::math::Vector3d wc = wm * gz::math::Vector3d(xs[ix], ys[iy], zs[iz]);
+          agg.Expand({static_cast<float>(wc.X()), static_cast<float>(wc.Y()),
+                      static_cast<float>(wc.Z())});
+        }
+  }
+
+  double aMin[3] = {wp.Pos().X() - 0.5, wp.Pos().Y() - 0.5, wp.Pos().Z() - 0.5};
+  double aMax[3] = {wp.Pos().X() + 0.5, wp.Pos().Y() + 0.5, wp.Pos().Z() + 0.5};
+  double radius = 0.5;
+  if (agg.Valid())
+  {
+    aMin[0] = agg.bmin.x; aMin[1] = agg.bmin.y; aMin[2] = agg.bmin.z;
+    aMax[0] = agg.bmax.x; aMax[1] = agg.bmax.y; aMax[2] = agg.bmax.z;
+    const double hx = 0.5 * (aMax[0] - aMin[0]);
+    const double hy = 0.5 * (aMax[1] - aMin[1]);
+    const double hz = 0.5 * (aMax[2] - aMin[2]);
+    radius = std::max(0.15, std::sqrt(hx * hx + hy * hy + hz * hz));
+  }
+
+  std::snprintf(
+      buf, sizeof(buf),
+      "{\"found\":true,\"entity_id\":%llu,\"name\":%s,"
+      "\"pos\":[%.6f,%.6f,%.6f],\"quat\":[%.6f,%.6f,%.6f,%.6f],"
+      "\"aabb_min\":[%.6f,%.6f,%.6f],\"aabb_max\":[%.6f,%.6f,%.6f],"
+      "\"radius\":%.6f}",
+      static_cast<unsigned long long>(_entityId),
+      JsonEscape(rootRec.spec.name).c_str(),
+      CleanNum(wp.Pos().X()), CleanNum(wp.Pos().Y()), CleanNum(wp.Pos().Z()),
+      CleanNum(wp.Rot().X()), CleanNum(wp.Rot().Y()), CleanNum(wp.Rot().Z()),
+      CleanNum(wp.Rot().W()),
+      CleanNum(aMin[0]), CleanNum(aMin[1]), CleanNum(aMin[2]),
+      CleanNum(aMax[0]), CleanNum(aMax[1]), CleanNum(aMax[2]),
+      CleanNum(radius));
+  return std::string(buf);
 }
 
 std::string FilamentWebApp::RayPickJson(float _u, float _v)
@@ -1560,6 +1754,209 @@ void FilamentWebApp::UpdateForceArrowOverlay()
 
   this->forceArrowOverlay_ = this->engine_->CreateOrUpdateDynamicGeom(
       std::move(this->forceArrowOverlay_), ::utils::Entity{}, dg, nullptr,
+      /*depthCheckEnabled=*/false, /*visible=*/true, /*visFlags=*/0x1u);
+  this->MarkViewportDirty(2);
+}
+
+void FilamentWebApp::UpdateTransformGizmoOverlay()
+{
+  if (!this->engine_ || !this->gizmoDirty_)
+    return;
+  this->gizmoDirty_ = false;
+
+  if (!this->gizmoVisible_ || (this->gizmoMode_ != 1u && this->gizmoMode_ != 2u))
+  {
+    if (this->gizmoOverlay_)
+    {
+      this->engine_->DestroyDynamicGeom(this->gizmoOverlay_);
+      this->MarkViewportDirty(2);
+    }
+    return;
+  }
+
+  const float scale = std::clamp(this->gizmoScale_, 0.05f, 500.0f);
+  const gz::math::Vector3d origin = this->gizmoPose_.Pos();
+  const gz::math::Quaterniond rot = this->gizmoPose_.Rot();
+
+  proto::DynamicGeometryUpsert dg;
+  dg.geom_id = 0xFFFFFF03ull;
+  dg.prim_type = proto::DynamicPrimType::Triangles;
+
+  auto toWorld = [&](const fsrv::BvhVec3 &_local) -> fsrv::BvhVec3 {
+    const gz::math::Vector3d w =
+        origin + rot.RotateVector(gz::math::Vector3d(_local.x, _local.y, _local.z));
+    return {static_cast<float>(w.X()), static_cast<float>(w.Y()),
+            static_cast<float>(w.Z())};
+  };
+
+  auto pushTri = [&](const fsrv::BvhVec3 &_lp0,
+                     const fsrv::BvhVec3 &_lp1,
+                     const fsrv::BvhVec3 &_lp2,
+                     const float _rgba[4]) {
+    const fsrv::BvhVec3 w0 = toWorld(_lp0);
+    const fsrv::BvhVec3 w1 = toWorld(_lp1);
+    const fsrv::BvhVec3 w2 = toWorld(_lp2);
+    const fsrv::BvhVec3 n = fsrv::Normalize(fsrv::Cross(w1 - w0, w2 - w0));
+    const float ndl = std::clamp(n.z * 0.65f + n.x * 0.25f + n.y * 0.15f, -1.0f, 1.0f);
+    const float shade = 0.80f + 0.20f * ndl;
+    const fsrv::BvhVec3 pts[3] = {w0, w1, w2};
+    for (int k = 0; k < 3; ++k)
+    {
+      dg.positions.push_back(pts[k].x);
+      dg.positions.push_back(pts[k].y);
+      dg.positions.push_back(pts[k].z);
+      dg.colors.push_back(std::clamp(_rgba[0] * shade, 0.0f, 1.0f));
+      dg.colors.push_back(std::clamp(_rgba[1] * shade, 0.0f, 1.0f));
+      dg.colors.push_back(std::clamp(_rgba[2] * shade, 0.0f, 1.0f));
+      dg.colors.push_back(_rgba[3]);
+    }
+  };
+
+  auto pushOctahedron = [&](float _r, const float _rgba[4]) {
+    const fsrv::BvhVec3 px{_r, 0, 0}, nx{-_r, 0, 0};
+    const fsrv::BvhVec3 py{0, _r, 0}, ny{0, -_r, 0};
+    const fsrv::BvhVec3 pz{0, 0, _r}, nz{0, 0, -_r};
+    pushTri(px, py, pz, _rgba);
+    pushTri(py, nx, pz, _rgba);
+    pushTri(nx, ny, pz, _rgba);
+    pushTri(ny, px, pz, _rgba);
+    pushTri(py, px, nz, _rgba);
+    pushTri(nx, py, nz, _rgba);
+    pushTri(ny, nx, nz, _rgba);
+    pushTri(px, ny, nz, _rgba);
+  };
+
+  // Linear-space RGBA (decoded from vivid sRGB #F03E3E, #2FBF4B, #1C7ED6, #FFD43B)
+  // so Filament's linear HDR + AgX output renders rich, saturated gizmo colors.
+  static constexpr float kRed[4] = {0.870f, 0.048f, 0.048f, 0.98f};
+  static constexpr float kGreen[4] = {0.030f, 0.540f, 0.072f, 0.98f};
+  static constexpr float kBlue[4] = {0.015f, 0.220f, 0.720f, 0.98f};
+  static constexpr float kYellow[4] = {1.000f, 0.660f, 0.044f, 1.00f};
+  static constexpr float kCenter[4] = {0.800f, 0.820f, 0.860f, 0.95f};
+
+  // Draw inactive axes first and highlighted active axis last so painter's
+  // order keeps the active yellow handle crisp on top in X-ray mode.
+  uint32_t axisOrder[3] = {1u, 2u, 3u};
+  if (this->gizmoActiveAxis_ == 1u)
+  {
+    axisOrder[0] = 2u; axisOrder[1] = 3u; axisOrder[2] = 1u;
+  }
+  else if (this->gizmoActiveAxis_ == 2u)
+  {
+    axisOrder[0] = 1u; axisOrder[1] = 3u; axisOrder[2] = 2u;
+  }
+
+  auto axisColor = [&](uint32_t _ax) -> const float * {
+    if (this->gizmoActiveAxis_ == _ax || this->gizmoActiveAxis_ == 4u)
+      return kYellow;
+    if (_ax == 1u) return kRed;
+    if (_ax == 2u) return kGreen;
+    return kBlue;
+  };
+
+  if (this->gizmoMode_ == 1u)
+  {
+    // Translate mode: center handle + 3 RGB X-ray arrows of length `scale`
+    const float *centerCol = (this->gizmoActiveAxis_ == 4u) ? kYellow : kCenter;
+    pushOctahedron(scale * 0.09f, centerCol);
+
+    constexpr int kSegs = 10;
+    for (uint32_t ax : axisOrder)
+    {
+      const bool active =
+          (this->gizmoActiveAxis_ == ax || this->gizmoActiveAxis_ == 4u);
+      const float *col = axisColor(ax);
+      fsrv::BvhVec3 dir{1, 0, 0}, u{0, 1, 0}, v{0, 0, 1};
+      if (ax == 2u)
+      {
+        dir = {0, 1, 0}; u = {0, 0, 1}; v = {1, 0, 0};
+      }
+      else if (ax == 3u)
+      {
+        dir = {0, 0, 1}; u = {1, 0, 0}; v = {0, 1, 0};
+      }
+
+      const float rShaft = scale * (active ? 0.036f : 0.026f);
+      const float rHead = scale * (active ? 0.092f : 0.072f);
+      const fsrv::BvhVec3 start = dir * (scale * 0.07f);
+      const fsrv::BvhVec3 neck = dir * (scale * 0.78f);
+      const fsrv::BvhVec3 tip = dir * scale;
+
+      for (int i = 0; i < kSegs; ++i)
+      {
+        const float a0 = (2.0f * static_cast<float>(GZ_PI) * i) / kSegs;
+        const float a1 = (2.0f * static_cast<float>(GZ_PI) * (i + 1)) / kSegs;
+        const fsrv::BvhVec3 r0 = u * std::cos(a0) + v * std::sin(a0);
+        const fsrv::BvhVec3 r1 = u * std::cos(a1) + v * std::sin(a1);
+
+        const fsrv::BvhVec3 s0 = start + r0 * rShaft;
+        const fsrv::BvhVec3 s1 = start + r1 * rShaft;
+        const fsrv::BvhVec3 n0 = neck + r0 * rShaft;
+        const fsrv::BvhVec3 n1 = neck + r1 * rShaft;
+        pushTri(s0, s1, n1, col);
+        pushTri(s0, n1, n0, col);
+
+        const fsrv::BvhVec3 h0 = neck + r0 * rHead;
+        const fsrv::BvhVec3 h1 = neck + r1 * rHead;
+        pushTri(h0, h1, tip, col);
+        pushTri(neck, h1, h0, col);
+      }
+    }
+  }
+  else
+  {
+    // Rotate mode: center pivot dot + 3 RGB orthogonal torus rings of radius `scale`
+    const float *centerCol = (this->gizmoActiveAxis_ == 4u) ? kYellow : kCenter;
+    pushOctahedron(scale * 0.055f, centerCol);
+
+    constexpr int kMajor = 36;
+    constexpr int kMinor = 8;
+    for (uint32_t ax : axisOrder)
+    {
+      const bool active =
+          (this->gizmoActiveAxis_ == ax || this->gizmoActiveAxis_ == 4u);
+      const float *col = axisColor(ax);
+      // X-ring in YZ plane (normal +X), Y-ring in XZ (normal +Y), Z-ring in XY (normal +Z)
+      fsrv::BvhVec3 n{1, 0, 0}, u{0, 1, 0}, v{0, 0, 1};
+      if (ax == 2u)
+      {
+        n = {0, 1, 0}; u = {0, 0, 1}; v = {1, 0, 0};
+      }
+      else if (ax == 3u)
+      {
+        n = {0, 0, 1}; u = {1, 0, 0}; v = {0, 1, 0};
+      }
+
+      const float R = scale;
+      const float rTube = scale * (active ? 0.034f : 0.024f);
+      auto ringPt = [&](int _i, int _j) -> fsrv::BvhVec3 {
+        const float th = (2.0f * static_cast<float>(GZ_PI) * _i) / kMajor;
+        const float ph = (2.0f * static_cast<float>(GZ_PI) * _j) / kMinor;
+        const fsrv::BvhVec3 rad = u * std::cos(th) + v * std::sin(th);
+        return rad * (R + rTube * std::cos(ph)) + n * (rTube * std::sin(ph));
+      };
+
+      for (int i = 0; i < kMajor; ++i)
+      {
+        const int i1 = (i + 1) % kMajor;
+        for (int j = 0; j < kMinor; ++j)
+        {
+          const int j1 = (j + 1) % kMinor;
+          const fsrv::BvhVec3 p00 = ringPt(i, j);
+          const fsrv::BvhVec3 p10 = ringPt(i1, j);
+          const fsrv::BvhVec3 p11 = ringPt(i1, j1);
+          const fsrv::BvhVec3 p01 = ringPt(i, j1);
+          pushTri(p00, p10, p11, col);
+          pushTri(p00, p11, p01, col);
+        }
+      }
+    }
+  }
+
+  // Render strictly on GUI-only X-ray overlay layer (visFlags=0x1 -> kGuiOverlayLayer,
+  // castShadows=false, excluded from BVH & all RGB/Depth/Lidar/Thermal/Seg sensors).
+  this->gizmoOverlay_ = this->engine_->CreateOrUpdateDynamicGeom(
+      std::move(this->gizmoOverlay_), ::utils::Entity{}, dg, nullptr,
       /*depthCheckEnabled=*/false, /*visible=*/true, /*visFlags=*/0x1u);
   this->MarkViewportDirty(2);
 }
@@ -2762,6 +3159,7 @@ void FilamentWebApp::ClearNamespace(const std::string &_nsPrefix)
   {
     this->ClearSelection();
     this->SetForceArrow(false, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+    this->SetTransformGizmo(0u, false, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0u);
     this->sceneHasSkyConfig_ = false;
     this->sceneSkyEnabled_ = true;
   }
@@ -3380,8 +3778,11 @@ std::string FilamentWebApp::BuildAssetResolveUrl(
   if (rlen > 0)
     return std::string(resolvedBuf, static_cast<size_t>(rlen));
 
-  if (_uri.rfind("http://", 0) == 0 || _uri.rfind("https://", 0) == 0)
+  if (_uri.rfind("http://", 0) == 0 || _uri.rfind("https://", 0) == 0 ||
+      _uri.rfind("blob:", 0) == 0 || _uri.rfind("data:", 0) == 0)
+  {
     return _uri;
+  }
   if (!_uri.empty() && _uri[0] == '/')
   {
     std::string url = this->assetBaseUrl_.empty() ? _uri : (this->assetBaseUrl_ + _uri);

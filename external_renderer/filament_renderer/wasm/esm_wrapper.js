@@ -193,6 +193,30 @@ export function set_force_arrow(visible, sx, sy, sz, ex, ey, ez) {
   );
 }
 
+export function set_transform_gizmo(
+  mode, visible,
+  px, py, pz,
+  qx, qy, qz, qw,
+  scale, active_axis
+) {
+  _ensureMod()._gz_filament_set_transform_gizmo(
+    mode >>> 0,
+    visible ? 1 : 0,
+    Number(px), Number(py), Number(pz),
+    Number(qx), Number(qy), Number(qz), Number(qw),
+    Number(scale),
+    active_axis >>> 0
+  );
+}
+
+export function get_entity_pose_json(entity_id) {
+  const mod = _ensureMod();
+  return _takeCString(
+    mod,
+    mod._gz_filament_get_entity_pose_json(Number(entity_id) || 0)
+  );
+}
+
 export function ray_pick(u, v) {
   const mod = _ensureMod();
   return _takeCString(mod, mod._gz_filament_ray_pick(Number(u), Number(v)));
@@ -248,6 +272,8 @@ const _namedApi = {
   set_selected_entity,
   clear_selection,
   set_force_arrow,
+  set_transform_gizmo,
+  get_entity_pose_json,
   ray_pick,
   unproject_drag_point,
   get_renderer_settings_json,

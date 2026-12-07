@@ -14,6 +14,7 @@
 #include <sstream>
 #include <unordered_set>
 
+#include <gz/common/Console.hh>
 #include <gz/common/MeshManager.hh>
 #include <gz/math/Color.hh>
 #include <gz/math/eigen3/Conversions.hh>
@@ -562,7 +563,17 @@ std::string FormatPoseJson(const gz::msgs::Pose &_msg)
 }  // namespace
 
 //////////////////////////////////////////////////
-WasmSimEngine::WasmSimEngine() = default;
+WasmSimEngine::WasmSimEngine()
+{
+  gz::common::SetLogCallback(
+      [](const char *_level, const char *_message)
+      {
+        if (_level && _message && _message[0] != '\0')
+        {
+          gz::transport::wasm::MessagePortNode::PostLog(_level, _message, "sim");
+        }
+      });
+}
 
 //////////////////////////////////////////////////
 WasmSimEngine::~WasmSimEngine()
@@ -663,7 +674,29 @@ bool WasmSimEngine::LoadSdfString(
   sdf::Errors errors = root.LoadSdfString(_sdfXml);
   if (root.WorldCount() == 0 && root.Model() != nullptr)
   {
-    // Standalone <model> SDF fallback: wrap in a clean studio <world>
+    // Standalone <model> SDF fallback: wrap in a clean studio <world>.
+    // If the model has legs/links extending below z=0 and no explicit elevation,
+    // lift it cleanly above ground_plane so articulated robots (e.g. Spot) don't spawn underground.
+    const sdf::Model *standaloneModel = root.Model();
+    double liftZ = 0.0;
+    const gz::math::Pose3d rawModelPose = ResolvePose(standaloneModel->SemanticPose());
+    if (std::abs(rawModelPose.Pos().Z()) < 1e-4)
+    {
+      double minLinkZ = 0.0;
+      for (uint64_t lki = 0; lki < standaloneModel->LinkCount(); ++lki)
+      {
+        if (const sdf::Link *lk = standaloneModel->LinkByIndex(lki))
+        {
+          const gz::math::Pose3d lp = ResolvePose(lk->SemanticPose());
+          minLinkZ = std::min(minLinkZ, lp.Pos().Z());
+        }
+      }
+      if (minLinkZ < -0.05)
+      {
+        liftZ = std::clamp(-minLinkZ + 0.04, 0.05, 5.0);
+      }
+    }
+
     std::string wrapped = "<sdf version=\"1.11\"><world name=\"uploaded_model\">"
         "<physics name=\"mujoco_wasm\" type=\"mujoco\"><max_step_size>0.004</max_step_size></physics>"
         "<model name=\"ground_plane\"><static>true</static><link name=\"link\">"
@@ -671,8 +704,19 @@ bool WasmSimEngine::LoadSdfString(
         "<visual name=\"visual\"><geometry><plane><normal>0 0 1</normal><size>40 40</size></plane></geometry>"
         "<material><ambient>0.36 0.39 0.44 1</ambient><diffuse>0.54 0.57 0.62 1</diffuse></material></visual>"
         "</link></model>";
-    if (auto modelElem = root.Model()->Element())
-      wrapped += modelElem->ToString("");
+    if (auto modelElem = standaloneModel->Element())
+    {
+      auto clonedModel = modelElem->Clone();
+      if (liftZ > 0.0 && clonedModel && !clonedModel->HasElement("pose"))
+      {
+        std::ostringstream poseStr;
+        poseStr << std::fixed << std::setprecision(4) << "0 0 " << liftZ << " 0 0 0";
+        clonedModel->AddElement("pose")->Set(poseStr.str());
+        gzmsg << "Elevated standalone model '" << standaloneModel->Name()
+              << "' by z=+" << liftZ << "m above ground_plane." << std::endl;
+      }
+      wrapped += clonedModel ? clonedModel->ToString("") : modelElem->ToString("");
+    }
     wrapped += "</world></sdf>";
     sdf::Root wrappedRoot;
     sdf::Errors wrapErrs = wrappedRoot.LoadSdfString(wrapped);
@@ -688,12 +732,13 @@ bool WasmSimEngine::LoadSdfString(
     oss << "SDFormat parse errors:";
     for (const auto &e : errors)
       oss << " " << e.Message();
-    std::cerr << "[gz-wasm] " << oss.str() << std::endl;
     if (root.WorldCount() == 0)
     {
+      gzerr << oss.str() << std::endl;
       this->transportNode.PostError(oss.str());
       return false;
     }
+    gzwarn << oss.str() << std::endl;
   }
 
   if (root.WorldCount() == 0)
@@ -778,7 +823,23 @@ bool WasmSimEngine::LoadSdfString(
       for (uint64_t ci = 0; ci < lk->CollisionCount(); ++ci)
       {
         sdf::Collision *col = lk->CollisionByIndex(ci);
-        if (!col || !col->Geom() || col->Geom()->Type() != sdf::GeometryType::MESH)
+        if (!col || !col->Geom())
+          continue;
+        const auto gtype = col->Geom()->Type();
+        if (gtype == sdf::GeometryType::HEIGHTMAP || gtype == sdf::GeometryType::POLYLINE)
+        {
+          sdf::Box fallbackBox;
+          fallbackBox.SetSize(gz::math::Vector3d(1.0, 1.0, 0.2));
+          sdf::Geometry fallbackGeom;
+          fallbackGeom.SetType(sdf::GeometryType::BOX);
+          fallbackGeom.SetBoxShape(fallbackBox);
+          col->SetGeom(fallbackGeom);
+          this->AddLoadWarning(
+              "Replaced unsupported collision geometry on '" +
+              _model->Name() + "::" + lk->Name() + "' with primitive box collider.");
+          continue;
+        }
+        if (gtype != sdf::GeometryType::MESH)
           continue;
         const sdf::Mesh *meshShape = col->Geom()->MeshShape();
         if (!meshShape)
@@ -843,6 +904,7 @@ bool WasmSimEngine::LoadSdfString(
   this->rtfWindowSim = 0.0;
   this->rtfWindowReal = 0.0;
   this->sensorBackoffUntilRealTime = 0.0;
+  this->sensorRoundRobinCursor = 0;
   ++this->worldEpoch;
 
   // Connect SAB control ring & attempt handshake if available
@@ -997,6 +1059,7 @@ bool WasmSimEngine::LoadSdfString(
   sceneJson << "{\"name\":\"" << gz::transport::wasm::MessagePortNode::EscapeJson(this->worldName)
             << "\",\"model\":[";
   bool firstModelJson = true;
+  std::unordered_set<std::string> usedSensorTopics;
 
   // Iterate all models in SDF world and bind each link to gz-physics MuJoCo
   for (size_t mi = 0; mi < sdfWorld->ModelCount(); ++mi)
@@ -1384,12 +1447,30 @@ bool WasmSimEngine::LoadSdfString(
           srec.depthFar = (cam && cam->HasDepthFarClip() && cam->DepthFarClip() > 0.0)
               ? cam->DepthFarClip() : std::min(srec.farClip, 20.0);
 
+          auto pickUniqueTopic = [&](const std::string &_rawTopic, const std::string &_fallback)
+          {
+            std::string t = NormalizeTopic(_rawTopic, _fallback);
+            if (_rawTopic.empty() && usedSensorTopics.count(t) > 0)
+            {
+              std::string alt = "/" + sdfSens->Name();
+              for (char &c : alt)
+              {
+                if (c == ' ' || c == ':') c = '_';
+              }
+              t = alt;
+            }
+            if (usedSensorTopics.count(t) > 0)
+              t += "_" + std::to_string(srec.sensorId);
+            usedSensorTopics.insert(t);
+            return t;
+          };
+
           if (stype == sdf::SensorType::CAMERA)
           {
             srec.kind = remote::SensorKind::Camera;
             srec.pixelFormat = kPfR8G8B8A8;
             srec.outputMask = remote::kSensorOutRgba;
-            srec.baseTopic = NormalizeTopic(sdfSens->Topic(), "/camera");
+            srec.baseTopic = pickUniqueTopic(sdfSens->Topic(), "/camera");
             srec.rgbTopic = srec.baseTopic;
           }
           else if (stype == sdf::SensorType::DEPTH_CAMERA)
@@ -1397,7 +1478,7 @@ bool WasmSimEngine::LoadSdfString(
             srec.kind = remote::SensorKind::DepthCamera;
             srec.pixelFormat = kPfFloat32R;
             srec.outputMask = remote::kSensorOutDepth;
-            srec.baseTopic = NormalizeTopic(sdfSens->Topic(), "/depth_camera");
+            srec.baseTopic = pickUniqueTopic(sdfSens->Topic(), "/depth_camera");
             srec.depthTopic = srec.baseTopic;
           }
           else
@@ -1405,7 +1486,7 @@ bool WasmSimEngine::LoadSdfString(
             srec.kind = remote::SensorKind::RgbdCamera;
             srec.pixelFormat = kPfR8G8B8A8;
             srec.outputMask = remote::kSensorOutRgba | remote::kSensorOutDepth;
-            srec.baseTopic = NormalizeTopic(sdfSens->Topic(), "/rgbd_camera");
+            srec.baseTopic = pickUniqueTopic(sdfSens->Topic(), "/rgbd_camera");
             srec.rgbTopic = srec.baseTopic + "/image";
             srec.depthTopic = srec.baseTopic + "/depth_image";
           }
@@ -1439,7 +1520,21 @@ bool WasmSimEngine::LoadSdfString(
           srec.rangeMax = (lidar && lidar->RangeMax() > 0.0) ? lidar->RangeMax() : 30.0;
           srec.pixelFormat = kPfFloat32Rgb;
           srec.outputMask = remote::kSensorOutDepth | remote::kSensorOutIntensity;
-          srec.baseTopic = NormalizeTopic(sdfSens->Topic(), "/lidar");
+          {
+            std::string t = NormalizeTopic(sdfSens->Topic(), "/lidar");
+            if (sdfSens->Topic().empty() && usedSensorTopics.count(t) > 0)
+            {
+              t = "/" + sdfSens->Name();
+              for (char &c : t)
+              {
+                if (c == ' ' || c == ':') c = '_';
+              }
+            }
+            if (usedSensorTopics.count(t) > 0)
+              t += "_" + std::to_string(srec.sensorId);
+            usedSensorTopics.insert(t);
+            srec.baseTopic = t;
+          }
           srec.lidarTopic = srec.baseTopic;
           srec.lidarPointsTopic = srec.baseTopic + "/points";
 
@@ -1494,23 +1589,27 @@ bool WasmSimEngine::LoadSdfString(
       this->ecm.CreateComponent(jointEntityId, gz::sim::components::Joint());
       this->ecm.CreateComponent(jointEntityId, gz::sim::components::Name(sdfJoint->Name()));
 
-      if (modelPhysId)
+      if (modelPhysId && sdfJoint->Type() != sdf::JointType::FIXED)
       {
         auto jPhys = this->physics->GetJoint(modelPhysId, sdfJoint->Name());
         if (jPhys)
         {
-          JointRecord jrec;
-          jrec.entityId = jointEntityId;
-          jrec.modelEntityId = modelEntityId;
-          jrec.modelName = sdfModel->Name();
-          jrec.jointName = sdfJoint->Name();
-          jrec.jointPhysId.emplace(jPhys);
-          jrec.dofs = std::max<size_t>(1, this->physics->GetJointDegreesOfFreedom(jPhys));
-          std::vector<double> initPos(jrec.dofs, 0.0);
-          for (size_t d = 0; d < jrec.dofs; ++d)
-            initPos[d] = this->physics->GetJointPosition(jPhys, d);
-          this->ecm.CreateComponent(jointEntityId, gz::sim::components::JointPosition(initPos));
-          this->joints.push_back(std::move(jrec));
+          const size_t dofs = this->physics->GetJointDegreesOfFreedom(jPhys);
+          if (dofs > 0)
+          {
+            JointRecord jrec;
+            jrec.entityId = jointEntityId;
+            jrec.modelEntityId = modelEntityId;
+            jrec.modelName = sdfModel->Name();
+            jrec.jointName = sdfJoint->Name();
+            jrec.jointPhysId.emplace(jPhys);
+            jrec.dofs = dofs;
+            std::vector<double> initPos(jrec.dofs, 0.0);
+            for (size_t d = 0; d < jrec.dofs; ++d)
+              initPos[d] = this->physics->GetJointPosition(jPhys, d);
+            this->ecm.CreateComponent(jointEntityId, gz::sim::components::JointPosition(initPos));
+            this->joints.push_back(std::move(jrec));
+          }
         }
       }
     }
@@ -1648,6 +1747,8 @@ bool WasmSimEngine::LoadSdfString(
         sysRec.update = dynamic_cast<gz::sim::ISystemUpdate *>(sys.get());
         sysRec.postUpdate = dynamic_cast<gz::sim::ISystemPostUpdate *>(sys.get());
         sysRec.system = std::move(sys);
+        gzmsg << "Loaded system plugin '" << sysRec.name
+              << "' on model '" << sdfModel->Name() << "'." << std::endl;
         this->loadedSystems.push_back(std::move(sysRec));
       }
 
@@ -1752,6 +1853,12 @@ bool WasmSimEngine::LoadSdfString(
   this->EmitInitialSceneDelta(sceneJson.str(), entitiesJsonStr);
   this->PublishStats();
   this->PublishDynamicPoses();
+  gzmsg << "Loaded world '" << this->worldName << "' ("
+        << this->models.size() << " models, "
+        << this->links.size() << " links, "
+        << this->joints.size() << " active joints, "
+        << this->sensors.size() << " sensors, dt="
+        << this->stepSize << "s)." << std::endl;
   return true;
 }
 
@@ -1952,22 +2059,67 @@ void WasmSimEngine::RegisterTopicsAndServices()
   this->transportNode.AdvertiseService(worldPrefix + "/control", controlHandler);
   this->transportNode.AdvertiseService("/world/default/control", controlHandler);
 
-  // UserCommands: /world/<w>/set_pose service
-  auto setPoseHandler = [this](const std::string &_json) -> std::string
+  // UserCommands: /world/<w>/set_pose (supports both req and pub, plus /world/default/set_pose alias)
+  auto handleSetPoseJson = [this](const std::string &_json) -> bool
   {
     uint64_t id = 0;
     std::string name;
     JsonGetUInt64(_json, "id", id);
+    JsonGetUInt64(_json, "entity_id", id);
     JsonGetString(_json, "name", name);
-    gz::math::Vector3d pos(0, 0, 0);
-    gz::math::Quaterniond quat(1, 0, 0, 0);
-    JsonGetVec3(_json, "position", pos);
-    JsonGetQuat(_json, "orientation", quat);
-    const bool ok = this->SetEntityPose(id, name, gz::math::Pose3d(pos, quat));
+    JsonGetString(_json, "entity_name", name);
+
+    std::string entityObj;
+    if (JsonExtractRaw(_json, "entity", entityObj))
+    {
+      if (id == 0)
+        JsonGetUInt64(entityObj, "id", id);
+      if (name.empty())
+        JsonGetString(entityObj, "name", name);
+    }
+
+    size_t linkIdx = 0;
+    if (!this->ResolveTargetLink(id, name, linkIdx))
+      return false;
+
+    const gz::math::Pose3d curPose = this->links[linkIdx].lastWorldPose;
+    gz::math::Vector3d pos = curPose.Pos();
+    gz::math::Quaterniond quat = curPose.Rot();
+
+    std::string poseSrc = _json;
+    std::string nestedPose;
+    if (JsonExtractRaw(_json, "pose", nestedPose))
+      poseSrc = nestedPose;
+
+    JsonGetVec3(poseSrc, "position", pos);
+    if (JsonGetQuat(poseSrc, "orientation", quat))
+    {
+      const double q2 = quat.W() * quat.W() + quat.X() * quat.X() +
+                        quat.Y() * quat.Y() + quat.Z() * quat.Z();
+      if (q2 > 1e-12)
+        quat.Normalize();
+      else
+        quat = curPose.Rot();
+    }
+
+    return this->SetEntityPose(id, name, gz::math::Pose3d(pos, quat));
+  };
+
+  auto setPoseService = [handleSetPoseJson](const std::string &_json) -> std::string
+  {
+    const bool ok = handleSetPoseJson(_json);
     return ok ? "{\"data\":true}" : "{\"data\":false}";
   };
-  this->transportNode.AdvertiseService(worldPrefix + "/set_pose", setPoseHandler);
-  this->transportNode.AdvertiseService("/world/default/set_pose", setPoseHandler);
+  auto setPoseTopic = [handleSetPoseJson](const std::string &_json)
+  {
+    (void)handleSetPoseJson(_json);
+  };
+
+  this->transportNode.Advertise(worldPrefix + "/set_pose", "gz.msgs.Pose");
+  this->transportNode.AdvertiseService(worldPrefix + "/set_pose", setPoseService);
+  this->transportNode.AdvertiseService("/world/default/set_pose", setPoseService);
+  this->transportNode.SubscribeLocal(worldPrefix + "/set_pose", setPoseTopic);
+  this->transportNode.SubscribeLocal("/world/default/set_pose", setPoseTopic);
 }
 
 //////////////////////////////////////////////////
@@ -2003,6 +2155,7 @@ void WasmSimEngine::AddLoadWarning(const std::string &_warning)
       this->loadWarnings.end())
   {
     this->loadWarnings.push_back(_warning);
+    gzwarn << _warning << std::endl;
   }
 }
 
@@ -2568,15 +2721,83 @@ bool WasmSimEngine::SetEntityPose(
     return false;
 
   auto &lrec = this->links[linkIdx];
-  if (!this->physics || !lrec.modelPhysId)
-    return false;
-
-  auto fg = this->physics->FindFreeGroup(*lrec.modelPhysId);
-  if (fg)
+  gz::math::Pose3d targetPose = _pose;
   {
-    this->physics->SetFreeGroupPose(fg, gz::math::eigen3::convert(_pose));
-    this->physics->SetFreeGroupLinearVel(fg, Eigen::Vector3d::Zero());
-    this->physics->SetFreeGroupAngularVel(fg, Eigen::Vector3d::Zero());
+    const auto &q = targetPose.Rot();
+    const double q2 = q.W() * q.W() + q.X() * q.X() + q.Y() * q.Y() + q.Z() * q.Z();
+    if (q2 > 1e-12)
+      targetPose.Rot().Normalize();
+    else
+      targetPose.Rot() = gz::math::Quaterniond::Identity;
+  }
+
+  // Locate owning ModelRecord so all child links move coherently
+  ModelRecord *targetModel = nullptr;
+  for (auto &m : this->models)
+  {
+    if (m.entityId == lrec.modelEntityId)
+    {
+      targetModel = &m;
+      break;
+    }
+  }
+
+  const size_t canonicalIdx =
+      (targetModel && !targetModel->linkIndices.empty())
+          ? targetModel->linkIndices.front()
+          : linkIdx;
+  const gz::math::Pose3d oldCanonicalPose = this->links[canonicalIdx].lastWorldPose;
+  const gz::math::Pose3d delta = targetPose * oldCanonicalPose.Inverse();
+
+  // Clear any active drag wrenches on this model so it doesn't fight the teleport
+  if (targetModel)
+  {
+    for (size_t li : targetModel->linkIndices)
+      this->activeWrenches.erase(li);
+  }
+  else
+  {
+    this->activeWrenches.erase(linkIdx);
+  }
+
+  bool updatedInMujoco = false;
+  if (this->physics && lrec.modelPhysId)
+  {
+    auto fg = this->physics->FindFreeGroup(*lrec.modelPhysId);
+    if (fg)
+    {
+      this->physics->SetFreeGroupPose(fg, gz::math::eigen3::convert(targetPose));
+      if (!lrec.isStatic)
+      {
+        this->physics->SetFreeGroupLinearVel(fg, Eigen::Vector3d::Zero());
+        this->physics->SetFreeGroupAngularVel(fg, Eigen::Vector3d::Zero());
+      }
+      updatedInMujoco = true;
+    }
+  }
+
+  if (lrec.isStatic || !updatedInMujoco)
+  {
+    // Update every link in static (or non-physics) model via rigid delta and mark for GZR2 emission
+    const std::vector<size_t> singleLink{linkIdx};
+    const auto &indices = targetModel ? targetModel->linkIndices : singleLink;
+    for (size_t li : indices)
+    {
+      auto &lk = this->links[li];
+      lk.lastWorldPose = delta * lk.lastWorldPose;
+      lk.forceEmitTransform = true;
+      this->ecm.SetComponentData<gz::sim::components::WorldPose>(lk.entityId, lk.lastWorldPose);
+    }
+    if (targetModel)
+    {
+      this->ecm.SetComponentData<gz::sim::components::Pose>(targetModel->entityId, targetPose);
+      this->ecm.SetComponentData<gz::sim::components::WorldPose>(targetModel->entityId, targetPose);
+    }
+  }
+  else if (targetModel)
+  {
+    this->ecm.SetComponentData<gz::sim::components::Pose>(targetModel->entityId, targetPose);
+    this->ecm.SetComponentData<gz::sim::components::WorldPose>(targetModel->entityId, targetPose);
   }
 
   this->SyncMujocoToEcm();
@@ -2597,7 +2818,36 @@ void WasmSimEngine::ResetWorld()
 
   for (const auto &m : this->models)
   {
-    if (m.isStatic || !m.modelPhysId)
+    if (m.isStatic)
+    {
+      bool staticMoved = false;
+      for (size_t li : m.linkIndices)
+      {
+        auto &lk = this->links[li];
+        const double dp = (lk.lastWorldPose.Pos() - lk.initialWorldPose.Pos()).SquaredLength();
+        const double dq = std::abs(
+            lk.lastWorldPose.Rot().W() * lk.initialWorldPose.Rot().W() +
+            lk.lastWorldPose.Rot().X() * lk.initialWorldPose.Rot().X() +
+            lk.lastWorldPose.Rot().Y() * lk.initialWorldPose.Rot().Y() +
+            lk.lastWorldPose.Rot().Z() * lk.initialWorldPose.Rot().Z());
+        if (dp > 1e-8 || dq < 0.999999)
+        {
+          staticMoved = true;
+          lk.lastWorldPose = lk.initialWorldPose;
+          lk.forceEmitTransform = true;
+          this->ecm.SetComponentData<gz::sim::components::WorldPose>(lk.entityId, lk.lastWorldPose);
+        }
+      }
+      if (staticMoved && m.modelPhysId)
+      {
+        auto fg = this->physics->FindFreeGroup(*m.modelPhysId);
+        if (fg)
+          this->physics->SetFreeGroupPose(fg, gz::math::eigen3::convert(m.initialWorldPose));
+      }
+      continue;
+    }
+
+    if (!m.modelPhysId)
       continue;
     auto fg = this->physics->FindFreeGroup(*m.modelPhysId);
     if (fg)
@@ -2641,6 +2891,7 @@ void WasmSimEngine::ResetWorld()
   this->EmitTransformDelta(true);
   this->PublishStats();
   this->PublishDynamicPoses();
+  gzmsg << "Reset world '" << this->worldName << "'." << std::endl;
 }
 
 //////////////////////////////////////////////////
@@ -2806,12 +3057,46 @@ void WasmSimEngine::EmitTransformDelta(bool _forceAll)
 
   for (auto &lk : this->links)
   {
-    if (lk.isStatic || !lk.linkPhysId || !lk.linkFrameId)
+    if (lk.isStatic)
+    {
+      if (!lk.forceEmitTransform)
+        continue;
+      lk.forceEmitTransform = false;
+      lk.lastBroadcastPose = lk.lastWorldPose;
+
+      remote::TransformUpdate tu;
+      tu.node_id = lk.nodeId;
+      tu.parent_id = 0;
+      tu.reparent = false;
+      tu.local_pose = ToWirePose(lk.lastWorldPose);
+      tu.linear_velocity = {0.0f, 0.0f, 0.0f};
+      tu.angular_velocity = {0.0f, 0.0f, 0.0f};
+      batch.transforms.push_back(std::move(tu));
       continue;
+    }
+
+    if (!lk.linkPhysId || !lk.linkFrameId)
+    {
+      if (!lk.forceEmitTransform)
+        continue;
+      lk.forceEmitTransform = false;
+      lk.lastBroadcastPose = lk.lastWorldPose;
+      remote::TransformUpdate tu;
+      tu.node_id = lk.nodeId;
+      tu.parent_id = 0;
+      tu.reparent = false;
+      tu.local_pose = ToWirePose(lk.lastWorldPose);
+      tu.linear_velocity = {0.0f, 0.0f, 0.0f};
+      tu.angular_velocity = {0.0f, 0.0f, 0.0f};
+      batch.transforms.push_back(std::move(tu));
+      continue;
+    }
 
     auto fd = this->physics->FrameDataRelativeToWorld(*lk.linkFrameId);
     const gz::math::Pose3d pose = gz::math::eigen3::convert(fd.pose);
     lk.lastWorldPose = pose;
+    const bool forced = lk.forceEmitTransform;
+    lk.forceEmitTransform = false;
 
     const double dp = (pose.Pos() - lk.lastBroadcastPose.Pos()).SquaredLength();
     const double dq = std::abs(
@@ -2820,7 +3105,7 @@ void WasmSimEngine::EmitTransformDelta(bool _forceAll)
         pose.Rot().Y() * lk.lastBroadcastPose.Rot().Y() +
         pose.Rot().Z() * lk.lastBroadcastPose.Rot().Z());
     // 0.1 mm / ~0.08 deg deadband suppresses sleeping contact micro-jitter deltas
-    if (!_forceAll && dp < 1e-8 && dq > 0.999999)
+    if (!_forceAll && !forced && dp < 1e-8 && dq > 0.999999)
       continue;
 
     lk.lastBroadcastPose = pose;
@@ -2864,10 +3149,17 @@ void WasmSimEngine::TriggerDueSensors()
   trig.sim_time = this->stats.simTime;
 
   std::vector<size_t> triggeredIndices;
-  for (size_t i = 0; i < this->sensors.size(); ++i)
+  const size_t nSensors = this->sensors.size();
+  // Round-robin cap on high-sensor-count robots (e.g. Spot's 15 vision sensors)
+  // so turning Sensors ON stays responsive without stalling the browser GPU or timing out.
+  const size_t maxBatch = (nSensors > 4u) ? 2u : nSensors;
+  const double rateCapHz = (nSensors > 4u) ? 10.0 : 120.0;
+  for (size_t step = 0; step < nSensors && triggeredIndices.size() < maxBatch; ++step)
   {
+    const size_t i = (this->sensorRoundRobinCursor + step) % nSensors;
     const auto &s = this->sensors[i];
-    const double period = 1.0 / std::max(0.5, s.updateRateHz);
+    const double effRate = std::min(std::max(0.5, s.updateRateHz), rateCapHz);
+    const double period = 1.0 / effRate;
     if (this->stats.simTime - s.lastTriggerSimTime < period - 1e-6)
       continue;
 
@@ -2882,6 +3174,10 @@ void WasmSimEngine::TriggerDueSensors()
     item.height = s.height;
     trig.items.push_back(std::move(item));
     triggeredIndices.push_back(i);
+  }
+  if (!triggeredIndices.empty() && nSensors > 0u)
+  {
+    this->sensorRoundRobinCursor = (triggeredIndices.back() + 1u) % nSensors;
   }
 
   if (trig.items.empty())
