@@ -67,6 +67,57 @@ pub fn percent_encode_uri_component(input: &str) -> String {
     out
 }
 
+/// Percent-decode a single query parameter value (handles `%XX` and `+`).
+pub fn percent_decode_uri_component(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    let hex_val = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        if bytes[i] == b'+' {
+            out.push(b' ');
+        } else {
+            out.push(bytes[i]);
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// If `url` is a `/assets/resolve?uri=...` URL (relative or absolute), extract and
+/// percent-decode its `uri` query parameter so static `asset-map.json` resolvers can
+/// map legacy `/assets/resolve?uri=...` presets directly to `/assets/...` without HTTP 404s.
+pub fn extract_resolve_uri_param(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    let resolve_idx = trimmed.find("/assets/resolve")?;
+    let after = &trimmed[resolve_idx + "/assets/resolve".len()..];
+    let query = after.strip_prefix('?')?;
+    for part in query.split('&') {
+        if let Some(val) = part.strip_prefix("uri=") {
+            let decoded = percent_decode_uri_component(val);
+            let dt = decoded.trim();
+            if !dt.is_empty() {
+                return Some(dt.to_string());
+            }
+        }
+    }
+    None
+}
+
 /// Extract origin (`scheme://host[:port]`) from an absolute HTTP(S) URL.
 pub fn extract_url_origin(url: &str) -> Option<&str> {
     let scheme_end = url.find("://")?;
@@ -670,6 +721,67 @@ mod wasm_impl {
             }
         }
 
+        /// Ask `globalThis.__gzResolveAssetUrl(rawUri)` (backed by static `asset-map.json`
+        /// on Netlify / serverless deploys) to resolve an asset URI directly to `/assets/...`
+        /// without invoking `/assets/resolve`.
+        fn try_js_resolve_asset_url(raw_uri: &str) -> Option<String> {
+            let trimmed = raw_uri.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let global = js_sys::global();
+            let fn_val = js_sys::Reflect::get(
+                &global,
+                &wasm_bindgen::JsValue::from_str("__gzResolveAssetUrl"),
+            )
+            .ok()?;
+            let func: js_sys::Function = fn_val.dyn_into().ok()?;
+            let call_resolver = |candidate: &str| -> Option<String> {
+                let res = func
+                    .call1(&global, &wasm_bindgen::JsValue::from_str(candidate))
+                    .ok()?;
+                let s = res.as_string()?;
+                let st = s.trim();
+                if st.is_empty() {
+                    None
+                } else {
+                    Some(st.to_string())
+                }
+            };
+            if let Some(resolved) = call_resolver(trimmed) {
+                return Some(resolved);
+            }
+            if let Some(inner_uri) = extract_resolve_uri_param(trimmed) {
+                if let Some(resolved) = call_resolver(&inner_uri) {
+                    return Some(resolved);
+                }
+            }
+            None
+        }
+
+        /// Resolve a raw URI into `(fetch_url, is_direct_static_url)`.
+        /// Checks `globalThis.__gzResolveAssetUrl` first so static Netlify builds never
+        /// touch `/assets/resolve`, then checks already-direct URLs, then falls back to
+        /// `/assets/resolve?uri=...` for live `ws_bridge` / dev servers.
+        fn resolve_web_asset_url(
+            asset_base_url: &str,
+            raw_uri: &str,
+            json_mode: bool,
+        ) -> (String, bool) {
+            let trimmed = raw_uri.trim();
+            if let Some(mapped) = Self::try_js_resolve_asset_url(trimmed) {
+                return (resolve_canonical_http_url(asset_base_url, &mapped), true);
+            }
+            if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                if !trimmed.contains("/assets/resolve") {
+                    return (trimmed.to_string(), true);
+                }
+            } else if trimmed.starts_with("/assets/") && !trimmed.starts_with("/assets/resolve") {
+                return (resolve_canonical_http_url(asset_base_url, trimmed), true);
+            }
+            (build_asset_resolve_url(asset_base_url, trimmed, json_mode), false)
+        }
+
         pub fn request_gltf_resolve(&mut self, uri: &str) {
             if !self.in_flight_gltf.insert(uri.to_string()) {
                 return;
@@ -677,20 +789,16 @@ mod wasm_impl {
             let base = self.asset_base_url.clone();
             let uri_owned = uri.to_string();
             let tx = self.tx.clone();
-            if uri_owned.starts_with("http://")
-                || uri_owned.starts_with("https://")
-                || uri_owned.starts_with("/assets/r/")
-            {
-                let canonical = resolve_canonical_http_url(&base, &uri_owned);
+            let (resolved_url, is_direct) = Self::resolve_web_asset_url(&base, &uri_owned, true);
+            if is_direct {
                 let _ = tx.send(WebAssetEvent::GltfResolved {
                     uri: uri_owned,
-                    canonical_url: canonical,
+                    canonical_url: resolved_url,
                 });
                 return;
             }
-            let resolve_url = build_asset_resolve_url(&base, &uri_owned, true);
             wasm_bindgen_futures::spawn_local(async move {
-                match fetch_text(&resolve_url).await {
+                match fetch_text(&resolved_url).await {
                     Ok(body) => {
                         if let Some(rel_url) = extract_json_string_field(&body, "url") {
                             let canonical = resolve_canonical_http_url(&base, &rel_url);
@@ -705,7 +813,7 @@ mod wasm_impl {
                         }
                     }
                     Err(err) => {
-                        warn!("[bevy-v2-web] Failed to resolve glTF '{uri_owned}' ({resolve_url}): {err}");
+                        warn!("[bevy-v2-web] Failed to resolve glTF '{uri_owned}' ({resolved_url}): {err}");
                     }
                 }
             });
@@ -715,7 +823,7 @@ mod wasm_impl {
             if !self.in_flight_mesh.insert(uri.to_string()) {
                 return;
             }
-            let url = build_asset_resolve_url(&self.asset_base_url, uri, false);
+            let (url, _) = Self::resolve_web_asset_url(&self.asset_base_url, uri, false);
             let uri_owned = uri.to_string();
             let tx = self.tx.clone();
             wasm_bindgen_futures::spawn_local(async move {
@@ -738,7 +846,7 @@ mod wasm_impl {
             if !self.in_flight_tex.insert((uri.to_string(), is_srgb)) {
                 return;
             }
-            let url = build_asset_resolve_url(&self.asset_base_url, uri, false);
+            let (url, _) = Self::resolve_web_asset_url(&self.asset_base_url, uri, false);
             let uri_owned = uri.to_string();
             let tx = self.tx.clone();
             wasm_bindgen_futures::spawn_local(async move {
@@ -767,7 +875,7 @@ mod wasm_impl {
                     return;
                 }
             }
-            let url = build_asset_resolve_url(&self.asset_base_url, trimmed, false);
+            let (url, _) = Self::resolve_web_asset_url(&self.asset_base_url, trimmed, false);
             let label = trimmed.to_string();
             let tx = self.tx.clone();
             let in_flight = self.in_flight_hdr.clone();
@@ -876,6 +984,20 @@ mod tests {
         assert_eq!(
             resolve_canonical_http_url("http://127.0.0.1:8080/assets", &rel),
             "http://127.0.0.1:8080/assets/r/0/Sponza/Sponza.gltf"
+        );
+        assert_eq!(
+            extract_resolve_uri_param("/assets/resolve?uri=warehouse_probe.hdr"),
+            Some("warehouse_probe.hdr".to_string())
+        );
+        assert_eq!(
+            extract_resolve_uri_param(
+                "https://demo.netlify.app/assets/resolve?uri=model%3A%2F%2Fwarehouse%2Fsimple_warehouse.glb&mode=json"
+            ),
+            Some("model://warehouse/simple_warehouse.glb".to_string())
+        );
+        assert_eq!(
+            extract_resolve_uri_param("/assets/warehouse/simple_warehouse.glb"),
+            None
         );
     }
 }

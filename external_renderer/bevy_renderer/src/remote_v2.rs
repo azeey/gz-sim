@@ -1381,6 +1381,21 @@ pub(crate) fn all_render_layers() -> RenderLayers {
     visibility_mask_to_render_layers(0xFFFF_FFFF)
 }
 
+/// True when a Gazebo `visibility_mask` targets GUI-only overlays (`GZ_VISIBILITY_GUI == 0x1`)
+/// with no world/sensor visibility bits set.
+#[inline]
+pub(crate) fn is_gui_only_visibility(mask: u32) -> bool {
+    mask != 0 && (mask & !GZ_VISIBILITY_GUI) == 0
+}
+
+/// Effective visibility mask for non-viewport sensors: guarantees `GZ_VISIBILITY_GUI` (bit 0 /
+/// Bevy layer 1) is always masked OFF so UI overlays never leak into RGB/Depth/Lidar/Thermal/Seg.
+#[inline]
+pub(crate) fn effective_sensor_visibility_mask(mask: u32) -> u32 {
+    let base = if mask == 0 { GZ_VISIBILITY_ALL } else { mask };
+    base & !GZ_VISIBILITY_GUI
+}
+
 #[inline]
 pub fn pose3d_to_gz_pos_rot(p: &Pose3d) -> (Vec3, Quat) {
     let q = Quat::from_xyzw(p.qx as f32, p.qy as f32, p.qz as f32, p.qw as f32);
@@ -3224,6 +3239,11 @@ impl V2BvhCache {
         let mut prims = Vec::with_capacity(count);
 
         for snap in mesh_instances {
+            // Never insert GUI-only overlays (nav_goal_beacon, gizmos, markers) into BVH
+            // so they cannot produce Lidar/Thermal/Seg hits or intercept world RayPick.
+            if is_gui_only_visibility(snap.visibility_mask) {
+                continue;
+            }
             let Some(blas) = self.ensure_blas(snap.mesh_id, meshes) else {
                 continue;
             };
@@ -5484,7 +5504,17 @@ impl V2ServerState {
         } else {
             Visibility::Hidden
         };
-        let render_layers = visibility_mask_to_render_layers(n.visibility_flags);
+        let is_gui_overlay = is_gui_only_visibility(n.visibility_flags)
+            || find_prop(&n.properties, "gz:gui_overlay")
+                .and_then(|kv| kv.as_bool())
+                .unwrap_or(false);
+        let eff_vis_flags = if is_gui_overlay {
+            GZ_VISIBILITY_GUI
+        } else {
+            n.visibility_flags
+        };
+        let eff_cast_shadows = n.cast_shadows && !is_gui_overlay;
+        let render_layers = visibility_mask_to_render_layers(eff_vis_flags);
         let instance_id = self.next_instance_id;
         self.next_instance_id = self.next_instance_id.wrapping_add(1).max(1);
 
@@ -5503,7 +5533,7 @@ impl V2ServerState {
             node_id: n.node_id,
             entity_id: n.entity_id,
             name: n.name.clone(),
-            visibility_mask: n.visibility_flags,
+            visibility_mask: eff_vis_flags,
             label: n.label,
             instance_id,
             has_temperature: n.has_temperature,
@@ -5512,7 +5542,7 @@ impl V2ServerState {
             wireframe: n.wireframe,
             depth_check_enabled: n.depth_check_enabled,
             transparency: n.transparency,
-            cast_shadows: n.cast_shadows,
+            cast_shadows: eff_cast_shadows,
             lin_vel_bevy: Vec3::ZERO,
             ang_vel_bevy: Vec3::ZERO,
             flags_version: 1,
@@ -5613,7 +5643,7 @@ impl V2ServerState {
             if n.wireframe {
                 ec.insert((Wireframe, WireframeColor { color: Color::WHITE }));
             }
-            if !n.cast_shadows {
+            if !eff_cast_shadows {
                 ec.insert(NotShadowCaster);
             }
             ec.id()
@@ -5932,10 +5962,13 @@ impl V2ServerState {
                     vec.push(n.node_id);
                 }
             }
+            let mut stored_spec = n.clone();
+            stored_spec.visibility_flags = eff_vis_flags;
+            stored_spec.cast_shadows = eff_cast_shadows;
             ns.nodes.insert(
                 n.node_id,
                 NodeRecord {
-                    spec: n.clone(),
+                    spec: stored_spec,
                     entity: node_entity,
                     mesh_child,
                     is_gltf,
@@ -6451,7 +6484,12 @@ impl V2ServerState {
                     if proj.get_clip_from_view() != new_proj.get_clip_from_view() {
                         *proj = new_proj;
                     }
-                    let new_layers = visibility_mask_to_render_layers(s.visibility_mask);
+                    let eff_mask = if s.is_viewport {
+                        s.visibility_mask
+                    } else {
+                        effective_sensor_visibility_mask(s.visibility_mask)
+                    };
+                    let new_layers = visibility_mask_to_render_layers(eff_mask);
                     if *layers != new_layers {
                         *layers = new_layers;
                     }
@@ -6547,7 +6585,9 @@ impl V2ServerState {
                 RenderTarget::Image(ImageRenderTarget::from(color_h.clone())),
                 proj,
                 gz_pose_to_bevy_camera_transform(&pose),
-                visibility_mask_to_render_layers(s.visibility_mask),
+                visibility_mask_to_render_layers(effective_sensor_visibility_mask(
+                    s.visibility_mask,
+                )),
             ));
             apply_v2_camera_quality(&mut ec, quality, None, false, is_depth_only, None, None);
             cam_entity = Some(ec.id());
@@ -7327,6 +7367,9 @@ impl V2ServerState {
             else {
                 continue;
             };
+            if is_gui_only_visibility(rec.spec.visibility_flags) {
+                continue;
+            }
             let (wp, wr, _) = world_poses.get(&nid).copied().unwrap_or((Vec3::ZERO, Quat::IDENTITY, Vec3::ONE));
             let (aabb_min, aabb_max) = world_aabbs
                 .get(&nid)
@@ -8276,6 +8319,7 @@ impl V2ServerState {
         } else {
             spec.output_mask
         };
+        let sensor_vis_mask = effective_sensor_visibility_mask(spec.visibility_mask);
         let (origin, bx, by, bz) = gz_pose_to_bevy_basis(&trig.world_pose);
         let started_at = Instant::now();
 
@@ -8354,7 +8398,7 @@ impl V2ServerState {
                             tlas_node_count: self.bvh.tlas_nodes.len() as u32,
                             ray_count: rc,
                             mode: 1,
-                            visibility_mask: spec.visibility_mask,
+                            visibility_mask: sensor_vis_mask,
                             tan_half_h: 0.0,
                             tan_half_v: 0.0,
                             ambient_temp: 0.0,
@@ -8398,7 +8442,7 @@ impl V2ServerState {
                             tlas_node_count: self.bvh.tlas_nodes.len() as u32,
                             ray_count: hc * vc,
                             mode: 0,
-                            visibility_mask: spec.visibility_mask,
+                            visibility_mask: sensor_vis_mask,
                             tan_half_h: 0.0,
                             tan_half_v: 0.0,
                             ambient_temp: 0.0,
@@ -8470,7 +8514,7 @@ impl V2ServerState {
                     tlas_node_count: self.bvh.tlas_nodes.len() as u32,
                     ray_count: w * h,
                     mode: 2,
-                    visibility_mask: spec.visibility_mask,
+                    visibility_mask: sensor_vis_mask,
                     tan_half_h,
                     tan_half_v,
                     ambient_temp: amb_t,
@@ -8529,7 +8573,7 @@ impl V2ServerState {
                     tlas_node_count: self.bvh.tlas_nodes.len() as u32,
                     ray_count: w * h,
                     mode: 2,
-                    visibility_mask: spec.visibility_mask,
+                    visibility_mask: sensor_vis_mask,
                     tan_half_h,
                     tan_half_v,
                     ambient_temp: 0.0,
@@ -9598,6 +9642,9 @@ pub(crate) fn collect_v2_mesh_snaps(
         let Some(meta) = meta_opt else {
             continue;
         };
+        if is_gui_only_visibility(meta.visibility_mask) {
+            continue;
+        }
         let mut world_mat = gtf.to_matrix();
         if !bvh_deltas.is_empty() {
             if let Some(delta) = bvh_deltas.get(&(meta.namespace.clone(), meta.node_id)) {
@@ -15969,5 +16016,69 @@ mod tests {
         assert!(cache.tlas_nodes.is_empty());
         assert!(cache.blas_version > prev_blas_v);
         assert!(cache.tlas_version > prev_tlas_v);
+    }
+
+    #[test]
+    fn test_gui_only_overlays_excluded_from_bvh_lidar_and_sensors() {
+        // Sensor visibility mask ALWAYS strips GZ_VISIBILITY_GUI (even if 0 or 0xFFFF_FFFF)
+        let gui_layers = visibility_mask_to_render_layers(GZ_VISIBILITY_GUI);
+        let sensor_from_all =
+            visibility_mask_to_render_layers(effective_sensor_visibility_mask(0xFFFF_FFFF));
+        let sensor_from_zero =
+            visibility_mask_to_render_layers(effective_sensor_visibility_mask(0));
+        let viewport_layers = all_render_layers();
+        assert!(!sensor_from_all.intersects(&gui_layers));
+        assert!(!sensor_from_zero.intersects(&gui_layers));
+        assert!(viewport_layers.intersects(&gui_layers));
+
+        // Place a GUI-only nav_goal_beacon DIRECTLY in front of a real world target box
+        let mut meshes = Assets::<Mesh>::default();
+        let box_h = meshes.add(Mesh::from(Cuboid::new(1.0, 1.0, 1.0)));
+        let beacon_snap = MeshInstanceSnap {
+            mesh_id: box_h.id(),
+            world_mat: Mat4::from_translation(gz_to_bevy_dir(Vec3::new(2.0, 0.0, 0.5))),
+            visibility_mask: GZ_VISIBILITY_GUI,
+            entity_id: 0,
+            visual_id: 9001,
+            visual_name: "nav_goal_orb".into(),
+            label: 0,
+            instance_id: 1,
+            has_temperature: false,
+            temperature: 288.15,
+            reflectivity: 1.0,
+            lin_vel_bevy: Vec3::ZERO,
+            ang_vel_bevy: Vec3::ZERO,
+        };
+        let world_snap = MeshInstanceSnap {
+            mesh_id: box_h.id(),
+            world_mat: Mat4::from_translation(gz_to_bevy_dir(Vec3::new(0.0, 0.0, 0.5))),
+            visibility_mask: GZ_VISIBILITY_ALL & !GZ_VISIBILITY_GUI,
+            entity_id: 100,
+            visual_id: 11,
+            visual_name: "target_box".into(),
+            label: 7,
+            instance_id: 2,
+            has_temperature: false,
+            temperature: 288.15,
+            reflectivity: 0.8,
+            lin_vel_bevy: Vec3::ZERO,
+            ang_vel_bevy: Vec3::ZERO,
+        };
+
+        let mut bvh = V2BvhCache::default();
+        bvh.rebuild_tlas_if_needed(1, &meshes, &[beacon_snap, world_snap]);
+
+        // Only the real world visual enters BVH; GUI-only nav_goal_orb is excluded completely!
+        assert_eq!(bvh.tlas_cpu_instances.len(), 1);
+        assert_eq!(bvh.tlas_gpu_instances.len(), 1);
+        assert_eq!(bvh.tlas_cpu_instances[0].visual_name, "target_box");
+
+        // Ray from (4, 0, 0.5) toward -X passes straight through nav_goal_orb at x=2 and hits
+        // target_box at x=0.5 (dist=3.5), even with an all-ones ray mask!
+        let hit = bvh
+            .raycast_pick_gz(Vec3::new(4.0, 0.0, 0.5), Vec3::NEG_X, 0xFFFF_FFFF)
+            .expect("should hit world target behind GUI beacon");
+        assert_eq!(hit.entity_id, 100);
+        assert!((hit.distance - 3.5).abs() < 1e-3);
     }
 }

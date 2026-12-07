@@ -37,9 +37,9 @@ use crate::env_map::{gz_to_bevy_dir, synthesize_studio_environment};
 use crate::gi_bake::GiBakeState;
 use crate::mipmap::{self, MipmapConfig};
 use crate::protocol_v2::{
-    FEATURE_ALL_BEVY, FEATURE_GI, FEATURE_SSAO, Pose3d, RENDERER_OP_RESET_DEFAULTS,
-    RENDERER_OP_SET_FEATURES, RENDERER_OP_SET_TIER, RayPickReply, RendererSettingsRequest,
-    SceneMetaEntry,
+    FEATURE_ALL_BEVY, FEATURE_GI, FEATURE_SSAO, GZ_VISIBILITY_GUI, Pose3d,
+    RENDERER_OP_RESET_DEFAULTS, RENDERER_OP_SET_FEATURES, RENDERER_OP_SET_TIER, RayPickReply,
+    RendererSettingsRequest, SceneMetaEntry,
 };
 use crate::quality::{
     EnvMapOverride, EnvMapOneShotPlugin, QualityState, QualityTier, apply_quality_settings_system,
@@ -47,7 +47,7 @@ use crate::quality::{
 use crate::remote_v2::{
     RemoteV2Plugin, V2BvhCache, V2ServerConfig, V2ServerState, V2VisualMeta, all_render_layers,
     bevy_camera_transform_to_gz_pose, camera_uv_to_gz_ray, collect_v2_mesh_snaps,
-    cpu_hit_aabb, pose3d_to_gz_pos_rot,
+    cpu_hit_aabb, pose3d_to_gz_pos_rot, visibility_mask_to_render_layers,
 };
 use crate::sab_ring;
 use crate::scene_sync::{SceneSyncState, spawn_world_root_system};
@@ -462,7 +462,10 @@ fn spawn_web_overlays_system(
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut overlay: ResMut<WebOverlayState>,
 ) {
-    let layers = all_render_layers();
+    // Isolate all browser UI overlays (selection AABB wireframe + MouseDrag force arrow)
+    // onto the GUI-only RenderLayers (layer 1), visible ONLY on MainViewportCamera and
+    // completely invisible to every RGB/Depth/RGB-D sensor camera.
+    let layers = visibility_mask_to_render_layers(GZ_VISIBILITY_GUI);
 
     // 1. Selection AABB wireframe (bright cyan X-ray thin TriangleList edge prisms)
     let sel_mesh = meshes.add(build_aabb_wireframe_mesh(Vec3::ZERO, Vec3::ZERO));
