@@ -2759,11 +2759,11 @@ fn deterministic_seg_color(semantic_id: u32) -> [u8; 3] {
 // ============================================================================
 
 #[derive(Clone, Copy)]
-struct PrimBounds {
-    bmin: Vec3,
-    bmax: Vec3,
-    centroid: Vec3,
-    orig_idx: usize,
+pub(crate) struct PrimBounds {
+    pub(crate) bmin: Vec3,
+    pub(crate) bmax: Vec3,
+    pub(crate) centroid: Vec3,
+    pub(crate) orig_idx: usize,
 }
 
 #[inline]
@@ -2874,7 +2874,7 @@ fn partition_sah(prims: &mut [PrimBounds], cmin: Vec3, cmax: Vec3) -> usize {
     mid
 }
 
-fn build_flat_bvh(prims: &mut [PrimBounds], leaf_max: usize) -> (Vec<V2BvhNode>, Vec<usize>) {
+pub(crate) fn build_flat_bvh(prims: &mut [PrimBounds], leaf_max: usize) -> (Vec<V2BvhNode>, Vec<usize>) {
     if prims.is_empty() {
         return (Vec::new(), Vec::new());
     }
@@ -2985,11 +2985,11 @@ fn extract_mesh_tris(mesh: &Mesh) -> Vec<V2Tri> {
 }
 
 #[derive(Clone, Copy)]
-struct BlasEntry {
-    node_offset: u32,
-    tri_offset: u32,
-    local_min: Vec3,
-    local_max: Vec3,
+pub(crate) struct BlasEntry {
+    pub(crate) node_offset: u32,
+    pub(crate) tri_offset: u32,
+    pub(crate) local_min: Vec3,
+    pub(crate) local_max: Vec3,
 }
 
 #[derive(Clone)]
@@ -3168,7 +3168,22 @@ impl V2BvhCache {
         self.tlas_cache_key = None;
     }
 
-    fn ensure_blas(&mut self, mesh_id: AssetId<Mesh>, meshes: &Assets<Mesh>) -> Option<BlasEntry> {
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn blas_nodes(&self) -> Arc<Vec<V2BvhNode>> {
+        self.blas_nodes.clone()
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn blas_tris(&self) -> Arc<Vec<V2Tri>> {
+        self.blas_tris.clone()
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn blas_version(&self) -> u64 {
+        self.blas_version
+    }
+
+    pub(crate) fn ensure_blas(&mut self, mesh_id: AssetId<Mesh>, meshes: &Assets<Mesh>) -> Option<BlasEntry> {
         if let Some(&entry) = self.blas_cache.get(&mesh_id) {
             return Some(entry);
         }
@@ -7891,17 +7906,14 @@ impl V2ServerState {
         if (quality.flags & QUALITY_MSAA) != 0 && !ssao_on {
             enabled |= FEATURE_MSAA;
         }
-        #[cfg(not(target_arch = "wasm32"))]
         if gi.enabled {
             enabled |= FEATURE_GI;
         }
-        #[cfg(target_arch = "wasm32")]
-        let _ = gi;
         #[cfg(not(target_arch = "wasm32"))]
         let (supported_features, backend_name) = (FEATURE_ALL_BEVY, "Bevy 0.20".to_string());
         #[cfg(target_arch = "wasm32")]
         let (supported_features, backend_name) = (
-            FEATURE_ALL_BEVY & !FEATURE_GI,
+            FEATURE_ALL_BEVY,
             "Bevy 0.20 WebGPU".to_string(),
         );
         RendererSettings {
@@ -7989,7 +8001,6 @@ impl V2ServerState {
                     }
                 }
 
-                #[cfg(not(target_arch = "wasm32"))]
                 if (mask & FEATURE_GI) != 0 {
                     gi.enabled = (vals & FEATURE_GI) != 0;
                 }
@@ -8178,6 +8189,43 @@ impl V2ServerState {
     #[cfg(target_arch = "wasm32")]
     pub(crate) fn bvh_snapshot(&self) -> Arc<V2BvhCache> {
         Arc::new(self.bvh.clone())
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn bvh_mut(&mut self) -> &mut V2BvhCache {
+        &mut self.bvh
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn has_pending_web_assets(&self) -> bool {
+        !self.pending_web_gltf.is_empty()
+            || !self.pending_web_meshes.is_empty()
+            || !self.pending_web_textures.is_empty()
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn has_pending_sensors(&self) -> bool {
+        !self.deferred_sensor_batches.is_empty()
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn has_pending_viewport_work(&self) -> bool {
+        self.has_pending_web_assets() || self.env_warmup_ticks > 0
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn world_ambient_background(&self) -> ([f32; 4], [f32; 4]) {
+        let amb = if self.has_world_scene_config && self.last_world_scene_config.has_ambient {
+            self.last_world_scene_config.ambient
+        } else {
+            [0.4, 0.4, 0.4, 1.0]
+        };
+        let bg = if self.has_world_scene_config && self.last_world_scene_config.has_background {
+            self.last_world_scene_config.background
+        } else {
+            [0.2, 0.2, 0.2, 1.0]
+        };
+        (amb, bg)
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -8981,6 +9029,8 @@ pub(crate) fn apply_v2_camera_quality(
         tonemapping,
         if use_ssao {
             ShadowFilteringMethod::Temporal
+        } else if cfg!(target_arch = "wasm32") && !is_viewport {
+            ShadowFilteringMethod::Hardware2x2
         } else {
             quality.tier.sensor_shadow_filtering()
         },
@@ -13264,7 +13314,7 @@ struct MapBufferState {
 }
 
 #[cfg(target_arch = "wasm32")]
-struct MapBufferFuture {
+pub(crate) struct MapBufferFuture {
     state: Arc<Mutex<MapBufferState>>,
 }
 
@@ -13287,7 +13337,7 @@ impl std::future::Future for MapBufferFuture {
 }
 
 #[cfg(target_arch = "wasm32")]
-fn map_buffer_read_async(buf: &wgpu::Buffer, len: u64) -> MapBufferFuture {
+pub(crate) fn map_buffer_read_async(buf: &wgpu::Buffer, len: u64) -> MapBufferFuture {
     let state = Arc::new(Mutex::new(MapBufferState {
         result: None,
         waker: None,

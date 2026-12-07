@@ -10,8 +10,10 @@
 
 #![cfg(target_arch = "wasm32")]
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use bevy::anti_alias::taa::TemporalAntiAliasing;
 use bevy::asset::io::memory::{Dir as MemoryAssetDir, MemoryAssetReader};
@@ -32,15 +34,18 @@ use bevy::platform::time::Instant;
 use bevy::prelude::*;
 use bevy::render::view::Msaa;
 use bevy::transform::TransformSystems;
-use bevy::window::{PrimaryWindow, Window, WindowPlugin};
+use bevy::window::{PrimaryWindow, Window, WindowPlugin, WindowResized};
+use bevy::winit::{EventLoopProxy, EventLoopProxyWrapper, UpdateMode, WinitSettings, WinitUserEvent};
+use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 
 use crate::camera_control::{MainViewportCamera, OrbitCameraState, ViewportEnabled};
 use crate::env_map::{gz_to_bevy_dir, synthesize_studio_environment};
-use crate::gi_bake::GiBakeState;
-use crate::mipmap::{self, MipmapConfig};
+use crate::gi_bake::{GiBakeState, sync_ambient_occlusion_radius_system, wasm_gi_bake_system};
+use crate::gi_bake_gpu::{WebGiPlugin, WebGiVolumeState, sync_web_gi_materials_system};
+use crate::mipmap::{self, MipmapConfig, TextureMeanCache};
 use crate::protocol_v2::{
-    FEATURE_ALL_BEVY, FEATURE_GI, GZ_VISIBILITY_GUI, Pose3d, RENDERER_OP_RESET_DEFAULTS,
+    FEATURE_ALL_BEVY, GZ_VISIBILITY_GUI, Pose3d, RENDERER_OP_RESET_DEFAULTS,
     RENDERER_OP_SET_FEATURES, RENDERER_OP_SET_TIER, RayPickReply, RendererSettingsRequest,
     SceneMetaEntry,
 };
@@ -125,11 +130,11 @@ struct WebSharedBridge {
 
 impl Default for WebSharedBridge {
     fn default() -> Self {
-        let supported = FEATURE_ALL_BEVY & !FEATURE_GI;
+        let supported = FEATURE_ALL_BEVY;
         Self {
             cmds: Vec::new(),
             settings_json: format!(
-                "{{\"backend\":\"Bevy 0.20 WebGPU\",\"tier\":\"high\",\"tier_code\":2,\"feature_flags\":0,\"supported_features\":{supported},\"exposure_ev\":11.0,\"ibl_intensity\":350.0,\"env_map_url\":\"\",\"gi_enabled\":false}}"
+                "{{\"backend\":\"Bevy 0.20 WebGPU\",\"tier\":\"high\",\"tier_code\":2,\"feature_flags\":0,\"supported_features\":{supported},\"exposure_ev\":11.0,\"ibl_intensity\":350.0,\"env_map_url\":\"\",\"gi_enabled\":false,\"gi_bake_ms\":0.0}}"
             ),
             stats_json: "{\"fps\":0.0,\"frame_ms\":0.0,\"visual_count\":0,\"mesh_count\":0,\"light_count\":0,\"node_count\":0,\"ws_connected\":false,\"backend\":\"Bevy 0.20 WebGPU\",\"tier\":\"high\",\"width\":1280,\"height\":720,\"deltas_received\":0}".to_string(),
             sensor_stats_json: "{\"sensor_count\":0,\"sensor_frames\":0,\"last_batch_seq\":0,\"sab_mode\":false,\"sab_sensor_pool_ready\":false}".to_string(),
@@ -143,6 +148,18 @@ impl Default for WebSharedBridge {
 static WEB_BRIDGE: OnceLock<Arc<Mutex<WebSharedBridge>>> = OnceLock::new();
 static APP_STARTED: OnceLock<()> = OnceLock::new();
 
+thread_local! {
+    static WINIT_WAKE_PROXY: RefCell<Option<EventLoopProxy<WinitUserEvent>>> = const { RefCell::new(None) };
+}
+
+fn wake_event_loop() {
+    WINIT_WAKE_PROXY.with(|cell| {
+        if let Some(proxy) = cell.borrow().as_ref() {
+            let _ = proxy.send_event(WinitUserEvent::WakeUp);
+        }
+    });
+}
+
 fn bridge() -> Arc<Mutex<WebSharedBridge>> {
     WEB_BRIDGE
         .get_or_init(|| Arc::new(Mutex::new(WebSharedBridge::default())))
@@ -153,6 +170,7 @@ fn push_cmd(cmd: WebCmd) {
     if let Ok(mut g) = bridge().lock() {
         g.cmds.push(cmd);
     }
+    wake_event_loop();
 }
 
 // ============================================================================
@@ -277,6 +295,61 @@ fn format_scene_entities_json(entries: &[SceneMetaEntry]) -> String {
 #[derive(Resource)]
 struct WebStartupConfig {
     env_map_url: String,
+}
+
+/// Adaptive 60 FPS ProMotion cap + `document.hidden` / paused-scene power saver.
+///
+/// - Active (playing, camera motion, GI baking, loading, or TAA convergence): caps at
+///   ~60 FPS (`16.667 ms` reactive interval), halving 120 Hz ProMotion GPU/CPU power.
+/// - Paused & TAA converged: disables `MainViewportCamera` (`0` WebGPU draw passes; browser
+///   preserves the last presented WebGPU canvas frame) and polls SAB/commands at ~15 Hz
+///   (`66 ms`), waking in 0 ms on any JS command via `EventLoopProxy::WakeUp`.
+/// - Tab hidden (`document.hidden == true`): disables `MainViewportCamera` and drops to 4 Hz
+///   (`250 ms`), waking immediately on `visibilitychange`.
+#[derive(Resource)]
+struct WasmFramePacer {
+    keep_awake_frames: u32,
+    sensor_awake_ticks: u32,
+    cmd_this_frame: bool,
+    last_deltas: u64,
+    last_sensor_frames: u64,
+    last_gi_gen: u64,
+    last_selected: Option<u64>,
+    last_mode: u8, // 0 = active 60Hz, 1 = sensor-only 50Hz, 2 = idle paused 15Hz, 3 = tab hidden 4Hz
+    was_hidden: bool,
+}
+
+impl Default for WasmFramePacer {
+    fn default() -> Self {
+        Self {
+            keep_awake_frames: 90,
+            sensor_awake_ticks: 0,
+            cmd_this_frame: true,
+            last_deltas: 0,
+            last_sensor_frames: 0,
+            last_gi_gen: 0,
+            last_selected: None,
+            last_mode: 0,
+            was_hidden: false,
+        }
+    }
+}
+
+fn capture_winit_wake_proxy_system(proxy: Res<EventLoopProxyWrapper>) {
+    let cloned = (**proxy).clone();
+    WINIT_WAKE_PROXY.with(|cell| {
+        *cell.borrow_mut() = Some(cloned);
+    });
+    if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+        let cb = wasm_bindgen::closure::Closure::<dyn FnMut()>::new(move || {
+            wake_event_loop();
+        });
+        let _ = doc.add_event_listener_with_callback(
+            "visibilitychange",
+            cb.as_ref().unchecked_ref(),
+        );
+        cb.forget();
+    }
 }
 
 #[derive(Resource)]
@@ -542,6 +615,8 @@ fn web_bridge_input_system(
     mut sync: ResMut<SceneSyncState>,
     mut quality: ResMut<QualityState>,
     mut gi: ResMut<GiBakeState>,
+    mut web_gi: ResMut<WebGiVolumeState>,
+    mut pacer: ResMut<WasmFramePacer>,
     mut images: ResMut<Assets<Image>>,
     mut web_assets: ResMut<WebAssetQueue>,
     mut orbit: ResMut<OrbitCameraState>,
@@ -558,6 +633,7 @@ fn web_bridge_input_system(
         Vec::new()
     };
 
+    pacer.cmd_this_frame = !cmds.is_empty() || orbit.dirty;
     let mut reset_taa_history = false;
     for cmd in cmds {
         match cmd {
@@ -569,6 +645,9 @@ fn web_bridge_input_system(
                         ..Default::default()
                     };
                     let _ = state.apply_renderer_settings_req(&req, &mut quality, &mut gi, &mut images);
+                    if !gi.enabled {
+                        web_gi.clear();
+                    }
                 }
             }
             WebCmd::SetFeature { mask, values } => {
@@ -579,6 +658,9 @@ fn web_bridge_input_system(
                     ..Default::default()
                 };
                 let _ = state.apply_renderer_settings_req(&req, &mut quality, &mut gi, &mut images);
+                if !gi.enabled {
+                    web_gi.clear();
+                }
             }
             WebCmd::SetExposureEv(ev) => {
                 let req = RendererSettingsRequest {
@@ -600,6 +682,8 @@ fn web_bridge_input_system(
             }
             WebCmd::SetEnvMap(url) => {
                 state.set_web_env_map(&url, &mut quality, &mut images, &mut web_assets);
+                gi.invalidate();
+                web_gi.clear();
             }
             WebCmd::ResetDefaults => {
                 let req = RendererSettingsRequest {
@@ -607,6 +691,9 @@ fn web_bridge_input_system(
                     ..Default::default()
                 };
                 let _ = state.apply_renderer_settings_req(&req, &mut quality, &mut gi, &mut images);
+                if !gi.enabled {
+                    web_gi.clear();
+                }
             }
             WebCmd::SetCameraPose { pos_gz, quat_gz } => {
                 orbit.set_from_gz_pose(pos_gz, quat_gz, None);
@@ -633,9 +720,12 @@ fn web_bridge_input_system(
             }
             WebCmd::ReattachSab => {
                 state.reattach_sab_transport(&mut commands, &mut sync, &mut quality, &mut web_assets);
+                gi.invalidate();
+                web_gi.clear();
                 overlay.selected_entity_id = None;
                 overlay.cached_entries.clear();
                 overlay.cached_meta_geom_ver = u64::MAX;
+                pacer.keep_awake_frames = 90;
                 reset_taa_history = true;
             }
         }
@@ -673,11 +763,12 @@ fn web_bridge_publish_and_overlay_system(
     sync: Res<SceneSyncState>,
     quality: Res<QualityState>,
     gi: Res<GiBakeState>,
+    web_gi: Res<WebGiVolumeState>,
     orbit: Res<OrbitCameraState>,
     mut overlay: ResMut<WebOverlayState>,
     mut meshes: ResMut<Assets<Mesh>>,
     win_q: Query<&Window, With<PrimaryWindow>>,
-    cam_q: Query<&Transform, With<MainViewportCamera>>,
+    cam_q: Query<(&Transform, &Camera), With<MainViewportCamera>>,
     mesh_inst_q: Query<(
         &GlobalTransform,
         &Mesh3d,
@@ -689,11 +780,12 @@ fn web_bridge_publish_and_overlay_system(
         Without<MainViewportCamera>,
     >,
 ) {
-    // 1. Frame timing EMA
+    // 1. Frame timing EMA (only accumulate while viewport camera is actively rendering)
     let now = Instant::now();
     let dt_ms = now.duration_since(overlay.last_frame_at).as_secs_f32() * 1000.0;
     overlay.last_frame_at = now;
-    if dt_ms > 0.1 && dt_ms < 2000.0 {
+    let cam_is_active = cam_q.single().map(|(_, c)| c.is_active).unwrap_or(true);
+    if cam_is_active && dt_ms > 0.1 && dt_ms < 200.0 {
         overlay.ema_frame_ms = overlay.ema_frame_ms * 0.9 + dt_ms * 0.1;
     }
     let fps = if overlay.ema_frame_ms > 0.05 {
@@ -709,13 +801,13 @@ fn web_bridge_publish_and_overlay_system(
 
     let cam_pose = cam_q
         .single()
-        .map(bevy_camera_transform_to_gz_pose)
+        .map(|(tf, _)| bevy_camera_transform_to_gz_pose(tf))
         .unwrap_or_else(|_| bevy_camera_transform_to_gz_pose(&orbit.compute_transform()));
     let cam_pose_json = format_camera_pose_json(&cam_pose, orbit.hfov_rad as f64, width, height);
 
     // 2. Refresh SceneMeta + two-level SAH BVH when geometry changes or meshes finish streaming.
     // Immediate when mesh count changes, selection wireframe is active, or cache is empty;
-    // gently throttled to ~15 Hz during steady-state dynamic motion so 171-mesh worlds stay 60 FPS.
+    // gently throttled to ~12 Hz during steady-state dynamic motion and ~0.3 Hz while idle.
     let mesh_count = mesh_inst_q.iter().count();
     let geom_changed = overlay.cached_meta_geom_ver != sync.geometry_version;
     let urgent_refresh = overlay.cached_meta_mesh_count != mesh_count
@@ -760,8 +852,8 @@ fn web_bridge_publish_and_overlay_system(
         }
         overlay.cached_meta_geom_ver = sync.geometry_version;
         overlay.cached_meta_mesh_count = mesh_count;
-        overlay.meta_refresh_countdown = 30;
-        overlay.geom_refresh_cooldown = 4;
+        overlay.meta_refresh_countdown = 180;
+        overlay.geom_refresh_cooldown = 5;
     } else {
         overlay.meta_refresh_countdown = overlay.meta_refresh_countdown.saturating_sub(1);
         overlay.geom_refresh_cooldown = overlay.geom_refresh_cooldown.saturating_sub(1);
@@ -845,7 +937,7 @@ fn web_bridge_publish_and_overlay_system(
         .filter(|p| !p.starts_with("__default_studio__"))
         .unwrap_or("");
     let settings_json = format!(
-        "{{\"backend\":{},\"tier\":{},\"tier_code\":{},\"feature_flags\":{},\"supported_features\":{},\"exposure_ev\":{:.3},\"ibl_intensity\":{:.1},\"env_map_url\":{},\"gi_enabled\":{}}}",
+        "{{\"backend\":{},\"tier\":{},\"tier_code\":{},\"feature_flags\":{},\"supported_features\":{},\"exposure_ev\":{:.3},\"ibl_intensity\":{:.1},\"env_map_url\":{},\"gi_enabled\":{},\"gi_bake_ms\":{:.1}}}",
         json_escape(&settings.backend_name),
         json_escape(quality.tier.name()),
         settings.quality_tier,
@@ -855,6 +947,7 @@ fn web_bridge_publish_and_overlay_system(
         clean_f32(settings.ibl_intensity),
         json_escape(env_url),
         gi.enabled,
+        clean_f32(web_gi.last_bake_ms),
     );
 
     let (node_count, light_count, ws_connected, deltas_received) = state.stats_counts();
@@ -907,6 +1000,96 @@ fn web_bridge_publish_and_overlay_system(
         if let Some(bvh_arc) = new_bvh_arc {
             g.pick.bvh = bvh_arc;
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn wasm_frame_pacer_system(
+    mut pacer: ResMut<WasmFramePacer>,
+    mut winit_settings: ResMut<WinitSettings>,
+    state: Res<V2ServerState>,
+    sync: Res<SceneSyncState>,
+    quality: Res<QualityState>,
+    gi: Res<GiBakeState>,
+    web_gi: Res<WebGiVolumeState>,
+    overlay: Res<WebOverlayState>,
+    mut win_resized: MessageReader<WindowResized>,
+    mut cam_q: Query<&mut Camera, With<MainViewportCamera>>,
+) {
+    let hidden = web_sys::window()
+        .and_then(|w| w.document())
+        .is_some_and(|d| d.hidden());
+
+    let (_, _, _, deltas_received) = state.stats_counts();
+    let (_, sensor_frames, _, _) = state.sensor_stats();
+    let resized = win_resized.read().next().is_some();
+
+    let resumed_from_hidden = pacer.was_hidden && !hidden;
+    pacer.was_hidden = hidden;
+
+    let viewport_activity = pacer.cmd_this_frame
+        || resumed_from_hidden
+        || resized
+        || deltas_received != pacer.last_deltas
+        || web_gi.generation != pacer.last_gi_gen
+        || overlay.selected_entity_id != pacer.last_selected
+        || overlay.force_visible
+        || state.has_pending_viewport_work()
+        || gi.is_busy()
+        || quality.is_changed()
+        || sync.is_changed();
+
+    let sensor_activity = sensor_frames != pacer.last_sensor_frames || state.has_pending_sensors();
+
+    pacer.cmd_this_frame = false;
+    pacer.last_deltas = deltas_received;
+    pacer.last_sensor_frames = sensor_frames;
+    pacer.last_gi_gen = web_gi.generation;
+    pacer.last_selected = overlay.selected_entity_id;
+
+    if viewport_activity {
+        pacer.keep_awake_frames = pacer.keep_awake_frames.max(36);
+    }
+    if sensor_activity {
+        // Keep SAB polling brisk for ~300 ms without waking fullscreen MainViewportCamera!
+        pacer.sensor_awake_ticks = pacer.sensor_awake_ticks.max(15);
+    }
+
+    let desired_mode: u8 = if hidden {
+        3
+    } else if pacer.keep_awake_frames > 0 {
+        pacer.keep_awake_frames -= 1;
+        0
+    } else if pacer.sensor_awake_ticks > 0 {
+        pacer.sensor_awake_ticks -= 1;
+        1
+    } else {
+        2
+    };
+
+    let want_cam_active = desired_mode == 0;
+    if let Ok(mut cam) = cam_q.single_mut() {
+        if cam.is_active != want_cam_active {
+            cam.is_active = want_cam_active;
+        }
+    }
+
+    if pacer.last_mode != desired_mode {
+        let wait = match desired_mode {
+            0 => Duration::from_micros(16_667), // ~60 FPS cap (eliminates 120 Hz ProMotion waste)
+            1 => Duration::from_millis(20),     // 50 Hz sensor-only SAB pump (0 fullscreen passes!)
+            2 => Duration::from_millis(66),     // ~15 Hz paused/static poll (0 GPU passes!)
+            _ => Duration::from_millis(250),    // 4 Hz hidden tab sleep (0 GPU passes!)
+        };
+        let mode = UpdateMode::Reactive {
+            wait,
+            react_to_device_events: false,
+            react_to_user_events: true,
+            react_to_window_events: false,
+        };
+        winit_settings.focused_mode = mode;
+        winit_settings.unfocused_mode = mode;
+        pacer.last_mode = desired_mode;
     }
 }
 
@@ -996,6 +1179,13 @@ fn launch_bevy_v2_app(
     let mem_dir = MemoryAssetDir::default();
     let mem_reader_dir = mem_dir.clone();
 
+    let cap_60hz = UpdateMode::Reactive {
+        wait: Duration::from_micros(16_667),
+        react_to_device_events: false,
+        react_to_user_events: true,
+        react_to_window_events: false,
+    };
+
     let mut app = App::new();
     // Register in-memory "mem://" asset source BEFORE DefaultPlugins/AssetPlugin so
     // uploaded .zip blob: assets (GLB / converted Collada .dae & .obj) load natively via GltfLoader.
@@ -1009,12 +1199,18 @@ fn launch_bevy_v2_app(
     )
         .add_plugins(default_plugins)
         .add_plugins(EnvMapOneShotPlugin)
+        .add_plugins(WebGiPlugin)
         .add_plugins(RemoteV2Plugin { config: v2_cfg })
+        .insert_resource(WinitSettings {
+            focused_mode: cap_60hz,
+            unfocused_mode: cap_60hz,
+        })
         .insert_resource(WebStartupConfig {
             env_map_url: env_map_url.to_string(),
         })
         .insert_resource(WebAssetQueue::new(asset_base_url.to_string(), mem_dir))
         .insert_resource(WebOverlayState::default())
+        .insert_resource(WasmFramePacer::default())
         .insert_resource(OrbitCameraState::default())
         .insert_resource(ViewportEnabled(true))
         .insert_resource(DirectionalLightShadowMap {
@@ -1024,13 +1220,15 @@ fn launch_bevy_v2_app(
             size: initial_tier.local_shadow_map_size(),
         })
         .insert_resource(MipmapConfig { anisotropy: aniso })
+        .insert_resource(TextureMeanCache::default())
         .insert_resource(quality)
-        .insert_resource(GiBakeState::new(false))
+        .insert_resource(GiBakeState::new(initial_tier.default_gi()))
         .insert_resource(SunShadowSettings::default())
         .insert_resource(SceneSyncState::default())
         .add_systems(
             Startup,
             (
+                capture_winit_wake_proxy_system,
                 spawn_world_root_system,
                 spawn_web_viewport_camera_system,
                 spawn_web_overlays_system,
@@ -1045,6 +1243,14 @@ fn launch_bevy_v2_app(
                     .chain()
                     .after(crate::remote_v2::drain_web_assets_system)
                     .before(crate::remote_v2::sync_v2_visual_overrides_system),
+                (
+                    wasm_gi_bake_system,
+                    sync_ambient_occlusion_radius_system,
+                    sync_web_gi_materials_system,
+                    wasm_frame_pacer_system,
+                )
+                    .chain()
+                    .after(crate::remote_v2::sync_v2_visual_overrides_system),
             ),
         )
         .add_systems(

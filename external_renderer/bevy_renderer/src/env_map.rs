@@ -145,6 +145,83 @@ impl SkyEquirect {
     pub fn radiance_blurred_gz(&self, dir: Vec3) -> Vec3 {
         self.blurred.sample(dir)
     }
+
+    /// Export the blurred (`32x16` Gazebo Z-up equirectangular) sky buffer as RGBA f32
+    /// texels ready for upload to a WebGPU compute GI storage buffer.
+    pub fn blurred_rgba_f32(&self) -> (u32, u32, Vec<[f32; 4]>) {
+        let pixels = self
+            .blurred
+            .pixels
+            .iter()
+            .map(|c| [c.x, c.y, c.z, 1.0])
+            .collect();
+        (self.blurred.width as u32, self.blurred.height as u32, pixels)
+    }
+}
+
+/// Synthesize a `32x16` blurred Gazebo Z-up equirectangular sky buffer matching
+/// `synthesize_studio_environment()` for WebGPU GI bakes on worlds without an `.hdr`.
+pub fn studio_sky_blurred_rgba_f32(ambient: [f32; 4], background: [f32; 4]) -> (u32, u32, Vec<[f32; 4]>) {
+    const W: usize = 32;
+    const H: usize = 16;
+    let amb = Vec3::new(ambient[0].max(0.0), ambient[1].max(0.0), ambient[2].max(0.0));
+    let bg = Vec3::new(background[0].max(0.0), background[1].max(0.0), background[2].max(0.0));
+    let amb_lum = (amb.x + amb.y + amb.z) / 3.0;
+    let raw_tint = if amb_lum > 1e-4 {
+        (amb / amb_lum).clamp(Vec3::splat(0.55), Vec3::splat(1.5))
+    } else {
+        Vec3::ONE
+    };
+    let tint = Vec3::ONE.lerp(raw_tint, 0.65);
+    let studio_scale = (default_studio_ibl_intensity(ambient) / 998.1).max(0.05);
+    let horizon_col = (bg / studio_scale).clamp(Vec3::splat(0.02), Vec3::splat(1.0));
+    let nadir_col = (horizon_col * 0.6 + tint * 0.08).min(Vec3::splat(0.35));
+    let key_dir = Vec3::new(0.45, -0.45, 0.77).normalize();
+    let fill_dir = Vec3::new(-0.62, 0.52, 0.59).normalize();
+    let panel_tint = Vec3::new(0.96, 0.98, 1.0);
+    let smoothstep = |e0: f32, e1: f32, x: f32| -> f32 {
+        let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    let mut out = Vec::with_capacity(W * H);
+    for y in 0..H {
+        for x in 0..W {
+            let g = equirect_dir_gz(x, y, W, H);
+            let base = if g.z >= 0.0 {
+                let sky_blend = smoothstep(0.06, 0.45, g.z);
+                let dome = tint * (0.45 + 0.65 * g.z);
+                horizon_col.lerp(dome, sky_blend)
+            } else {
+                let ground_blend = smoothstep(0.0, 0.35, -g.z);
+                horizon_col.lerp(nadir_col, ground_blend)
+            };
+            let upper_mask = smoothstep(0.10, 0.32, g.z);
+            let strip = ((g.z - 0.68) / 0.32).max(0.0);
+            let grid = 0.5 + 0.5 * (g.x * 5.0).cos() * (g.y * 5.0).cos();
+            let ceiling = strip * strip * (0.55 + 1.25 * grid);
+            let key_lobe = g.dot(key_dir).max(0.0).powi(8) * 1.45 * upper_mask;
+            let fill_lobe = g.dot(fill_dir).max(0.0).powi(6) * 0.70 * upper_mask;
+            let c = base + panel_tint * (ceiling + key_lobe) + tint * fill_lobe;
+            out.push([c.x, c.y, c.z, 1.0]);
+        }
+    }
+    (W as u32, H as u32, out)
+}
+
+/// 1×1×6 zeroed `Rgba16Float` cubemap used on `wasm32` to suppress unoccluded diffuse IBL
+/// while baked WebGPU GI supplies occluded multi-bounce diffuse irradiance and the original
+/// high-resolution HDRI `specular_map` remains 100% intact.
+pub fn black_cubemap_image() -> Image {
+    let mut data = Vec::with_capacity(6 * 8);
+    let zero_f16 = f32_to_f16_bits(0.0).to_le_bytes();
+    let one_f16 = f32_to_f16_bits(1.0).to_le_bytes();
+    for _ in 0..6 {
+        data.extend_from_slice(&zero_f16);
+        data.extend_from_slice(&zero_f16);
+        data.extend_from_slice(&zero_f16);
+        data.extend_from_slice(&one_f16);
+    }
+    cubemap_image_from_rgba16f(1, data)
 }
 
 pub struct LoadedEnvironment {

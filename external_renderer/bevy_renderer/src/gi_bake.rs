@@ -35,10 +35,7 @@ use bevy::mesh::{Indices, PrimitiveTopology, VertexAttributeValues};
 use bevy::pbr::ScreenSpaceAmbientOcclusion;
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
-#[cfg(not(target_arch = "wasm32"))]
 use crossbeam_channel::{Receiver, bounded};
-#[cfg(target_arch = "wasm32")]
-use crossbeam_channel::Receiver;
 
 use crate::env_map::{
     SkyEquirect, bevy_to_gz_dir, cube_face_dir, cubemap_image_from_rgba16f, f32_to_f16_bits,
@@ -1481,6 +1478,10 @@ pub struct GiBakeState {
     waiting_since: Option<Instant>,
     baked_signature: Option<u64>,
     running: Option<Receiver<BakeOutput>>,
+    #[cfg(target_arch = "wasm32")]
+    wasm_job: Option<crate::gi_bake_gpu::WasmGpuGiBakeJob>,
+    #[cfg(target_arch = "wasm32")]
+    wasm_rx: Option<Receiver<crate::gi_bake_gpu::WasmGiBakeResult>>,
     probe: Option<Entity>,
     reflection_probe: Option<Entity>,
     /// Probe spacing (metres) of the bake currently applied.
@@ -1497,6 +1498,10 @@ impl GiBakeState {
             waiting_since: None,
             baked_signature: None,
             running: None,
+            #[cfg(target_arch = "wasm32")]
+            wasm_job: None,
+            #[cfg(target_arch = "wasm32")]
+            wasm_rx: None,
             probe: None,
             reflection_probe: None,
             cell_size: None,
@@ -1520,16 +1525,31 @@ impl GiBakeState {
     /// IBL intensity) can never land after a runtime settings change.
     pub fn invalidate(&mut self) {
         self.running = None;
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.wasm_job = None;
+            self.wasm_rx = None;
+        }
         self.stable_frames = 0;
         self.waiting_since = None;
+    }
+
+    /// True while a GI bake is waiting to settle or actively running GPU/CPU passes.
+    pub fn is_busy(&self) -> bool {
+        if !self.enabled || !self.active {
+            return false;
+        }
+        #[cfg(target_arch = "wasm32")]
+        if self.wasm_job.is_some() || self.wasm_rx.is_some() {
+            return true;
+        }
+        self.running.is_some() || self.baked_signature != Some(self.signature)
     }
 
     /// True once the lighting on screen reflects the current scene, i.e. there is
     /// no bake pending or running. Used to hold back automatic screenshots.
     pub fn settled(&self) -> bool {
-        !self.enabled
-            || !self.active
-            || (self.running.is_none() && self.baked_signature == Some(self.signature))
+        !self.is_busy()
     }
 }
 
@@ -1907,6 +1927,496 @@ pub fn gi_bake_system(
     #[cfg(target_arch = "wasm32")]
     {
         let _ = input;
+        gi.baked_signature = Some(signature);
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[derive(bevy::ecs::system::SystemParam)]
+pub struct WasmGiAssets<'w> {
+    asset_server: Res<'w, AssetServer>,
+    meshes: Res<'w, Assets<Mesh>>,
+    materials: Res<'w, Assets<StandardMaterial>>,
+    images: ResMut<'w, Assets<Image>>,
+    shader_buffers: ResMut<'w, Assets<bevy::render::storage::ShaderBuffer>>,
+    mean_cache: Option<Res<'w, crate::mipmap::TextureMeanCache>>,
+}
+
+/// Non-blocking WebGPU WGSL compute Global Illumination baker for `wasm32`.
+///
+/// Reuses `V2BvhCache`'s cached 2-level SAH BLAS, executes chunked WGSL compute passes
+/// across a few frames (direct + GPU ping-pong dilation + 2 indirect diffuse bounces),
+/// reads back asynchronously via `map_async()`, and installs the baked 3D Ambient Cube
+/// volume into `WebGiVolumeState` with zero ongoing per-frame compute overhead.
+#[cfg(target_arch = "wasm32")]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn wasm_gi_bake_system(
+    mut gi: ResMut<GiBakeState>,
+    quality: Res<QualityState>,
+    sync: Res<SceneSyncState>,
+    mut v2_state: ResMut<crate::remote_v2::V2ServerState>,
+    gpu_handles: Res<crate::remote_v2::V2SharedGpuHandles>,
+    mut web_gi: ResMut<crate::gi_bake_gpu::WebGiVolumeState>,
+    assets: WasmGiAssets,
+    mesh_q: Query<(
+        Entity,
+        &Mesh3d,
+        Option<&MeshMaterial3d<StandardMaterial>>,
+        Option<&crate::gi_bake_gpu::WebGiBaseMaterial>,
+        &GlobalTransform,
+        Option<&crate::remote_v2::V2VisualMeta>,
+    )>,
+    dir_q: Query<(&DirectionalLight, &GlobalTransform, Option<&SunDisc>), Without<SunSample>>,
+    point_q: Query<(&PointLight, &GlobalTransform)>,
+    spot_q: Query<(&SpotLight, &GlobalTransform)>,
+    mut changes: GiSceneChanges,
+) {
+    let WasmGiAssets {
+        asset_server,
+        meshes,
+        materials,
+        mut images,
+        mut shader_buffers,
+        mean_cache,
+    } = assets;
+    use crate::gi_bake_gpu::{
+        GiGpuInstance, GiGpuLight, WASM_MAX_VOXELS, WASM_TARGET_CELLS_ON_LONGEST_AXIS,
+        WasmGiBakeInput, WasmGpuGiBakeJob,
+    };
+    use crate::remote_v2::{PrimBounds, build_flat_bvh, is_gui_only_visibility};
+
+    const WASM_SETTLE_FRAMES: u32 = 12;
+
+    let any_removed = !changes.removed_meshes.is_empty()
+        || !changes.removed_dirs.is_empty()
+        || !changes.removed_points.is_empty()
+        || !changes.removed_spots.is_empty();
+    if any_removed {
+        changes.removed_meshes.clear();
+        changes.removed_dirs.clear();
+        changes.removed_points.clear();
+        changes.removed_spots.clear();
+    }
+
+    // Wait for explicit `.hdr` downloads to finish before baking, while allowing worlds
+    // without an `.hdr` (Shapes / uploaded .zip / Fuel worlds) to bake using studio sky + SDF lights.
+    let explicit_hdr_pending = quality
+        .env_map_path
+        .as_deref()
+        .is_some_and(|p| !p.starts_with("__default_studio__"))
+        && quality.env_map_is_default;
+    let active = gi.enabled
+        && (quality.flags & QUALITY_IBL) != 0
+        && quality.env_map_cubemap.is_some()
+        && !explicit_hdr_pending
+        && sync.received_snapshot;
+    gi.active = active;
+    if !active {
+        gi.cell_size = None;
+        gi.baked_signature = None;
+        gi.wasm_job = None;
+        gi.wasm_rx = None;
+        gi.stable_frames = 0;
+        gi.waiting_since = None;
+        web_gi.clear();
+        return;
+    }
+
+    // O(1) steady-state fast path: zero per-frame compute and zero scene hashing once baked!
+    if gi.wasm_job.is_none()
+        && gi.wasm_rx.is_none()
+        && gi.baked_signature == Some(gi.signature)
+        && !any_removed
+        && !quality.is_changed()
+        && !sync.is_changed()
+        && changes.changed_mesh_q.is_empty()
+        && changes.changed_dir_q.is_empty()
+        && changes.changed_point_q.is_empty()
+        && changes.changed_spot_q.is_empty()
+    {
+        return;
+    }
+
+    // Compute scene/lighting/exposure signature using original StandardMaterial IDs
+    // (preserving identical signature before & after WebGiMaterial wrapping).
+    let mut entities = 0u64;
+    let mut world_mesh_count = 0usize;
+    for (entity, mesh, std_mat, wrapped_base, _, meta_opt) in mesh_q.iter() {
+        if meta_opt.is_some_and(|m| is_gui_only_visibility(m.visibility_mask)) {
+            continue;
+        }
+        let Some(mat_id) = std_mat
+            .map(|m| m.0.id())
+            .or_else(|| wrapped_base.map(|b| b.0.id()))
+        else {
+            continue;
+        };
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        entity.hash(&mut h);
+        mesh.0.id().hash(&mut h);
+        mat_id.hash(&mut h);
+        entities = entities.wrapping_add(h.finish());
+        world_mesh_count += 1;
+    }
+
+    let mut lights_hash = 0u64;
+    let mut hash_light = |kind: u8, color: Color, power: f32, a: Vec3, b: Vec3, extra: [f32; 3]| {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        kind.hash(&mut h);
+        hash_vec3(&mut h, linear_rgb(color));
+        hash_f32(&mut h, power / 100.0);
+        hash_vec3(&mut h, a);
+        hash_vec3(&mut h, b);
+        extra.iter().for_each(|v| hash_f32(&mut h, *v));
+        lights_hash = lights_hash.wrapping_add(h.finish());
+    };
+    let sun_illuminance =
+        |l: &DirectionalLight, disc: Option<&SunDisc>| disc.map_or(l.illuminance, |d| d.illuminance);
+    for (l, t, disc) in dir_q.iter() {
+        let to_light = t.affine().transform_vector3(Vec3::Z).normalize_or_zero();
+        hash_light(0, l.color, sun_illuminance(l, disc), to_light, Vec3::ZERO, [0.0; 3]);
+    }
+    for (l, t) in point_q.iter() {
+        hash_light(1, l.color, l.intensity, t.translation(), Vec3::ZERO, [l.range, 0.0, 0.0]);
+    }
+    for (l, t) in spot_q.iter() {
+        let dir = t.affine().transform_vector3(Vec3::NEG_Z).normalize_or_zero();
+        hash_light(
+            2,
+            l.color,
+            l.intensity,
+            t.translation(),
+            dir,
+            [l.range, l.inner_angle, l.outer_angle],
+        );
+    }
+    let effective_sky_intensity = quality
+        .ibl_intensity_override
+        .unwrap_or(quality.env_map_intensity)
+        .max(1.0);
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    entities.hash(&mut h);
+    lights_hash.hash(&mut h);
+    quality.env_map_path.hash(&mut h);
+    quality.env_map_is_default.hash(&mut h);
+    effective_sky_intensity.to_bits().hash(&mut h);
+    quality.exposure_ev.to_bits().hash(&mut h);
+    let signature = h.finish();
+
+    // Check if an in-flight async WebGPU readback completed.
+    let finished = match gi.wasm_rx.as_ref().map(|rx| rx.try_recv()) {
+        Some(Ok(res)) => Some(res),
+        Some(Err(crossbeam_channel::TryRecvError::Disconnected)) => {
+            warn!("[bevy-v2-gi] WebGPU GI bake channel closed unexpectedly");
+            gi.wasm_rx = None;
+            gi.wasm_job = None;
+            gi.baked_signature = Some(gi.signature);
+            None
+        }
+        _ => None,
+    };
+    if let Some(res) = finished {
+        gi.wasm_rx = None;
+        gi.wasm_job = None;
+        if res.signature != signature {
+            debug!("[bevy-v2-gi] Discarding stale WebGPU GI bake (signature changed while in flight)");
+        } else {
+            web_gi.install(&res, &mut shader_buffers, &mut images);
+            gi.baked_signature = Some(res.signature);
+            gi.cell_size = Some(res.cell_size);
+            info!("Baked global illumination: {}", res.summary);
+        }
+    }
+
+    // If scene/light/exposure signature changed, cancel stale in-flight GPU work and clear
+    // the previous world's GI volume so new worlds never display mismatched lighting while baking.
+    if signature != gi.signature {
+        gi.signature = signature;
+        gi.invalidate();
+        web_gi.clear();
+        return;
+    }
+
+    // Step an active chunked WebGPU compute job (1 chunk per frame -> smooth 60 FPS).
+    if let Some(ref mut job) = gi.wasm_job {
+        if job.signature != signature {
+            gi.wasm_job = None;
+            gi.wasm_rx = None;
+        } else if !job.is_readback_submitted() {
+            job.step(&gpu_handles);
+        }
+        return;
+    }
+    if gi.wasm_rx.is_some() || gi.baked_signature == Some(signature) {
+        return;
+    }
+
+    // Hold until scene downloads complete and mesh set stabilizes.
+    if world_mesh_count == 0 || v2_state.has_pending_web_assets() {
+        gi.stable_frames = 0;
+        return;
+    }
+    gi.stable_frames = gi.stable_frames.saturating_add(1);
+    if gi.stable_frames < WASM_SETTLE_FRAMES {
+        return;
+    }
+    if gpu_handles.0.get().is_none() {
+        return;
+    }
+
+    let waited = gi.waiting_since.get_or_insert_with(Instant::now).elapsed();
+    let timed_out = waited.as_secs_f32() > ASSET_WAIT_TIMEOUT_SECS;
+
+    // Collect opaque world instances reusing V2BvhCache's cached 2-level SAH BLAS!
+    let exposure = 1.0 / (2.0f32.powf(quality.exposure_ev) * 1.2);
+    let mut mat_cache: HashMap<AssetId<StandardMaterial>, Option<BakeMaterial>> = HashMap::new();
+    let mut tex_mean_local: HashMap<AssetId<Image>, Option<Vec4>> = HashMap::new();
+    let mut raw_instances: Vec<GiGpuInstance> = Vec::new();
+    let mut prims: Vec<PrimBounds> = Vec::new();
+    let mut bmin = Vec3::splat(f32::MAX);
+    let mut bmax = Vec3::splat(f32::MIN);
+
+    let bvh = v2_state.bvh_mut();
+    for (_, mesh3d, std_mat, wrapped_base, gtf, meta_opt) in mesh_q.iter() {
+        if meta_opt.is_some_and(|m| is_gui_only_visibility(m.visibility_mask)) {
+            continue;
+        }
+        let Some(mat_id) = std_mat
+            .map(|m| m.0.id())
+            .or_else(|| wrapped_base.map(|b| b.0.id()))
+        else {
+            continue;
+        };
+        let bake_mat = match mat_cache.get(&mat_id) {
+            Some(bm) => *bm,
+            None => {
+                let Some(mat) = materials.get(mat_id) else {
+                    if !timed_out {
+                        return;
+                    }
+                    continue;
+                };
+                let mut resolve_mean = |handle: &Option<Handle<Image>>| -> Option<Option<Vec4>> {
+                    let Some(handle) = handle else {
+                        return Some(None);
+                    };
+                    let id = handle.id();
+                    if let Some(cached) = tex_mean_local.get(&id) {
+                        return Some(*cached);
+                    }
+                    if let Some(m) = mean_cache.as_ref().and_then(|c| c.0.get(&id).copied()) {
+                        tex_mean_local.insert(id, Some(m));
+                        return Some(Some(m));
+                    }
+                    if let Some(img) = images.get(id) {
+                        let m = average_texel(img);
+                        tex_mean_local.insert(id, m);
+                        return Some(m);
+                    }
+                    if asset_server.is_loaded(id) || timed_out {
+                        tex_mean_local.insert(id, None);
+                        return Some(None);
+                    }
+                    None
+                };
+                let Some(base_tex) = resolve_mean(&mat.base_color_texture) else {
+                    return;
+                };
+                let Some(emissive_tex) = resolve_mean(&mat.emissive_texture) else {
+                    return;
+                };
+                let Some(metal_tex) = resolve_mean(&mat.metallic_roughness_texture) else {
+                    return;
+                };
+                let bm = if matches!(mat.alpha_mode, AlphaMode::Opaque) && !mat.unlit {
+                    let base = LinearRgba::from(mat.base_color);
+                    let tex = base_tex.unwrap_or(Vec4::ONE);
+                    let metallic = (mat.metallic * metal_tex.map_or(1.0, |m| m.z)).clamp(0.0, 1.0);
+                    let base_color = (Vec3::new(base.red, base.green, base.blue) * tex.truncate())
+                        .clamp(Vec3::ZERO, Vec3::ONE);
+                    let diffuse = base_color * (1.0 - metallic);
+                    let dielectric_f0 = 0.16 * mat.reflectance * mat.reflectance;
+                    let f0 = Vec3::splat(dielectric_f0).lerp(base_color, metallic);
+                    let weight = mat.emissive_exposure_weight.clamp(0.0, 1.0);
+                    let to_nits = weight + (1.0 - weight) / exposure.max(1e-9);
+                    let emissive = Vec3::new(mat.emissive.red, mat.emissive.green, mat.emissive.blue)
+                        * emissive_tex.map_or(Vec3::ONE, |e| e.truncate())
+                        * to_nits;
+                    Some(BakeMaterial::new(
+                        diffuse,
+                        f0,
+                        emissive,
+                        mat.double_sided || mat.cull_mode.is_none(),
+                    ))
+                } else {
+                    None
+                };
+                mat_cache.insert(mat_id, bm);
+                bm
+            }
+        };
+        let Some(bm) = bake_mat else {
+            continue;
+        };
+
+        let Some(blas) = bvh.ensure_blas(mesh3d.0.id(), &meshes) else {
+            if meshes.get(mesh3d.0.id()).is_none() && !timed_out {
+                return;
+            }
+            continue;
+        };
+        let world_mat = gtf.to_matrix();
+        if world_mat.determinant().abs() < 1e-12 {
+            continue;
+        }
+        let inv_world = world_mat.inverse();
+        let mut wmin = Vec3::splat(f32::INFINITY);
+        let mut wmax = Vec3::splat(f32::NEG_INFINITY);
+        for cx in [blas.local_min.x, blas.local_max.x] {
+            for cy in [blas.local_min.y, blas.local_max.y] {
+                for cz in [blas.local_min.z, blas.local_max.z] {
+                    let wp = world_mat.transform_point3(Vec3::new(cx, cy, cz));
+                    wmin = wmin.min(wp);
+                    wmax = wmax.max(wp);
+                }
+            }
+        }
+        if !wmin.is_finite() || !wmax.is_finite() {
+            continue;
+        }
+        bmin = bmin.min(wmin);
+        bmax = bmax.max(wmax);
+        let idx = raw_instances.len();
+        raw_instances.push(GiGpuInstance {
+            inv_world: inv_world.to_cols_array_2d(),
+            blas_node_offset: blas.node_offset,
+            blas_tri_offset: blas.tri_offset,
+            two_sided: if bm.two_sided { 1 } else { 0 },
+            _pad0: 0,
+            diffuse: bm.diffuse.to_array(),
+            _pad1: 0.0,
+            f0: bm.f0.to_array(),
+            _pad2: 0.0,
+            albedo: bm.albedo.to_array(),
+            _pad3: 0.0,
+            emissive: bm.emissive.to_array(),
+            _pad4: 0.0,
+        });
+        prims.push(PrimBounds {
+            bmin: wmin,
+            bmax: wmax,
+            centroid: (wmin + wmax) * 0.5,
+            orig_idx: idx,
+        });
+    }
+
+    if raw_instances.is_empty() {
+        gi.baked_signature = Some(signature);
+        return;
+    }
+
+    let blas_version = bvh.blas_version();
+    let blas_nodes = bvh.blas_nodes();
+    let blas_tris = bvh.blas_tris();
+    let (tlas_nodes, ordered) = build_flat_bvh(&mut prims, 2);
+    let tlas_instances: Vec<GiGpuInstance> = ordered.iter().map(|&i| raw_instances[i]).collect();
+
+    let mut gpu_lights: Vec<GiGpuLight> = Vec::new();
+    for (l, t, disc) in dir_q.iter() {
+        let to_light = t.affine().transform_vector3(Vec3::Z).normalize_or(Vec3::Y);
+        let illum = linear_rgb(l.color) * sun_illuminance(l, disc);
+        gpu_lights.push(GiGpuLight {
+            pos_or_dir: to_light.to_array(),
+            kind: 0,
+            color_power: illum.to_array(),
+            inv_range_sq: 0.0,
+            spot_dir: [0.0; 3],
+            spot_scale: 0.0,
+            spot_offset: 0.0,
+            _p0: 0.0,
+            _p1: 0.0,
+            _p2: 0.0,
+        });
+    }
+    for (l, t) in point_q.iter() {
+        let intensity = linear_rgb(l.color) * (l.intensity / (4.0 * PI));
+        gpu_lights.push(GiGpuLight {
+            pos_or_dir: t.translation().to_array(),
+            kind: 1,
+            color_power: intensity.to_array(),
+            inv_range_sq: 1.0 / (l.range * l.range).max(1e-6),
+            spot_dir: [0.0; 3],
+            spot_scale: 0.0,
+            spot_offset: 0.0,
+            _p0: 0.0,
+            _p1: 0.0,
+            _p2: 0.0,
+        });
+    }
+    for (l, t) in spot_q.iter() {
+        let cos_outer = l.outer_angle.cos();
+        let scale = 1.0 / (l.inner_angle.cos() - cos_outer).max(1e-4);
+        let intensity = linear_rgb(l.color) * (l.intensity / (4.0 * PI));
+        let dir = t.affine().transform_vector3(Vec3::NEG_Z).normalize_or(Vec3::NEG_Y);
+        gpu_lights.push(GiGpuLight {
+            pos_or_dir: t.translation().to_array(),
+            kind: 2,
+            color_power: intensity.to_array(),
+            inv_range_sq: 1.0 / (l.range * l.range).max(1e-6),
+            spot_dir: dir.to_array(),
+            spot_scale: scale,
+            spot_offset: -cos_outer * scale,
+            _p0: 0.0,
+            _p1: 0.0,
+            _p2: 0.0,
+        });
+    }
+
+    let (sky_w, sky_h, sky_pixels) = if let Some(ref sky) = quality.env_sky {
+        sky.blurred_rgba_f32()
+    } else {
+        let (amb, bg) = v2_state.world_ambient_background();
+        crate::env_map::studio_sky_blurred_rgba_f32(amb, bg)
+    };
+
+    bmin -= VOLUME_PADDING;
+    bmax += VOLUME_PADDING;
+    let extent = (bmax - bmin).max(Vec3::splat(MIN_CELL_SIZE));
+    let mut cell =
+        (extent.max_element() / WASM_TARGET_CELLS_ON_LONGEST_AXIS).clamp(MIN_CELL_SIZE, MAX_CELL_SIZE);
+    let dims_for = |c: f32| (extent / c).ceil().max(Vec3::splat(2.0)).as_uvec3();
+    while {
+        let d = dims_for(cell);
+        (d.x * d.y * d.z) as usize > WASM_MAX_VOXELS
+    } {
+        cell *= 1.1;
+    }
+    let dims = dims_for(cell);
+    let cell = extent / dims.as_vec3();
+
+    let input = WasmGiBakeInput {
+        signature,
+        blas_version,
+        blas_nodes,
+        blas_tris,
+        tlas_nodes,
+        tlas_instances,
+        lights: gpu_lights,
+        sky_w,
+        sky_h,
+        sky_pixels,
+        sky_intensity: effective_sky_intensity,
+        grid_min: bmin,
+        cell,
+        dims,
+    };
+    let (tx, rx) = bounded(1);
+    if let Some(mut job) = WasmGpuGiBakeJob::start(input, &gpu_handles, tx) {
+        job.step(&gpu_handles);
+        gi.wasm_job = Some(job);
+        gi.wasm_rx = Some(rx);
+    } else {
+        warn!("[bevy-v2-gi] Failed to launch WebGPU compute GI job; skipping for current signature");
         gi.baked_signature = Some(signature);
     }
 }

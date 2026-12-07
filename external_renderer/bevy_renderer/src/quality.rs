@@ -109,8 +109,7 @@ impl QualityTier {
     pub fn default_gi(self) -> bool {
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = self;
-            false
+            matches!(self, Self::Ultra)
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -160,7 +159,23 @@ impl QualityTier {
                 overlap_proportion: 0.2,
             }
             .build(),
-            Self::Ultra => CascadeShadowConfigBuilder::default().build(),
+            Self::Ultra => {
+                #[cfg(target_arch = "wasm32")]
+                {
+                    CascadeShadowConfigBuilder {
+                        num_cascades: 3,
+                        minimum_distance: 0.1,
+                        maximum_distance: 75.0,
+                        first_cascade_far_bound: 10.0,
+                        overlap_proportion: 0.2,
+                    }
+                    .build()
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    CascadeShadowConfigBuilder::default().build()
+                }
+            }
         }
     }
 
@@ -171,7 +186,16 @@ impl QualityTier {
             Self::Low => 0,
             Self::Medium => 2,
             Self::High => 4,
-            Self::Ultra => usize::MAX,
+            Self::Ultra => {
+                #[cfg(target_arch = "wasm32")]
+                {
+                    4
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    usize::MAX
+                }
+            }
         }
     }
 

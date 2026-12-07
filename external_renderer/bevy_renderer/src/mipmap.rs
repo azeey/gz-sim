@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use bevy::image::{ImageFilterMode, ImageSampler, ImageSamplerDescriptor};
@@ -143,11 +143,22 @@ impl Default for MipmapConfig {
     }
 }
 
+/// Cached linear RGBA mean (1×1 bottom mip) of 2D material textures processed by
+/// `generate_texture_mipmaps_system`.
+///
+/// On `wasm32`, 2D PBR textures are switched to `RenderAssetUsages::RENDER_WORLD`
+/// so their CPU pixels are freed immediately after WebGPU upload. Storing the 16-byte
+/// mean here lets the WebGPU GI baker read accurate textured albedos/metalness/emissive
+/// without keeping hundreds of MB of decoded RGBA textures in linear Wasm memory.
+#[derive(Resource, Default)]
+pub struct TextureMeanCache(pub HashMap<AssetId<Image>, Vec4>);
+
 pub fn generate_texture_mipmaps_system(
     mut events: MessageReader<AssetEvent<Image>>,
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     cfg: Option<Res<MipmapConfig>>,
+    mut mean_cache: Option<ResMut<TextureMeanCache>>,
 ) {
     let aniso = cfg.map(|c| c.anisotropy.clamp(1, 16)).unwrap_or(16);
     let mut generated_ids: HashSet<AssetId<Image>> = HashSet::new();
@@ -257,6 +268,48 @@ pub fn generate_texture_mipmaps_system(
         }
 
         img.texture_descriptor.mip_level_count = mip_count;
+
+        // Record the 1×1 linear RGBA mean from the final mip before wasm32 drops CPU pixels.
+        if let Some(ref mut cache) = mean_cache {
+            let mean = match kind {
+                Kind::Rgba8Srgb if data.len() >= 4 => {
+                    let px = &data[data.len() - 4..];
+                    let lut = srgb_to_linear_lut();
+                    Some(Vec4::new(
+                        lut[px[0] as usize],
+                        lut[px[1] as usize],
+                        lut[px[2] as usize],
+                        px[3] as f32 / 255.0,
+                    ))
+                }
+                Kind::Rgba8Unorm if data.len() >= 4 => {
+                    let px = &data[data.len() - 4..];
+                    Some(Vec4::new(
+                        px[0] as f32 / 255.0,
+                        px[1] as f32 / 255.0,
+                        px[2] as f32 / 255.0,
+                        px[3] as f32 / 255.0,
+                    ))
+                }
+                Kind::Rg8Unorm if data.len() >= 2 => {
+                    let px = &data[data.len() - 2..];
+                    Some(Vec4::new(
+                        px[0] as f32 / 255.0,
+                        px[1] as f32 / 255.0,
+                        0.0,
+                        1.0,
+                    ))
+                }
+                Kind::R8Unorm if !data.is_empty() => {
+                    let v = data[data.len() - 1] as f32 / 255.0;
+                    Some(Vec4::new(v, v, v, 1.0))
+                }
+                _ => None,
+            };
+            if let Some(m) = mean {
+                cache.0.insert(id, m);
+            }
+        }
 
         // On wasm32, hand 2D PBR material texture pixels zero-copy to WebGPU during
         // ExtractSchedule so 350+ MB of decoded RGBA buffers are immediately freed

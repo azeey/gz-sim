@@ -142,6 +142,7 @@ pub mod camera_control {
 pub mod embedded_ffi;
 pub mod env_map;
 pub mod gi_bake;
+pub mod gi_bake_gpu;
 pub mod mipmap;
 pub mod protocol;
 pub mod protocol_v2;
