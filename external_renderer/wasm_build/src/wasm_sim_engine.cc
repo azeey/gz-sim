@@ -1647,6 +1647,41 @@ bool WasmSimEngine::LoadSdfString(
         su.visibility_mask = kSensorVisibilityMask;  // Exclude GUI-only overlays (GZ_VISIBILITY_GUI)
         su.local_pose = ToWirePose(srec.localPose);
 
+        auto sanitizeTopicPart = [](const std::string &_raw) -> std::string
+        {
+          std::string out = _raw;
+          const size_t sep = out.rfind("::");
+          if (sep != std::string::npos)
+            out = out.substr(sep + 2);
+          for (char &c : out)
+          {
+            if (c == ' ' || c == ':' || c == '/')
+              c = '_';
+          }
+          return out;
+        };
+
+        auto pickUniqueTopic = [&](const std::string &_rawTopic, const std::string &_fallback)
+        {
+          std::string t = NormalizeTopic(_rawTopic, _fallback);
+          if (_rawTopic.empty() && usedSensorTopics.count(t) > 0)
+          {
+            const std::string linkLeaf = sanitizeTopicPart(sdfLink->Name());
+            const std::string sensLeaf = sanitizeTopicPart(sdfSens->Name());
+            const bool genericLink =
+                linkLeaf.empty() || linkLeaf == "base_link" || linkLeaf == "body" ||
+                linkLeaf == "chassis" || linkLeaf == "link";
+            if (!genericLink && linkLeaf != sensLeaf)
+              t = "/" + linkLeaf + "/" + sensLeaf;
+            else
+              t = "/" + sensLeaf;
+          }
+          if (usedSensorTopics.count(t) > 0)
+            t += "_" + std::to_string(srec.sensorId);
+          usedSensorTopics.insert(t);
+          return t;
+        };
+
         if (stype == sdf::SensorType::CAMERA ||
             stype == sdf::SensorType::DEPTH_CAMERA ||
             stype == sdf::SensorType::RGBD_CAMERA)
@@ -1662,24 +1697,6 @@ bool WasmSimEngine::LoadSdfString(
               ? cam->DepthNearClip() : srec.nearClip;
           srec.depthFar = (cam && cam->HasDepthFarClip() && cam->DepthFarClip() > 0.0)
               ? cam->DepthFarClip() : std::min(srec.farClip, 20.0);
-
-          auto pickUniqueTopic = [&](const std::string &_rawTopic, const std::string &_fallback)
-          {
-            std::string t = NormalizeTopic(_rawTopic, _fallback);
-            if (_rawTopic.empty() && usedSensorTopics.count(t) > 0)
-            {
-              std::string alt = "/" + sdfSens->Name();
-              for (char &c : alt)
-              {
-                if (c == ' ' || c == ':') c = '_';
-              }
-              t = alt;
-            }
-            if (usedSensorTopics.count(t) > 0)
-              t += "_" + std::to_string(srec.sensorId);
-            usedSensorTopics.insert(t);
-            return t;
-          };
 
           if (stype == sdf::SensorType::CAMERA)
           {
@@ -1736,21 +1753,7 @@ bool WasmSimEngine::LoadSdfString(
           srec.rangeMax = (lidar && lidar->RangeMax() > 0.0) ? lidar->RangeMax() : 30.0;
           srec.pixelFormat = kPfFloat32Rgb;
           srec.outputMask = remote::kSensorOutDepth | remote::kSensorOutIntensity;
-          {
-            std::string t = NormalizeTopic(sdfSens->Topic(), "/lidar");
-            if (sdfSens->Topic().empty() && usedSensorTopics.count(t) > 0)
-            {
-              t = "/" + sdfSens->Name();
-              for (char &c : t)
-              {
-                if (c == ' ' || c == ':') c = '_';
-              }
-            }
-            if (usedSensorTopics.count(t) > 0)
-              t += "_" + std::to_string(srec.sensorId);
-            usedSensorTopics.insert(t);
-            srec.baseTopic = t;
-          }
+          srec.baseTopic = pickUniqueTopic(sdfSens->Topic(), "/lidar");
           srec.lidarTopic = srec.baseTopic;
           srec.lidarPointsTopic = srec.baseTopic + "/points";
 
