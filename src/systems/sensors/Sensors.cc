@@ -37,6 +37,7 @@
 #include <gz/rendering/GraphicsAPI.hh>
 #include <gz/rendering/RenderEngine.hh>
 #include <gz/rendering/Scene.hh>
+#include <gz/rendering/Sensor.hh>
 #include <gz/rendering/remote/RemoteViewportInterface.hh>
 #include <gz/sensors/BoundingBoxCameraSensor.hh>
 #include <gz/sensors/CameraSensor.hh>
@@ -557,10 +558,20 @@ void SensorsPrivate::RunOnce()
         if (isDue)
         {
           dueRemoteSensors.push_back(rs->Name());
-          // SegmentationCameraSensor may also own a companion RGB camera
+          // BoundingBoxCameraSensor and SegmentationCameraSensor (when saving)
+          // own a companion RGB camera attached to RootVisual() whose pose is
+          // only synced inside RunOnce(). Sync it before ExecuteSensorBatch so
+          // frame 1 doesn't render at origin and moving cameras have zero
+          // 1-frame pose lag.
           const std::string companionRgb = rs->Name() + "_rgbCamera";
-          if (this->scene->SensorByName(companionRgb))
+          if (auto companionSensor = this->scene->SensorByName(companionRgb))
+          {
+            if (auto primarySensor = this->scene->SensorByName(rs->Name()))
+            {
+              companionSensor->SetWorldPose(primarySensor->WorldPose());
+            }
             dueRemoteSensors.push_back(companionRgb);
+          }
         }
       }
     }
@@ -1006,6 +1017,42 @@ void Sensors::Configure(const Entity &/*_id*/,
         "auto_spawn", nullptr, "auto_spawn");
     readRemoteParam("GZ_RENDERING_REMOTE_RENDERER_BIN",
         "renderer_bin", nullptr, "renderer_bin");
+    readRemoteParam("GZ_RENDERING_REMOTE_OFFLINE",
+        "offline", nullptr, "offline");
+
+    // Embedded headless renderer backend parameters (SDF overrides env).
+    readRemoteParam("GZ_RENDERING_EMBEDDED_BACKEND",
+        "embedded_backend", nullptr, "embedded_backend");
+    readRemoteParam("GZ_RENDERING_EMBEDDED_BACKEND_LIB",
+        "embedded_backend_lib", nullptr, "embedded_backend_lib");
+    readRemoteParam("GZ_RENDERING_EMBEDDED_QUALITY",
+        "embedded_quality", nullptr, "embedded_quality");
+    readRemoteParam("GZ_RENDERING_EMBEDDED_SENSOR_QUALITY",
+        "embedded_sensor_quality", nullptr, "embedded_sensor_quality");
+    readRemoteParam("GZ_RENDERING_EMBEDDED_SENSOR_WORKERS",
+        "embedded_sensor_workers", nullptr, "embedded_sensor_workers");
+    readRemoteParam("GZ_RENDERING_EMBEDDED_ENV_MAP",
+        "embedded_env_map", nullptr, "embedded_env_map");
+    readRemoteParam("GZ_RENDERING_EMBEDDED_EXTERNAL_ENDPOINT",
+        "embedded_external_endpoint", nullptr, "embedded_external_endpoint");
+    readRemoteParam("GZ_RENDERING_EMBEDDED_IBL_INTENSITY",
+        "embedded_ibl_intensity", nullptr, "embedded_ibl_intensity");
+    readRemoteParam("GZ_RENDERING_EMBEDDED_EXPOSURE_EV",
+        "embedded_exposure_ev", nullptr, "embedded_exposure_ev");
+    readRemoteParam("GZ_RENDERING_EMBEDDED_GI",
+        "embedded_gi", nullptr, "embedded_gi");
+    readRemoteParam("GZ_RENDERING_EMBEDDED_BLOOM",
+        "embedded_bloom", nullptr, "embedded_bloom");
+    readRemoteParam("GZ_RENDERING_EMBEDDED_TONEMAP_LUT",
+        "embedded_tonemap_lut", nullptr, "embedded_tonemap_lut");
+    readRemoteParam("GZ_RENDERING_EMBEDDED_NO_DEFAULT_IBL",
+        "embedded_no_default_ibl", nullptr, "embedded_no_default_ibl");
+    readRemoteParam("GZ_RENDERING_EMBEDDED_MATERIALS_DIR",
+        "embedded_materials_dir", nullptr, "embedded_materials_dir");
+    readRemoteParam("GZ_RENDERING_EMBEDDED_VERBOSE",
+        "embedded_verbose", nullptr, "embedded_verbose");
+    readRemoteParam("GZ_RENDERING_EMBEDDED_PROBE_MS",
+        "embedded_probe_ms", nullptr, "embedded_probe_ms");
 
     if (remoteParams.find("role") == remoteParams.end())
       remoteParams["role"] = "authoritative";

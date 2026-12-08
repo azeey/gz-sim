@@ -23,11 +23,14 @@
 #include <string>
 
 #include <sdf/Box.hh>
+#include <sdf/Camera.hh>
 #include <sdf/Collision.hh>
 #include <sdf/Geometry.hh>
 #include <sdf/Joint.hh>
 #include <sdf/Light.hh>
+#include <sdf/Plane.hh>
 #include <sdf/Scene.hh>
+#include <sdf/Sensor.hh>
 #include <sdf/Visual.hh>
 
 #include <gz/math/Inertial.hh>
@@ -41,6 +44,7 @@
 #include <gz/rendering/RenderEngine.hh>
 #include <gz/rendering/RenderingIface.hh>
 #include <gz/rendering/Scene.hh>
+#include <gz/rendering/ThermalCamera.hh>
 #include <gz/rendering/Visual.hh>
 #include <gz/rendering/remote/RemoteViewportInterface.hh>
 
@@ -50,6 +54,7 @@
 #include "gz/sim/components/Collision.hh"
 #include "gz/sim/components/Geometry.hh"
 #include "gz/sim/components/Inertial.hh"
+#include "gz/sim/components/LaserRetro.hh"
 #include "gz/sim/components/Light.hh"
 #include "gz/sim/components/LightCmd.hh"
 #include "gz/sim/components/Link.hh"
@@ -58,6 +63,12 @@
 #include "gz/sim/components/ParentEntity.hh"
 #include "gz/sim/components/Pose.hh"
 #include "gz/sim/components/Scene.hh"
+#include "gz/sim/components/SemanticLabel.hh"
+#include "gz/sim/components/Sensor.hh"
+#include "gz/sim/components/SourceFilePath.hh"
+#include "gz/sim/components/Temperature.hh"
+#include "gz/sim/components/TemperatureRange.hh"
+#include "gz/sim/components/ThermalCamera.hh"
 #include "gz/sim/components/Transparency.hh"
 #include "gz/sim/components/Visibility.hh"
 #include "gz/sim/components/Visual.hh"
@@ -556,6 +567,212 @@ TEST(RenderUtilTest, OverlayClientLightVisualLifecycleAndToggle)
   ecm.ProcessRemoveEntityRequests();
   renderUtil.Update();
   EXPECT_EQ(nullptr, scene->VisualByName("sunVisual"));
+
+  engine->DestroyScene(scene);
+  rendering::unloadEngine("remote");
+}
+
+/////////////////////////////////////////////////
+TEST(RenderUtilTest, ThermalCameraConfigRetainedAcrossAsyncUpdate)
+{
+  rendering::unloadEngine("remote");
+  std::map<std::string, std::string> params{
+      {"offline", "true"},
+      {"role", "authoritative"}};
+  auto *engine = rendering::engine("remote", params);
+  ASSERT_NE(nullptr, engine);
+
+  auto scene = engine->CreateScene("thermal_async_race_scene");
+  ASSERT_NE(nullptr, scene);
+
+  EntityComponentManager ecm;
+  const auto ids = PopulateTestWorld(ecm);
+
+  const Entity thermalEnt = ecm.CreateEntity();
+  sdf::Sensor thermalSdf;
+  thermalSdf.SetName("thermal_cam");
+  thermalSdf.SetType(sdf::SensorType::THERMAL_CAMERA);
+  sdf::Camera camSdf;
+  camSdf.SetImageWidth(64);
+  camSdf.SetImageHeight(48);
+  thermalSdf.SetCameraSensor(camSdf);
+  ecm.CreateComponent(thermalEnt, components::ThermalCamera(thermalSdf));
+  ecm.CreateComponent(thermalEnt, components::Name("thermal_cam"));
+  ecm.CreateComponent(thermalEnt, components::Pose(math::Pose3d::Zero));
+  ecm.CreateComponent(thermalEnt, components::ParentEntity(ids.link));
+  ecm.CreateComponent(thermalEnt,
+      components::TemperatureLinearResolution(0.05));
+  components::TemperatureRangeInfo rangeInfo;
+  rangeInfo.min = 250.0;
+  rangeInfo.max = 450.0;
+  ecm.CreateComponent(thermalEnt, components::TemperatureRange(rangeInfo));
+
+  RenderUtil renderUtil;
+  renderUtil.SetScene(scene);
+
+  std::string createdName;
+  renderUtil.SetEnableSensors(true,
+      [&](const Entity &, const sdf::Sensor &_sdf,
+          const std::string &_parentName) -> std::string
+      {
+        createdName = _parentName + "::" + _sdf.Name();
+        auto cam = scene->CreateThermalCamera(createdName);
+        if (auto parent = scene->NodeByName(_parentName))
+          parent->AddChild(cam);
+        else
+          scene->RootVisual()->AddChild(cam);
+        return createdName;
+      });
+
+  UpdateInfo info;
+  info.iterations = 1;
+  info.simTime = std::chrono::milliseconds(16);
+
+  // Simulate async race: UpdateECM drains ThermalSensor components and an
+  // intermediate Update() tick fires BEFORE UpdateFromECM queues newSensors.
+  renderUtil.UpdateECM(info, ecm);
+  EXPECT_EQ(nullptr,
+      ecm.Component<components::TemperatureLinearResolution>(thermalEnt));
+  EXPECT_EQ(nullptr,
+      ecm.Component<components::TemperatureRange>(thermalEnt));
+  renderUtil.Update();
+  EXPECT_TRUE(createdName.empty());
+
+  // Now UpdateFromECM queues the ThermalCamera sensor and Update() creates it.
+  // Pending thermal config must still be applied.
+  renderUtil.UpdateFromECM(info, ecm);
+  renderUtil.Update();
+  ASSERT_FALSE(createdName.empty());
+
+  auto thermalCam = std::dynamic_pointer_cast<rendering::ThermalCamera>(
+      scene->SensorByName(createdName));
+  ASSERT_NE(nullptr, thermalCam);
+  EXPECT_FLOAT_EQ(0.05f, thermalCam->LinearResolution());
+  EXPECT_FLOAT_EQ(250.0f, thermalCam->MinTemperature());
+  EXPECT_FLOAT_EQ(450.0f, thermalCam->MaxTemperature());
+
+  // Subsequent resolution-only update must preserve existing temperature range.
+  ecm.CreateComponent(thermalEnt,
+      components::TemperatureLinearResolution(0.02));
+  info.iterations = 2;
+  renderUtil.UpdateECM(info, ecm);
+  renderUtil.Update();
+  EXPECT_FLOAT_EQ(0.02f, thermalCam->LinearResolution());
+  EXPECT_FLOAT_EQ(250.0f, thermalCam->MinTemperature());
+  EXPECT_FLOAT_EQ(450.0f, thermalCam->MaxTemperature());
+
+  engine->DestroyScene(scene);
+  rendering::unloadEngine("remote");
+}
+
+/////////////////////////////////////////////////
+TEST(RenderUtilTest, RotatedPlaneGeomChildInheritsSensorMetadata)
+{
+  rendering::unloadEngine("remote");
+  std::map<std::string, std::string> params{
+      {"offline", "true"},
+      {"role", "authoritative"}};
+  auto *engine = rendering::engine("remote", params);
+  ASSERT_NE(nullptr, engine);
+
+  auto scene = engine->CreateScene("rotated_plane_metadata_scene");
+  ASSERT_NE(nullptr, scene);
+
+  EntityComponentManager ecm;
+  const auto ids = PopulateTestWorld(ecm);
+
+  auto makeRotatedPlaneGeom = []()
+  {
+    sdf::Geometry geom;
+    geom.SetType(sdf::GeometryType::PLANE);
+    sdf::Plane plane;
+    plane.SetNormal(math::Vector3d(0.0, 1.0, 0.0));
+    plane.SetSize(math::Vector2d(2.0, 2.0));
+    geom.SetPlaneShape(plane);
+    return geom;
+  };
+
+  // Visual 1: rotated plane with laser_retro, semantic label, uniform temp.
+  const Entity planeUniform = ecm.CreateEntity();
+  ecm.CreateComponent(planeUniform, components::Visual());
+  ecm.CreateComponent(planeUniform, components::Name("plane_uniform"));
+  ecm.CreateComponent(planeUniform, components::Pose(math::Pose3d::Zero));
+  ecm.CreateComponent(planeUniform, components::Geometry(makeRotatedPlaneGeom()));
+  ecm.CreateComponent(planeUniform, components::CastShadows(true));
+  ecm.CreateComponent(planeUniform, components::Transparency(0.0f));
+  ecm.CreateComponent(planeUniform, components::VisibilityFlags(GZ_VISIBILITY_ALL));
+  ecm.CreateComponent(planeUniform, components::ParentEntity(ids.link));
+  ecm.CreateComponent(planeUniform, components::LaserRetro(123.5));
+  ecm.CreateComponent(planeUniform, components::SemanticLabel(7));
+  ecm.CreateComponent(planeUniform,
+      components::Temperature(math::Temperature(310.0)));
+
+  // Visual 2: rotated plane with laser_retro, label, and heat-signature texture.
+  const Entity planeHeatSig = ecm.CreateEntity();
+  ecm.CreateComponent(planeHeatSig, components::Visual());
+  ecm.CreateComponent(planeHeatSig, components::Name("plane_heatsig"));
+  ecm.CreateComponent(planeHeatSig, components::Pose(math::Pose3d::Zero));
+  ecm.CreateComponent(planeHeatSig, components::Geometry(makeRotatedPlaneGeom()));
+  ecm.CreateComponent(planeHeatSig, components::CastShadows(true));
+  ecm.CreateComponent(planeHeatSig, components::Transparency(0.0f));
+  ecm.CreateComponent(planeHeatSig, components::VisibilityFlags(GZ_VISIBILITY_ALL));
+  ecm.CreateComponent(planeHeatSig, components::ParentEntity(ids.link));
+  ecm.CreateComponent(planeHeatSig, components::LaserRetro(45.0));
+  ecm.CreateComponent(planeHeatSig, components::SemanticLabel(12));
+  ecm.CreateComponent(planeHeatSig,
+      components::SourceFilePath("/tmp/heat_signature.png"));
+  components::TemperatureRangeInfo heatRange;
+  heatRange.min = 280.0;
+  heatRange.max = 360.0;
+  ecm.CreateComponent(planeHeatSig, components::TemperatureRange(heatRange));
+
+  RenderUtil renderUtil;
+  renderUtil.SetScene(scene);
+
+  UpdateInfo info;
+  info.iterations = 1;
+  info.simTime = std::chrono::milliseconds(16);
+  renderUtil.UpdateFromECM(info, ecm);
+  renderUtil.Update();
+
+  const std::string uniformName = "box_model::box_link::plane_uniform";
+  auto uniformVis = scene->VisualByName(uniformName);
+  ASSERT_NE(nullptr, uniformVis);
+  auto uniformGeomVis = std::dynamic_pointer_cast<rendering::Visual>(
+      uniformVis->ChildByName(uniformName + "_geom"));
+  ASSERT_NE(nullptr, uniformGeomVis);
+
+  for (const auto &vis : {uniformVis, uniformGeomVis})
+  {
+    ASSERT_TRUE(vis->HasUserData("laser_retro"));
+    EXPECT_DOUBLE_EQ(123.5, std::get<double>(vis->UserData("laser_retro")));
+    ASSERT_TRUE(vis->HasUserData("label"));
+    EXPECT_EQ(7, std::get<int>(vis->UserData("label")));
+    ASSERT_TRUE(vis->HasUserData("temperature"));
+    EXPECT_FLOAT_EQ(310.0f, std::get<float>(vis->UserData("temperature")));
+  }
+
+  const std::string heatName = "box_model::box_link::plane_heatsig";
+  auto heatVis = scene->VisualByName(heatName);
+  ASSERT_NE(nullptr, heatVis);
+  auto heatGeomVis = std::dynamic_pointer_cast<rendering::Visual>(
+      heatVis->ChildByName(heatName + "_geom"));
+  ASSERT_NE(nullptr, heatGeomVis);
+
+  for (const auto &vis : {heatVis, heatGeomVis})
+  {
+    ASSERT_TRUE(vis->HasUserData("laser_retro"));
+    EXPECT_DOUBLE_EQ(45.0, std::get<double>(vis->UserData("laser_retro")));
+    ASSERT_TRUE(vis->HasUserData("label"));
+    EXPECT_EQ(12, std::get<int>(vis->UserData("label")));
+    ASSERT_TRUE(vis->HasUserData("minTemp"));
+    EXPECT_FLOAT_EQ(280.0f, std::get<float>(vis->UserData("minTemp")));
+    ASSERT_TRUE(vis->HasUserData("maxTemp"));
+    EXPECT_FLOAT_EQ(360.0f, std::get<float>(vis->UserData("maxTemp")));
+    ASSERT_TRUE(vis->HasUserData("temperature"));
+    EXPECT_EQ("/tmp/heat_signature.png",
+        std::get<std::string>(vis->UserData("temperature")));
+  }
 
   engine->DestroyScene(scene);
   rendering::unloadEngine("remote");

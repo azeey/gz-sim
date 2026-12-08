@@ -675,11 +675,32 @@ class gz::sim::RenderUtilPrivate
   /// \brief A map of model entities and their corresponding children models
   public: std::map<Entity, std::vector<Entity>> modelToModelEntities;
 
+  /// \brief Pending thermal camera sensor configuration properties.
+  public: struct ThermalCameraUpdateData
+  {
+    bool hasResolution{false};
+    double resolution{0.0};
+    bool hasRange{false};
+    components::TemperatureRangeInfo range;
+  };
+
   /// \brief A map of entity id to thermal camera sensor configuration
-  /// properties. The elements in the tuple are:
-  /// <resolution, temperature range (min, max)>
-  public: std::unordered_map<Entity,
-      std::tuple<double, components::TemperatureRangeInfo>> thermalCameraData;
+  /// properties queued from UpdateECM().
+  public: std::unordered_map<Entity, ThermalCameraUpdateData> thermalCameraData;
+
+  /// \brief Render-thread map of thermal camera configuration updates retained
+  /// across Update() ticks until the corresponding ThermalCamera node exists
+  /// in sceneManager (avoids dropping updates if Update() runs between
+  /// UpdateECM() and sensor creation).
+  public: std::unordered_map<Entity, ThermalCameraUpdateData>
+      pendingThermalCameraData;
+
+  /// \brief Helper to locate the optional rotated-geometry child visual
+  /// (`<visualName>_geom`) created by SceneManager::CreateVisual().
+  /// \param[in] _visual Parent visual node.
+  /// \return The `_geom` child visual if present, otherwise nullptr.
+  public: static rendering::VisualPtr FindGeomChildVisual(
+      const rendering::VisualPtr &_visual);
 
   /// \brief Update the visuals with label user data
   /// \param[in] _entityLabel Map with key visual entity id and value label
@@ -707,12 +728,13 @@ class gz::sim::RenderUtilPrivate
               const std::unordered_map<Entity, msgs::Light> &_entityLights);
 
   /// \brief A helper function for updating the thermal camera. This should be
-  /// called in RenderUtil::Update.
-  /// \param[in] _thermalCamData The thermal camera data that needs to be
-  /// updated.
+  /// called in RenderUtil::Update. Entries whose ThermalCamera node has not
+  /// been created yet are retained in _thermalCamData when enableSensors is
+  /// true.
+  /// \param[in,out] _thermalCamData Pending thermal camera configuration data.
   /// \sa thermalCameraData
-  public: void UpdateThermalCamera(const std::unordered_map<Entity,
-    std::tuple<double, components::TemperatureRangeInfo>> &_thermalCamData);
+  public: void UpdateThermalCamera(
+      std::unordered_map<Entity, ThermalCameraUpdateData> &_thermalCamData);
 
   /// \brief Helper function for updating animation. This should be called in
   /// RenderUtil::Update.
@@ -813,37 +835,27 @@ void RenderUtil::UpdateECM(const UpdateInfo &/*_info*/,
         const components::ThermalCamera *)->bool
       {
         // set properties from thermal sensor plugin
-        // Set defaults to invalid values so we know they have not been set.
-        // set UpdateECM(). We check for valid values first before setting
-        // these thermal camera properties..
-        double resolution = 0.0;
-        components::TemperatureRangeInfo range;
-        range.min = std::numeric_limits<double>::max();
-        range.max = 0;
-
-        // resolution
         auto resolutionComp =
           _ecm.Component<components::TemperatureLinearResolution>(_entity);
-        if (resolutionComp != nullptr)
-        {
-          resolution = resolutionComp->Data();
-          _ecm.RemoveComponent<components::TemperatureLinearResolution>(
-              _entity);
-        }
-
-        // min / max temp
         auto tempRangeComp =
           _ecm.Component<components::TemperatureRange>(_entity);
-        if (tempRangeComp != nullptr)
-        {
-          range = tempRangeComp->Data();
-          _ecm.RemoveComponent<components::TemperatureRange>(_entity);
-        }
 
         if (resolutionComp || tempRangeComp)
         {
-          this->dataPtr->thermalCameraData[_entity] =
-              std::make_tuple(resolution, range);
+          auto &entry = this->dataPtr->thermalCameraData[_entity];
+          if (resolutionComp != nullptr)
+          {
+            entry.hasResolution = true;
+            entry.resolution = resolutionComp->Data();
+            _ecm.RemoveComponent<components::TemperatureLinearResolution>(
+                _entity);
+          }
+          if (tempRangeComp != nullptr)
+          {
+            entry.hasRange = true;
+            entry.range = tempRangeComp->Data();
+            _ecm.RemoveComponent<components::TemperatureRange>(_entity);
+          }
         }
         return true;
       });
@@ -1346,6 +1358,8 @@ void RenderUtil::Update()
 
       this->dataPtr->RemoveSensor(entity.first);
       this->dataPtr->RemoveBoundingBox(entity.first);
+      this->dataPtr->pendingThermalCameraData.erase(entity.first);
+      thermalCameraData.erase(entity.first);
     }
   }
 
@@ -1828,13 +1842,21 @@ void RenderUtil::Update()
         continue;
 
       const auto &heatSignature = std::get<2>(temp.second);
-      if (heatSignature.empty())
-        visual->SetUserData("temperature", std::get<0>(temp.second));
-      else
+      auto applyTemp = [&](const rendering::VisualPtr &_vis)
       {
-        visual->SetUserData("minTemp", std::get<0>(temp.second));
-        visual->SetUserData("maxTemp", std::get<1>(temp.second));
-        visual->SetUserData("temperature", heatSignature);
+        if (heatSignature.empty())
+          _vis->SetUserData("temperature", std::get<0>(temp.second));
+        else
+        {
+          _vis->SetUserData("minTemp", std::get<0>(temp.second));
+          _vis->SetUserData("maxTemp", std::get<1>(temp.second));
+          _vis->SetUserData("temperature", heatSignature);
+        }
+      };
+      applyTemp(visual);
+      if (auto geomVis = RenderUtilPrivate::FindGeomChildVisual(visual))
+      {
+        applyTemp(geomVis);
       }
     }
 
@@ -2060,7 +2082,21 @@ void RenderUtil::Update()
     }
   }
 
-  this->dataPtr->UpdateThermalCamera(thermalCameraData);
+  for (const auto &thermal : thermalCameraData)
+  {
+    auto &pending = this->dataPtr->pendingThermalCameraData[thermal.first];
+    if (thermal.second.hasResolution)
+    {
+      pending.hasResolution = true;
+      pending.resolution = thermal.second.resolution;
+    }
+    if (thermal.second.hasRange)
+    {
+      pending.hasRange = true;
+      pending.range = thermal.second.range;
+    }
+  }
+  this->dataPtr->UpdateThermalCamera(this->dataPtr->pendingThermalCameraData);
 
   // update visuals
   // TODO(anyone) currently updates material colors of visual only,
@@ -3294,11 +3330,13 @@ void RenderUtil::Destroy()
   this->dataPtr->wireBoxes.clear();
   this->dataPtr->remoteScene.reset();
   this->dataPtr->mirroredEntities.clear();
+  this->dataPtr->pendingThermalCameraData.clear();
   {
     std::lock_guard<std::mutex> lock(this->dataPtr->updateMutex);
     this->dataPtr->expectedWorldEntities.clear();
     this->dataPtr->mirroredEntityPoses.clear();
     this->dataPtr->guiOwnedEntities.clear();
+    this->dataPtr->thermalCameraData.clear();
     this->dataPtr->sceneMetaDirty = false;
   }
   this->dataPtr->sceneMetaSynced = false;
@@ -3806,6 +3844,23 @@ void RenderUtil::SetTransformActive(bool _active)
 }
 
 ////////////////////////////////////////////////
+rendering::VisualPtr RenderUtilPrivate::FindGeomChildVisual(
+    const rendering::VisualPtr &_visual)
+{
+  if (!_visual || _visual->ChildCount() == 0u)
+    return nullptr;
+
+  const std::string geomName = _visual->Name() + "_geom";
+  for (unsigned int i = 0u; i < _visual->ChildCount(); ++i)
+  {
+    auto child = _visual->ChildByIndex(i);
+    if (child && child->Name() == geomName)
+      return std::dynamic_pointer_cast<rendering::Visual>(child);
+  }
+  return nullptr;
+}
+
+////////////////////////////////////////////////
 void RenderUtilPrivate::UpdateVisualLabels(
   const std::unordered_map<Entity, int> &_entityLabel)
 {
@@ -3821,6 +3876,10 @@ void RenderUtilPrivate::UpdateVisualLabels(
       continue;
 
     visual->SetUserData("label", label.second);
+    if (auto geomVis = RenderUtilPrivate::FindGeomChildVisual(visual))
+    {
+      geomVis->SetUserData("label", label.second);
+    }
   }
 }
 
@@ -4041,44 +4100,66 @@ void RenderUtilPrivate::UpdateLights(
 }
 
 /////////////////////////////////////////////////
-void RenderUtilPrivate::UpdateThermalCamera(const std::unordered_map<Entity,
-    std::tuple<double, components::TemperatureRangeInfo>> &_thermalCamData)
+void RenderUtilPrivate::UpdateThermalCamera(
+    std::unordered_map<Entity, ThermalCameraUpdateData> &_thermalCamData)
 {
-  for (const auto &thermal : _thermalCamData)
+  for (auto it = _thermalCamData.begin(); it != _thermalCamData.end(); )
   {
-    Entity id = thermal.first;
+    const Entity id = it->first;
+    auto node = this->sceneManager.NodeById(id);
+    if (!node)
+    {
+      if (this->enableSensors)
+      {
+        // Sensor has not been created in sceneManager yet (e.g. RenderUtil::
+        // Update() ran between UpdateECM() and sensor creation). Retain the
+        // pending config until the ThermalCamera node appears.
+        ++it;
+      }
+      else
+      {
+        it = _thermalCamData.erase(it);
+      }
+      continue;
+    }
+
     rendering::ThermalCameraPtr camera =
-        std::dynamic_pointer_cast<rendering::ThermalCamera>(
-        this->sceneManager.NodeById(id));
+        std::dynamic_pointer_cast<rendering::ThermalCamera>(node);
     if (camera)
     {
-      double resolution = std::get<0>(thermal.second);
-
-      if (resolution > 0.0)
+      if (it->second.hasResolution)
       {
-        camera->SetLinearResolution(resolution);
+        const double resolution = it->second.resolution;
+        if (resolution > 0.0)
+        {
+          camera->SetLinearResolution(resolution);
+        }
+        else
+        {
+          gzwarn << "Unable to set thermal camera temperature linear resolution."
+                  << " Value must be greater than 0. Using the default value: "
+                  << camera->LinearResolution() << ". " << std::endl;
+        }
       }
-      else
+      if (it->second.hasRange)
       {
-        gzwarn << "Unable to set thermal camera temperature linear resolution."
-                << " Value must be greater than 0. Using the default value: "
-                << camera->LinearResolution() << ". " << std::endl;
-      }
-      double minTemp = std::get<1>(thermal.second).min.Kelvin();
-      double maxTemp = std::get<1>(thermal.second).max.Kelvin();
-      if (maxTemp >= minTemp)
-      {
-        camera->SetMinTemperature(minTemp);
-        camera->SetMaxTemperature(maxTemp);
-      }
-      else
-      {
-        gzwarn << "Unable to set thermal camera temperature range."
-                << "Max temperature must be greater or equal to min. "
-                << "Using the default values : [" << camera->MinTemperature()
-                << ", " << camera->MaxTemperature() << "]." << std::endl;
+        const double minTemp = it->second.range.min.Kelvin();
+        const double maxTemp = it->second.range.max.Kelvin();
+        if (maxTemp >= minTemp)
+        {
+          camera->SetMinTemperature(minTemp);
+          camera->SetMaxTemperature(maxTemp);
+        }
+        else
+        {
+          gzwarn << "Unable to set thermal camera temperature range."
+                  << "Max temperature must be greater or equal to min. "
+                  << "Using the default values : [" << camera->MinTemperature()
+                  << ", " << camera->MaxTemperature() << "]." << std::endl;
+        }
       }
     }
+    it = _thermalCamData.erase(it);
   }
 }
 

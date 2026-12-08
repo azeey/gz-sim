@@ -352,6 +352,10 @@ rendering::VisualPtr SceneManager::CreateVisual(Entity _id,
       geomVis->AddGeometry(geom);
       geomVis->SetLocalPose(localPose);
       geomVis->SetVisibilityFlags(_visual.VisibilityFlags());
+      if (_visual.HasLaserRetro())
+      {
+        geomVis->SetUserData("laser_retro", _visual.LaserRetro());
+      }
       visualVis->AddChild(geomVis);
     }
     else
