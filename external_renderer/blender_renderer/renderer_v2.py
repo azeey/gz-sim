@@ -71,7 +71,11 @@ from protocol_v2 import (
     ASSET_MESH_USD,
     ASSET_TEXTURE_2D,
     ASSET_UNKNOWN,
+    BBOX_BOX_3D,
+    BBOX_FULL_2D,
+    BBOX_VISIBLE_2D,
     CAP_AREA_LIGHTS,
+    CAP_BOUNDING_BOX,
     CAP_HDRI_SKY,
     CAP_MULTI_RETURN,
     CAP_RAY_TABLE,
@@ -79,6 +83,7 @@ from protocol_v2 import (
     CAP_SEGMENTATION,
     CAP_THERMAL,
     CAP_USD,
+    CAP_WIDE_ANGLE,
     DYN_LINE_STRIP,
     DYN_LINES,
     DYN_POINTS,
@@ -102,27 +107,50 @@ from protocol_v2 import (
     GEOM_PLANE,
     GEOM_SPHERE,
     GEOM_TEXT,
+    LENS_CUSTOM,
+    LENS_EQUIDISTANT,
+    LENS_EQUISOLID_ANGLE,
+    LENS_FUN_IDENTITY,
+    LENS_FUN_SIN,
+    LENS_FUN_TAN,
+    LENS_GNOMONIC,
+    LENS_ORTHOGRAPHIC,
+    LENS_STEREOGRAPHIC,
     LIGHT_DIRECTIONAL,
     LIGHT_DISK_AREA,
     LIGHT_POINT,
     LIGHT_RECT_AREA,
     LIGHT_SPHERE_AREA,
     LIGHT_SPOT,
+    PF_B8G8R8,
+    PF_BAYER_BGGR8,
+    PF_BAYER_GBRG8,
+    PF_BAYER_GRBG8,
+    PF_BAYER_RGGB8,
+    PF_FLOAT32_R,
+    PF_FLOAT32_RGB,
+    PF_FLOAT32_RGBA,
+    PF_L8,
     PF_L16,
     PF_R8G8B8,
     PF_R8G8B8A8,
     PROP_BOOL,
+    PROP_BYTES,
     PROP_FLOAT32,
     PROP_FLOAT64,
     PROP_INT64,
     PROP_STRING,
+    PROP_VEC3F,
+    PROP_VEC4F,
     PROTOCOL_VERSION_V2,
     ROLE_AUTHORITATIVE,
     ROLE_OVERLAY_CLIENT,
     ROLE_STANDALONE,
+    SENSOR_BOUNDING_BOX_CAMERA,
     SENSOR_CAMERA,
     SENSOR_DEPTH_CAMERA,
     SENSOR_GPU_RAYS,
+    SENSOR_OUT_BOUNDING_BOXES,
     SENSOR_OUT_DEPTH,
     SENSOR_OUT_INTENSITY,
     SENSOR_OUT_RETURN_INDEX,
@@ -133,6 +161,7 @@ from protocol_v2 import (
     SENSOR_RGBD_CAMERA,
     SENSOR_SEGMENTATION_CAMERA,
     SENSOR_THERMAL_CAMERA,
+    SENSOR_WIDE_ANGLE_CAMERA,
     SETTINGS_OP_GET,
     SETTINGS_OP_RESET_DEFAULTS,
     SETTINGS_OP_SET_FEATURES,
@@ -152,6 +181,7 @@ from protocol_v2 import (
     VFLAG_WIREFRAME,
     AssetBlobReply,
     AssetRef,
+    BoundingBoxResult,
     DynamicGeometryUpsert,
     HandshakeReply,
     LightUpsert,
@@ -358,6 +388,157 @@ def _prop_str(props: dict[str, PropertyKV], key: str, default: str = "") -> str:
     if kv.type == PROP_STRING:
         return kv.str_val
     return default
+
+
+def _prop_int(props: dict[str, PropertyKV], key: str, default: Optional[int] = None) -> Optional[int]:
+    kv = props.get(key)
+    if kv is None:
+        return default
+    if kv.type == PROP_INT64:
+        return int(kv.int_val)
+    if kv.type == PROP_BOOL:
+        return 1 if kv.bool_val else 0
+    if kv.type == PROP_FLOAT32:
+        return int(round(kv.vec_val[0]))
+    if kv.type == PROP_FLOAT64:
+        return int(round(kv.double_val))
+    if kv.type == PROP_STRING:
+        try:
+            return int(kv.str_val)
+        except ValueError:
+            return default
+    return default
+
+
+def _prop_bool(props: dict[str, PropertyKV], key: str, default: Optional[bool] = None) -> Optional[bool]:
+    kv = props.get(key)
+    if kv is None:
+        return default
+    if kv.type == PROP_BOOL:
+        return bool(kv.bool_val)
+    if kv.type == PROP_INT64:
+        return kv.int_val != 0
+    if kv.type == PROP_FLOAT32:
+        return abs(kv.vec_val[0]) > 0.5
+    if kv.type == PROP_FLOAT64:
+        return abs(kv.double_val) > 0.5
+    if kv.type == PROP_STRING:
+        s = kv.str_val.strip().lower()
+        if s in ("1", "true", "yes", "on"):
+            return True
+        if s in ("0", "false", "no", "off"):
+            return False
+    return default
+
+
+def _prop_vec4(
+    props: dict[str, PropertyKV], key: str, default: Optional[tuple[float, float, float, float]] = None
+) -> Optional[tuple[float, float, float, float]]:
+    kv = props.get(key)
+    if kv is None:
+        return default
+    if kv.type == PROP_VEC4F:
+        return (float(kv.vec_val[0]), float(kv.vec_val[1]), float(kv.vec_val[2]), float(kv.vec_val[3]))
+    if kv.type == PROP_VEC3F:
+        return (float(kv.vec_val[0]), float(kv.vec_val[1]), float(kv.vec_val[2]), 1.0)
+    return default
+
+
+def _prop_bytes(props: dict[str, PropertyKV], key: str) -> Optional[bytes]:
+    kv = props.get(key)
+    if kv is None:
+        return None
+    if kv.type == PROP_BYTES and kv.bytes_val:
+        return kv.bytes_val
+    return None
+
+
+def _convert_rgba_to_pixel_format(
+    rgba_u8: np.ndarray,
+    pixel_format: int,
+    out_mask: int,
+    lin_rgba: Optional[np.ndarray] = None,
+) -> tuple[bytes, int, int]:
+    """Convert a top-down (H, W, 4) uint8 sRGB (and optional float32 linear) image into
+    the requested Gazebo PixelFormat. Returns (bytes, pixel_format, output_mask_bits)."""
+    h, w = int(rgba_u8.shape[0]), int(rgba_u8.shape[1])
+    want_rgba = bool(out_mask & SENSOR_OUT_RGBA) or (pixel_format == PF_R8G8B8A8)
+    if pixel_format == PF_FLOAT32_R:
+        src = lin_rgba[:, :, :3] if lin_rgba is not None else (rgba_u8[:, :, :3].astype(np.float32) * (1.0 / 255.0))
+        lum = (0.2126 * src[:, :, 0] + 0.7152 * src[:, :, 1] + 0.0722 * src[:, :, 2]).astype("<f4")
+        return np.ascontiguousarray(lum).tobytes(), PF_FLOAT32_R, SENSOR_OUT_RGB
+    if pixel_format == PF_FLOAT32_RGB:
+        src = lin_rgba[:, :, :3] if lin_rgba is not None else (rgba_u8[:, :, :3].astype(np.float32) * (1.0 / 255.0))
+        return np.ascontiguousarray(src, dtype="<f4").tobytes(), PF_FLOAT32_RGB, SENSOR_OUT_RGB
+    if pixel_format == PF_FLOAT32_RGBA:
+        src = lin_rgba if lin_rgba is not None else (rgba_u8.astype(np.float32) * (1.0 / 255.0))
+        return np.ascontiguousarray(src, dtype="<f4").tobytes(), PF_FLOAT32_RGBA, SENSOR_OUT_RGBA
+    if pixel_format == PF_L8:
+        rgb_f = rgba_u8[:, :, :3].astype(np.float32)
+        lum = np.clip(
+            np.rint(0.2126 * rgb_f[:, :, 0] + 0.7152 * rgb_f[:, :, 1] + 0.0722 * rgb_f[:, :, 2]),
+            0.0,
+            255.0,
+        ).astype(np.uint8)
+        return np.ascontiguousarray(lum).tobytes(), PF_L8, SENSOR_OUT_RGB
+    if pixel_format == PF_L16:
+        if lin_rgba is not None:
+            c = np.clip(lin_rgba[:, :, :3], 0.0, 1.0)
+            srgb = np.where(c <= 0.0031308, c * 12.92, 1.055 * np.power(c, 1.0 / 2.4) - 0.055)
+            lum_f = 0.2126 * srgb[:, :, 0] + 0.7152 * srgb[:, :, 1] + 0.0722 * srgb[:, :, 2]
+            lum16 = np.clip(np.rint(lum_f * 65535.0), 0.0, 65535.0).astype("<u2")
+        else:
+            rgb_f = rgba_u8[:, :, :3].astype(np.float32)
+            lum8 = 0.2126 * rgb_f[:, :, 0] + 0.7152 * rgb_f[:, :, 1] + 0.0722 * rgb_f[:, :, 2]
+            lum16 = np.clip(np.rint(lum8 * 257.0), 0.0, 65535.0).astype("<u2")
+        return np.ascontiguousarray(lum16).tobytes(), PF_L16, SENSOR_OUT_RGB
+    if pixel_format in (PF_BAYER_RGGB8, PF_BAYER_BGGR8, PF_BAYER_GBRG8, PF_BAYER_GRBG8):
+        bayer = np.empty((h, w), dtype=np.uint8)
+        if pixel_format == PF_BAYER_RGGB8:
+            c00, c01, c10, c11 = 0, 1, 1, 2
+        elif pixel_format == PF_BAYER_BGGR8:
+            c00, c01, c10, c11 = 2, 1, 1, 0
+        elif pixel_format == PF_BAYER_GBRG8:
+            c00, c01, c10, c11 = 1, 2, 0, 1
+        else:  # PF_BAYER_GRBG8
+            c00, c01, c10, c11 = 1, 0, 2, 1
+        bayer[0::2, 0::2] = rgba_u8[0::2, 0::2, c00]
+        bayer[0::2, 1::2] = rgba_u8[0::2, 1::2, c01]
+        bayer[1::2, 0::2] = rgba_u8[1::2, 0::2, c10]
+        bayer[1::2, 1::2] = rgba_u8[1::2, 1::2, c11]
+        return np.ascontiguousarray(bayer).tobytes(), pixel_format, SENSOR_OUT_RGB
+    if pixel_format == PF_B8G8R8:
+        bgr = np.ascontiguousarray(rgba_u8[:, :, [2, 1, 0]], dtype=np.uint8)
+        return bgr.tobytes(), PF_B8G8R8, SENSOR_OUT_RGB
+    if want_rgba:
+        return np.ascontiguousarray(rgba_u8, dtype=np.uint8).tobytes(), PF_R8G8B8A8, SENSOR_OUT_RGBA
+    return np.ascontiguousarray(rgba_u8[:, :, :3], dtype=np.uint8).tobytes(), PF_R8G8B8, SENSOR_OUT_RGB
+
+
+def _bilinear_sample_rgb(
+    img: np.ndarray, u: np.ndarray, v: np.ndarray, *, wrap_x: bool = False
+) -> np.ndarray:
+    """Vectorized bilinear sample of (H_src, W_src, C) uint8/float image at normalized u,v in [0,1]."""
+    sh, sw = int(img.shape[0]), int(img.shape[1])
+    if wrap_x:
+        fx = (u * sw - 0.5) % float(sw)
+        x0 = np.floor(fx).astype(np.int32) % sw
+        x1 = (x0 + 1) % sw
+        wx = (fx - np.floor(fx))[..., None].astype(np.float32)
+    else:
+        fx = np.clip(u * sw - 0.5, 0.0, float(sw - 1))
+        x0 = np.floor(fx).astype(np.int32)
+        x1 = np.minimum(x0 + 1, sw - 1)
+        wx = (fx - x0)[..., None].astype(np.float32)
+    fy = np.clip(v * sh - 0.5, 0.0, float(sh - 1))
+    y0 = np.floor(fy).astype(np.int32)
+    y1 = np.minimum(y0 + 1, sh - 1)
+    wy = (fy - y0)[..., None].astype(np.float32)
+    c00 = img[y0, x0].astype(np.float32)
+    c10 = img[y0, x1].astype(np.float32)
+    c01 = img[y1, x0].astype(np.float32)
+    c11 = img[y1, x1].astype(np.float32)
+    return (c00 * (1.0 - wx) + c10 * wx) * (1.0 - wy) + (c01 * (1.0 - wx) + c11 * wx) * wy
 
 
 def _kelvin_to_rgb(kelvin: float) -> tuple[float, float, float]:
@@ -918,6 +1099,13 @@ class _NodeRecord:
     override_materials: list[bpy.types.Material] = field(default_factory=list)
     linear_velocity: tuple[float, float, float] = (0.0, 0.0, 0.0)
     angular_velocity: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    has_laser_retro: bool = False
+    laser_retro: float = 0.0
+    temperature_map_uri: str = ""
+    temperature_min: float = 0.0
+    temperature_max: float = 0.0
+    top_level_node_id: int = 0
+    asset_roots: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -933,6 +1121,9 @@ class _SensorRecord:
     cam_obj: bpy.types.Object
     kx_sq: Optional[np.ndarray] = None
     ky_sq: Optional[np.ndarray] = None
+    depth_slopes_key: Optional[tuple] = None
+    wide_lut_key: Optional[tuple] = None
+    wide_lut: Optional[dict] = None
 
 
 @dataclass
@@ -1134,6 +1325,7 @@ class BlenderV2Server:
         self._world_dirty = True
         self._scene_dirty = True
         self._engine_dirty = True
+        self._sensor_meta_dirty = True
         self._has_scene_data = False
         self._frames_with_scene = 0
 
@@ -1144,6 +1336,9 @@ class BlenderV2Server:
         self._asset_cache: dict[str, list[_TemplatePart]] = {}
         self._image_cache: dict[tuple[str, str], bpy.types.Image] = {}
         self._hdri_cache: dict[str, bpy.types.Image] = {}
+        self._thermal_map_mats: dict[tuple[str, float, float], bpy.types.Material] = {}
+        self._panoptic_group_to_inst: dict[tuple[int, int], int] = {}
+        self._panoptic_inst_to_group: dict[int, tuple[int, int]] = {}
         self._dyn_mat_opaque: Optional[bpy.types.Material] = None
         self._dyn_mat_alpha: Optional[bpy.types.Material] = None
         self._default_pbr_mat: Optional[bpy.types.Material] = None
@@ -2037,6 +2232,8 @@ class BlenderV2Server:
             | CAP_HDRI_SKY
             | CAP_SEGMENTATION
             | CAP_THERMAL
+            | CAP_BOUNDING_BOX
+            | CAP_WIDE_ANGLE
         )
 
     def _handle_handshake(self, payload: bytes) -> bytes:
@@ -2772,6 +2969,8 @@ class BlenderV2Server:
 
         if batch.nodes or batch.lights or batch.dynamic_geoms:
             self._has_scene_data = True
+        if batch.nodes or batch.destroy_nodes or batch.materials or batch.transforms or batch.clear_namespace:
+            self._sensor_meta_dirty = True
         if any_visual_change:
             self._scene_dirty = True
             self._mark_all_viewports_dirty()
@@ -3498,12 +3697,176 @@ class BlenderV2Server:
         # attached child visuals and DynamicGeoms are never distorted!
         obj.scale = (local_scale[0], local_scale[1], local_scale[2])
 
+    def _effective_node_label(self, ns: _NamespaceState, node_id: int) -> int:
+        """Walk parent chain returning the nearest non-zero semantic label (or 0)."""
+        cur_ns = ns
+        cur_id = node_id
+        seen: set[tuple[str, int]] = set()
+        for _ in range(64):
+            if cur_id == 0:
+                break
+            resolved = self._resolve_node_record(cur_ns, cur_id)
+            if resolved is None:
+                break
+            cur_ns, rec = resolved
+            key = (cur_ns.prefix, cur_id)
+            if key in seen:
+                break
+            seen.add(key)
+            if rec.spec.label != 0:
+                return int(rec.spec.label)
+            cur_id = rec.spec.parent_id
+        return 0
+
+    def _effective_node_temperature(
+        self, ns: _NamespaceState, node_id: int
+    ) -> tuple[bool, float, str, float, float, list[str]]:
+        """Walk parent chain returning (has_temp, temp_k, temp_map_uri, tmin, tmax, asset_roots)."""
+        cur_ns = ns
+        cur_id = node_id
+        seen: set[tuple[str, int]] = set()
+        for _ in range(64):
+            if cur_id == 0:
+                break
+            resolved = self._resolve_node_record(cur_ns, cur_id)
+            if resolved is None:
+                break
+            cur_ns, rec = resolved
+            key = (cur_ns.prefix, cur_id)
+            if key in seen:
+                break
+            seen.add(key)
+            if rec.temperature_map_uri:
+                return (
+                    True,
+                    float(rec.spec.temperature),
+                    rec.temperature_map_uri,
+                    float(rec.temperature_min),
+                    float(rec.temperature_max),
+                    rec.asset_roots,
+                )
+            if rec.spec.has_temperature:
+                return (True, float(rec.spec.temperature), "", 0.0, 0.0, rec.asset_roots)
+            cur_id = rec.spec.parent_id
+        return (False, 0.0, "", 0.0, 0.0, [])
+
+    def _effective_node_laser_retro(self, ns: _NamespaceState, node_id: int) -> tuple[bool, float]:
+        """Walk parent chain returning (has_laser_retro, laser_retro) clamped to [0, 2000]."""
+        cur_ns = ns
+        cur_id = node_id
+        seen: set[tuple[str, int]] = set()
+        for _ in range(64):
+            if cur_id == 0:
+                break
+            resolved = self._resolve_node_record(cur_ns, cur_id)
+            if resolved is None:
+                break
+            cur_ns, rec = resolved
+            key = (cur_ns.prefix, cur_id)
+            if key in seen:
+                break
+            seen.add(key)
+            if rec.has_laser_retro:
+                return (True, float(rec.laser_retro))
+            cur_id = rec.spec.parent_id
+        return (False, 0.0)
+
+    def _effective_top_level_group_id(self, ns: _NamespaceState, node_id: int) -> int:
+        """Walk parent chain to determine stable model/entity group ID for panoptic & bounding boxes."""
+        cur_ns = ns
+        cur_id = node_id
+        top_labeled = 0
+        first_entity = 0
+        seen: set[tuple[str, int]] = set()
+        for _ in range(64):
+            if cur_id == 0:
+                break
+            resolved = self._resolve_node_record(cur_ns, cur_id)
+            if resolved is None:
+                break
+            cur_ns, rec = resolved
+            key = (cur_ns.prefix, cur_id)
+            if key in seen:
+                break
+            seen.add(key)
+            if rec.top_level_node_id != 0:
+                return int(rec.top_level_node_id)
+            if first_entity == 0 and rec.spec.entity_id != 0:
+                first_entity = int(rec.spec.entity_id)
+            if rec.spec.label != 0:
+                top_labeled = int(rec.spec.node_id)
+            cur_id = rec.spec.parent_id
+        if top_labeled != 0 and top_labeled != node_id:
+            return top_labeled
+        if first_entity != 0:
+            return first_entity
+        return top_labeled if top_labeled != 0 else node_id
+
+    def _node_diffuse_luminance(self, ns: _NamespaceState, rec: _NodeRecord) -> float:
+        """Return sRGB diffuse luminance [0..1] for Ogre2-compatible ambient thermal variation."""
+        if rec.spec.material_id != 0:
+            mrec = self._resolve_material_record(ns, rec.spec.material_id)
+            if mrec is not None:
+                d = mrec.spec.diffuse
+                return max(0.0, min(1.0, 0.299 * float(d[0]) + 0.587 * float(d[1]) + 0.114 * float(d[2])))
+        return 0.5
+
+    def _refresh_world_sensor_metadata(self) -> None:
+        """Refresh inherited thermal/label/group metadata on all world objects and build
+        deterministic 1-based panoptic/bbox instance IDs grouped by (label, top_level_group_id)."""
+        if not self._sensor_meta_dirty:
+            return
+        self._sensor_meta_dirty = False
+        world = self.namespaces.get("world")
+        self._panoptic_group_to_inst.clear()
+        self._panoptic_inst_to_group.clear()
+        if world is None:
+            return
+
+        # 1. Collect all unique labeled groups deterministically (sorted for frame stability)
+        groups: set[tuple[int, int]] = set()
+        node_info: dict[int, tuple[int, int, bool, float]] = {}
+        for nid, rec in world.nodes.items():
+            eff_label = self._effective_node_label(world, nid) & 0xFF
+            has_t, temp_k, _turi, _tmin, _tmax, _aroots = self._effective_node_temperature(world, nid)
+            grp_id = self._effective_top_level_group_id(world, nid) if eff_label > 0 else 0
+            if eff_label > 0:
+                groups.add((eff_label, grp_id))
+            node_info[nid] = (eff_label, grp_id, has_t, temp_k)
+
+        for idx, gkey in enumerate(sorted(groups), start=1):
+            inst_id = idx & 0xFFFF
+            if inst_id == 0:
+                inst_id = 1
+            self._panoptic_group_to_inst[gkey] = inst_id
+            self._panoptic_inst_to_group[inst_id] = gkey
+
+        # 2. Tag Object.color = (temp_or_gray, has_temp, label, inst_id) and pass_index = inst_id
+        for nid, rec in world.nodes.items():
+            eff_label, grp_id, has_t, temp_k = node_info[nid]
+            inst_id = self._panoptic_group_to_inst.get((eff_label, grp_id), 0) if eff_label > 0 else 0
+            r_val = float(temp_k) if has_t else self._node_diffuse_luminance(world, rec)
+            has_val = 1.0 if has_t else 0.0
+            col = (r_val, has_val, float(eff_label), float(inst_id))
+            try:
+                if rec.root_obj is not None:
+                    rec.root_obj.color = col
+                    rec.root_obj.pass_index = inst_id
+            except ReferenceError:
+                pass
+            for mobj in rec.mesh_objs:
+                try:
+                    mobj.color = col
+                    mobj.pass_index = inst_id
+                except ReferenceError:
+                    pass
+
     def _tag_sensor_metadata_on_obj(self, obj: bpy.types.Object, spec: NodeUpsert) -> None:
-        """Store temperature, has_temperature, semantic label, and instance_id on Object.color & pass_index."""
-        temp = float(spec.temperature) if spec.has_temperature else 0.0
+        """Store initial temperature, has_temperature, semantic label, and instance_id on Object.color & pass_index."""
+        temp = float(spec.temperature) if spec.has_temperature else 0.5
         has_temp = 1.0 if spec.has_temperature else 0.0
-        label = float(spec.label)
-        inst_id = int(spec.node_id & 0x7FFF)
+        label = float(spec.label & 0xFF)
+        inst_id = int(spec.node_id & 0x7FFF) if spec.label != 0 else 0
         obj.color = (temp, has_temp, label, float(inst_id))
         obj.pass_index = inst_id
 
@@ -3659,12 +4022,29 @@ class BlenderV2Server:
             ns.collection.objects.link(root_obj)
 
         # Record reverse-lookup & original materials for clean visual flag overrides
+        nprops = _props_dict(spec.properties)
+        lr_val = _prop_float(nprops, "laser_retro")
+        has_lr = lr_val is not None
+        lr_clamped = max(0.0, min(2000.0, float(lr_val))) if lr_val is not None else 0.0
+        tmap_uri = _prop_str(nprops, "temperature_map_uri", "")
+        tmin_val = _prop_float(nprops, "temperature_min", 0.0) or 0.0
+        tmax_val = _prop_float(nprops, "temperature_max", 0.0) or 0.0
+        top_nid = _prop_int(nprops, "top_level_node_id", 0) or 0
+
         rec = _NodeRecord(
             spec=spec,
             namespace_prefix=ns.prefix,
             root_obj=root_obj,
             mesh_objs=mesh_objs,
+            has_laser_retro=has_lr,
+            laser_retro=lr_clamped,
+            temperature_map_uri=tmap_uri,
+            temperature_min=float(tmin_val),
+            temperature_max=float(tmax_val),
+            top_level_node_id=int(top_nid),
+            asset_roots=list(asset_roots),
         )
+        self._sensor_meta_dirty = True
         self._obj_to_node[root_obj.name] = (ns.prefix, spec.node_id)
         self._tag_sensor_metadata_on_obj(root_obj, spec)
         for mobj in mesh_objs:
@@ -5057,6 +5437,811 @@ class BlenderV2Server:
         finally:
             bpy.data.images.remove(img)
 
+    @contextlib.contextmanager
+    def _override_camera_background(
+        self,
+        scene: bpy.types.Scene,
+        bg_rgba: Optional[tuple[float, float, float, float]],
+    ):
+        """Temporarily override camera-ray world background color while preserving scene IBL."""
+        if bg_rgba is None or scene.world is None or not scene.world.use_nodes:
+            yield
+            return
+        nt = scene.world.node_tree
+        out_node = None
+        for node in nt.nodes:
+            if node.type == "OUTPUT_WORLD":
+                out_node = node
+                break
+        if out_node is None:
+            yield
+            return
+
+        orig_sockets = [lk.from_socket for lk in out_node.inputs["Surface"].links]
+        bg_lin = _srgb_to_linear_rgb(bg_rgba)
+        lp = nt.nodes.new("ShaderNodeLightPath")
+        bg_cam = nt.nodes.new("ShaderNodeBackground")
+        bg_cam.inputs["Color"].default_value = (*bg_lin, 1.0)
+        bg_cam.inputs["Strength"].default_value = 1.0
+        mix = nt.nodes.new("ShaderNodeMixShader")
+        for lk in list(out_node.inputs["Surface"].links):
+            nt.links.remove(lk)
+        nt.links.new(lp.outputs["Is Camera Ray"], mix.inputs["Fac"])
+        if orig_sockets:
+            nt.links.new(orig_sockets[0], mix.inputs[1])
+        nt.links.new(bg_cam.outputs["Background"], mix.inputs[2])
+        nt.links.new(mix.outputs["Shader"], out_node.inputs["Surface"])
+        try:
+            yield
+        finally:
+            try:
+                for lk in list(out_node.inputs["Surface"].links):
+                    nt.links.remove(lk)
+                nt.nodes.remove(mix)
+                nt.nodes.remove(bg_cam)
+                nt.nodes.remove(lp)
+                if orig_sockets:
+                    nt.links.new(orig_sockets[0], out_node.inputs["Surface"])
+            except Exception:
+                self._world_dirty = True
+
+    @contextlib.contextmanager
+    def _configure_sensor_camera_for_trigger(
+        self,
+        scene: bpy.types.Scene,
+        srec: _SensorRecord,
+        w: int,
+        h: int,
+        rw: int,
+        rh: int,
+        sprops: dict[str, PropertyKV],
+    ):
+        """Configure sensor camera intrinsics (HFOV, aspect_ratio, custom projection_matrix)
+        for one trigger and yield the active 4x4 OpenGL projection matrix, restoring on exit."""
+        cam_data = srec.cam_obj.data
+        r = scene.render
+        spec = srec.spec
+
+        saved_cam = (
+            cam_data.type,
+            cam_data.sensor_fit,
+            cam_data.lens_unit,
+            cam_data.angle,
+            cam_data.ortho_scale,
+            cam_data.shift_x,
+            cam_data.shift_y,
+            cam_data.clip_start,
+            cam_data.clip_end,
+            r.pixel_aspect_x,
+            r.pixel_aspect_y,
+        )
+        saved_pano = (
+            getattr(cam_data, "panorama_type", None),
+            getattr(cam_data, "longitude_min", None),
+            getattr(cam_data, "longitude_max", None),
+            getattr(cam_data, "latitude_min", None),
+            getattr(cam_data, "latitude_max", None),
+        )
+
+        try:
+            self._configure_blender_camera(
+                cam_data, spec.hfov, spec.near_clip, spec.far_clip, spec.is_orthographic
+            )
+            cam_data.shift_x = 0.0
+            cam_data.shift_y = 0.0
+            r.pixel_aspect_x = 1.0
+            r.pixel_aspect_y = 1.0
+
+            nat_aspect = float(rw) / float(max(1, rh))
+            aspect_ov = _prop_float(sprops, "aspect_ratio")
+            if aspect_ov is not None and aspect_ov > 1e-4:
+                r.pixel_aspect_x = 1.0
+                r.pixel_aspect_y = nat_aspect / float(aspect_ov)
+
+            custom_proj: Optional[Matrix] = None
+            proj_bytes = _prop_bytes(sprops, "projection_matrix")
+            if proj_bytes is not None and len(proj_bytes) >= 64:
+                vals = struct.unpack("<16f", proj_bytes[:64])
+                p00, p01, p02, p03 = vals[0], vals[1], vals[2], vals[3]
+                p10, p11, p12, p13 = vals[4], vals[5], vals[6], vals[7]
+                p20, p21, p22, p23 = vals[8], vals[9], vals[10], vals[11]
+                p30, p31, p32, p33 = vals[12], vals[13], vals[14], vals[15]
+                if abs(p00) > 1e-6 and abs(p11) > 1e-6 and abs(p32) > 0.5:
+                    hfov_p = max(0.01, min(math.pi - 0.01, 2.0 * math.atan(1.0 / abs(p00))))
+                    eff_aspect = abs(p11 / p00)
+                    cam_data.type = "PERSP"
+                    cam_data.sensor_fit = "HORIZONTAL"
+                    cam_data.lens_unit = "FOV"
+                    cam_data.angle = hfov_p
+                    r.pixel_aspect_x = 1.0
+                    r.pixel_aspect_y = nat_aspect / max(1e-4, eff_aspect)
+                    cam_data.shift_x = 0.5 * p02
+                    cam_data.shift_y = 0.5 * p12 / max(1e-4, eff_aspect)
+                    if p22 < -1.0001 and p23 < -1e-6:
+                        n_est = p23 / (p22 - 1.0)
+                        f_est = p23 / (p22 + 1.0)
+                        if 0.001 < n_est < f_est < 1e7:
+                            cam_data.clip_start = n_est
+                            cam_data.clip_end = f_est
+                    custom_proj = Matrix(
+                        (
+                            (p00, p01, p02, p03),
+                            (p10, p11, p12, p13),
+                            (p20, p21, p22, p23),
+                            (p30, p31, p32, p33),
+                        )
+                    )
+
+            if custom_proj is not None:
+                proj_mat = custom_proj
+            else:
+                bpy.context.view_layer.update()
+                dg = bpy.context.evaluated_depsgraph_get()
+                proj_mat = srec.cam_obj.calc_matrix_camera(
+                    dg,
+                    x=max(1, w),
+                    y=max(1, h),
+                    scale_x=r.pixel_aspect_x,
+                    scale_y=r.pixel_aspect_y,
+                )
+            yield proj_mat
+        finally:
+            (
+                cam_data.type,
+                cam_data.sensor_fit,
+                cam_data.lens_unit,
+                cam_data.angle,
+                cam_data.ortho_scale,
+                cam_data.shift_x,
+                cam_data.shift_y,
+                cam_data.clip_start,
+                cam_data.clip_end,
+                r.pixel_aspect_x,
+                r.pixel_aspect_y,
+            ) = saved_cam
+            if saved_pano[0] is not None and hasattr(cam_data, "panorama_type"):
+                try:
+                    cam_data.panorama_type = saved_pano[0]
+                except Exception:
+                    pass
+            for attr, val in zip(
+                ("longitude_min", "longitude_max", "latitude_min", "latitude_max"),
+                saved_pano[1:],
+            ):
+                if val is not None and hasattr(cam_data, attr):
+                    try:
+                        setattr(cam_data, attr, val)
+                    except Exception:
+                        pass
+
+    def _get_thermal_map_material(
+        self,
+        uri: str,
+        tmin: float,
+        tmax: float,
+        asset_roots: list[str],
+    ) -> Optional[bpy.types.Material]:
+        """Return a cached emission material mapping heat-signature texture R in [0..1]
+        linearly into [tmin, tmax] Kelvin in R, with G=1.0 (is_heat_source), B=0.0."""
+        resolved = self._resolve_asset_uri(uri, asset_roots)
+        if not resolved:
+            return None
+        key = (resolved, round(float(tmin), 4), round(float(tmax), 4))
+        existing = self._thermal_map_mats.get(key)
+        if existing is not None:
+            try:
+                _ = existing.name
+                return existing
+            except ReferenceError:
+                self._thermal_map_mats.pop(key, None)
+
+        img = self._load_texture(
+            AssetRef(uri=resolved, kind=ASSET_TEXTURE_2D), asset_roots, "Non-Color"
+        )
+        if img is None:
+            return None
+
+        mat = bpy.data.materials.new(name=f"_GzV2ThermalMap_{self._uid}")
+        self._uid += 1
+        mat.use_nodes = True
+        nt = mat.node_tree
+        nt.nodes.clear()
+        out = nt.nodes.new("ShaderNodeOutputMaterial")
+        tex = nt.nodes.new("ShaderNodeTexImage")
+        tex.image = img
+        sep = nt.nodes.new("ShaderNodeSeparateColor")
+        mr = nt.nodes.new("ShaderNodeMapRange")
+        mr.clamp = True
+        mr.inputs["From Min"].default_value = 0.0
+        mr.inputs["From Max"].default_value = 1.0
+        mr.inputs["To Min"].default_value = float(tmin)
+        mr.inputs["To Max"].default_value = float(tmax)
+        comb = nt.nodes.new("ShaderNodeCombineColor")
+        comb.inputs["Green"].default_value = 1.0
+        comb.inputs["Blue"].default_value = 0.0
+        em = nt.nodes.new("ShaderNodeEmission")
+        em.inputs["Strength"].default_value = 1.0
+
+        nt.links.new(tex.outputs["Color"], sep.inputs["Color"])
+        nt.links.new(sep.outputs["Red"], mr.inputs["Value"])
+        nt.links.new(mr.outputs["Result"], comb.inputs["Red"])
+        nt.links.new(comb.outputs["Color"], em.inputs["Color"])
+        nt.links.new(em.outputs["Emission"], out.inputs["Surface"])
+        mat.use_fake_user = True
+        self._thermal_map_mats[key] = mat
+        return mat
+
+    @staticmethod
+    def _get_or_build_wide_angle_lut(
+        srec: _SensorRecord,
+        w: int,
+        h: int,
+        sprops: dict[str, PropertyKV],
+        use_equirect: bool,
+    ) -> dict:
+        """Build & cache vectorized NumPy WideAngleCamera projection LUT matching
+        gz-rendering CameraLens + wide_lens_map_fp.glsl."""
+        spec = srec.spec
+        lens_type = _prop_int(sprops, "lens_type", LENS_GNOMONIC)
+        if lens_type is None:
+            lens_type = LENS_GNOMONIC
+
+        # Exact CameraLens::SetType defaults
+        preset_map = {
+            LENS_GNOMONIC: (1.0, 1.0, 0.0, 1.0, LENS_FUN_TAN),
+            LENS_STEREOGRAPHIC: (2.0, 2.0, 0.0, 1.0, LENS_FUN_TAN),
+            LENS_EQUIDISTANT: (1.0, 1.0, 0.0, 1.0, LENS_FUN_IDENTITY),
+            LENS_EQUISOLID_ANGLE: (2.0, 2.0, 0.0, 1.0, LENS_FUN_SIN),
+            LENS_ORTHOGRAPHIC: (1.0, 1.0, 0.0, 1.0, LENS_FUN_SIN),
+            LENS_CUSTOM: (1.0, 1.0, 0.0, 1.0, LENS_FUN_IDENTITY),
+        }
+        p_c1, p_c2, p_c3, p_f, p_fun = preset_map.get(
+            int(lens_type), (1.0, 1.0, 0.0, 1.0, LENS_FUN_TAN)
+        )
+        c1 = float(_prop_float(sprops, "lens_c1", p_c1))
+        c2 = float(_prop_float(sprops, "lens_c2", p_c2))
+        c3 = float(_prop_float(sprops, "lens_c3", p_c3))
+        f_val = float(_prop_float(sprops, "lens_f", p_f))
+        fun = int(_prop_int(sprops, "lens_fun", p_fun))
+        if abs(c1) < 1e-6:
+            c1 = 1.0
+        if abs(c2) < 1e-6:
+            c2 = 1.0
+
+        hfov = float(spec.hfov) if spec.hfov > 1e-4 else math.radians(180.0)
+        cutoff = float(_prop_float(sprops, "lens_cutoff_angle", math.pi * 0.5))
+        scale_to_hfov = bool(_prop_bool(sprops, "lens_scale_to_hfov", True))
+        aspect_ov = _prop_float(sprops, "aspect_ratio")
+        ratio = float(aspect_ov) if (aspect_ov is not None and aspect_ov > 1e-4) else (float(w) / float(max(1, h)))
+
+        lut_key = (
+            w,
+            h,
+            int(lens_type),
+            round(c1, 6),
+            round(c2, 6),
+            round(c3, 6),
+            round(f_val, 6),
+            fun,
+            round(hfov, 6),
+            round(cutoff, 6),
+            scale_to_hfov,
+            round(ratio, 6),
+            bool(use_equirect),
+        )
+        if srec.wide_lut_key == lut_key and srec.wide_lut is not None:
+            return srec.wide_lut
+
+        def _apply_fun_scalar(x: float) -> float:
+            if fun == LENS_FUN_SIN:
+                return math.sin(x)
+            if fun == LENS_FUN_TAN:
+                return math.tan(x)
+            return x
+
+        if scale_to_hfov:
+            denom = c1 * _apply_fun_scalar((hfov * 0.5) / c2 + c3)
+            f_eff = (1.0 / denom) if abs(denom) > 1e-6 else f_val
+        else:
+            f_eff = f_val
+
+        px = np.arange(w, dtype=np.float64)
+        py = np.arange(h, dtype=np.float64)
+        dx = (2.0 * (px + 0.5) / float(w) - 1.0)[None, :]
+        dy = ((1.0 - 2.0 * (py + 0.5) / float(h)) / ratio)[:, None]
+        dx_g, dy_g = np.broadcast_arrays(dx, dy)
+        r_g = np.hypot(dx_g, dy_g)
+        r_safe = np.maximum(r_g, 1e-12)
+
+        param = r_g / (c1 * f_eff)
+        if fun == LENS_FUN_SIN:
+            valid_dom = np.abs(param) <= 1.0
+            raw_theta = np.arcsin(np.clip(param, -1.0, 1.0))
+        elif fun == LENS_FUN_TAN:
+            valid_dom = np.ones_like(r_g, dtype=bool)
+            raw_theta = np.arctan(param)
+        else:
+            valid_dom = np.ones_like(r_g, dtype=bool)
+            raw_theta = param
+        theta = (raw_theta - c3) * c2
+
+        param2 = cutoff / c2 + c3
+        cut_radius = c1 * f_eff * _apply_fun_scalar(param2)
+        if not math.isfinite(cut_radius) or cut_radius <= 0.0:
+            cut_radius = 1e6
+        t_sm = np.clip((r_g - (cut_radius - 0.02)) / 0.02, 0.0, 1.0)
+        smooth = t_sm * t_sm * (3.0 - 2.0 * t_sm)
+        atten = np.where(valid_dom & (theta >= -1e-6) & (theta <= cutoff + 0.05), 1.0 - smooth, 0.0).astype(np.float32)
+
+        sin_th = np.sin(theta)
+        cos_th = np.cos(theta)
+        # OpenGL / Blender camera local ray (+X right, +Y up, -Z forward)
+        rx = np.where(r_g > 1e-10, sin_th * (dx_g / r_safe), 0.0)
+        ry = np.where(r_g > 1e-10, sin_th * (dy_g / r_safe), 0.0)
+        rz = -cos_th
+
+        if use_equirect:
+            lon = np.arctan2(rx, -rz)
+            lat = np.arcsin(np.clip(ry, -1.0, 1.0))
+            u = ((lon + math.pi) / (2.0 * math.pi)).astype(np.float32)
+            v = ((0.5 * math.pi - lat) / math.pi).astype(np.float32)
+            lut = {"mode": "equirect", "u": u, "v": v, "atten": atten}
+        else:
+            ax = np.abs(rx)
+            ay = np.abs(ry)
+            az = np.abs(rz)
+            face = np.zeros((h, w), dtype=np.int8)
+            u = np.zeros((h, w), dtype=np.float32)
+            v = np.zeros((h, w), dtype=np.float32)
+
+            m_z = (az >= ax) & (az >= ay)
+            m_x = (~m_z) & (ax >= ay)
+            m_y = (~m_z) & (~m_x)
+
+            # Face 0: -Z (front), Face 1: +Z (back)
+            m0 = m_z & (rz <= 0.0)
+            m1 = m_z & (rz > 0.0)
+            # Face 2: +X (right), Face 3: -X (left)
+            m2 = m_x & (rx >= 0.0)
+            m3 = m_x & (rx < 0.0)
+            # Face 4: +Y (up), Face 5: -Y (down)
+            m4 = m_y & (ry >= 0.0)
+            m5 = m_y & (ry < 0.0)
+
+            face[m0] = 0
+            face[m1] = 1
+            face[m2] = 2
+            face[m3] = 3
+            face[m4] = 4
+            face[m5] = 5
+
+            active = atten > 1e-4
+            needed_faces: list[int] = []
+            face_specs = (
+                (0, m0, lambda: (0.5 * (1.0 + rx[m0] / (-rz[m0])), 0.5 * (1.0 - ry[m0] / (-rz[m0])))),
+                (1, m1, lambda: (0.5 * (1.0 - rx[m1] / rz[m1]), 0.5 * (1.0 - ry[m1] / rz[m1]))),
+                (2, m2, lambda: (0.5 * (1.0 + rz[m2] / rx[m2]), 0.5 * (1.0 - ry[m2] / rx[m2]))),
+                (3, m3, lambda: (0.5 * (1.0 + rz[m3] / rx[m3]), 0.5 * (1.0 + ry[m3] / rx[m3]))),
+                (4, m4, lambda: (0.5 * (1.0 + rx[m4] / ry[m4]), 0.5 * (1.0 - rz[m4] / ry[m4]))),
+                (5, m5, lambda: (0.5 * (1.0 - rx[m5] / ry[m5]), 0.5 * (1.0 - rz[m5] / ry[m5]))),
+            )
+            # Verify face 3 & 5 signs cleanly:
+            # Face 3 (-X): -z_f = -rx > 0, x_f = -rz, y_f = ry => u = 0.5*(1 + (-rz)/(-rx)) = 0.5*(1 + rz/rx),
+            #              v = 0.5*(1 - ry/(-rx)) = 0.5*(1 + ry/rx).
+            # Face 5 (-Y): -z_f = -ry > 0, x_f = rx, y_f = -rz => u = 0.5*(1 + rx/(-ry)) = 0.5*(1 - rx/ry),
+            #              v = 0.5*(1 - (-rz)/(-ry)) = 0.5*(1 - rz/ry).
+            face_indices: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
+            for fid, fmask, uv_fn in face_specs:
+                fmask_act = fmask & active
+                if np.any(fmask_act):
+                    needed_faces.append(fid)
+                    fu, fv = uv_fn()
+                    u[fmask] = fu.astype(np.float32)
+                    v[fmask] = fv.astype(np.float32)
+                    ys, xs = np.nonzero(fmask_act)
+                    face_indices[fid] = (ys, xs, u[ys, xs], v[ys, xs])
+
+            lut = {
+                "mode": "cubemap",
+                "needed_faces": needed_faces,
+                "face_indices": face_indices,
+                "atten": atten,
+            }
+
+        srec.wide_lut_key = lut_key
+        srec.wide_lut = lut
+        return lut
+
+    @staticmethod
+    def _mesh_local_points(mobj: bpy.types.Object) -> np.ndarray:
+        """Return (N, 3) float32 local-space vertices (or 8 bound_box corners for large meshes)."""
+        if mobj.type == "MESH" and mobj.data is not None:
+            n_verts = len(mobj.data.vertices)
+            if 0 < n_verts <= 8192:
+                co = np.empty(n_verts * 3, dtype=np.float32)
+                mobj.data.vertices.foreach_get("co", co)
+                return co.reshape((n_verts, 3))
+        return np.array([(float(c[0]), float(c[1]), float(c[2])) for c in mobj.bound_box], dtype=np.float32)
+
+    def _execute_bounding_box_camera(
+        self,
+        scene: bpy.types.Scene,
+        srec: _SensorRecord,
+        w: int,
+        h: int,
+        rw: int,
+        rh: int,
+        sprops: dict[str, PropertyKV],
+        res: SensorResultItem,
+    ) -> None:
+        """Execute BoundingBoxCamera (Visible2D=0, Full2D=1, Box3D=2) with occlusion & multi-link merging."""
+        self._refresh_world_sensor_metadata()
+        spec = srec.spec
+        bbox_type = _prop_int(sprops, "bbox_type", BBOX_VISIBLE_2D)
+        if bbox_type is None:
+            bbox_type = BBOX_VISIBLE_2D
+
+        r = scene.render
+        vl = scene.view_layers[0]
+        world = self.namespaces.get("world")
+
+        with self._configure_sensor_camera_for_trigger(scene, srec, w, h, rw, rh, sprops) as proj_mat:
+            scene.camera = srec.cam_obj
+            r.engine = "BLENDER_EEVEE"
+            r.resolution_x = rw
+            r.resolution_y = rh
+            r.resolution_percentage = 100
+            r.use_compositing = False
+            r.film_transparent = True
+            r.filter_size = 0.01
+            scene.eevee.taa_render_samples = 1
+            vl.material_override = self._seg_override_mat
+            r.use_file_extension = False
+            r.filepath = self._exr_path
+            r.image_settings.file_format = "OPEN_EXR"
+            r.image_settings.color_mode = "RGBA"
+            r.image_settings.color_depth = "32"
+            r.image_settings.exr_codec = "NONE"
+
+            with self._apply_visibility_mask(spec.visibility_mask, for_raycast=False, for_sensor=True):
+                bpy.context.view_layer.update()
+                with _suppress_stdout(not self.verbose):
+                    bpy.ops.render.render(write_still=True)
+
+                rgba = self._read_exr_rgba()[::-1, :, :][:h, :w, :]
+                hit = rgba[:, :, 3] > 0.5
+                pix_labels = np.where(hit, np.rint(np.maximum(0.0, rgba[:, :, 0])), 0.0).astype(np.int32)
+                pix_insts = np.where(hit, np.rint(np.maximum(0.0, rgba[:, :, 1])), 0.0).astype(np.int32)
+                fg = hit & (pix_labels > 0) & (pix_insts > 0)
+                vis_insts = [int(v) for v in np.unique(pix_insts[fg])]
+
+                boxes: list[BoundingBoxResult] = []
+                if bbox_type == BBOX_VISIBLE_2D:
+                    for inst_id in vis_insts:
+                        ginfo = self._panoptic_inst_to_group.get(inst_id)
+                        label = int(ginfo[0]) if ginfo is not None else 0
+                        if label <= 0:
+                            continue
+                        ys, xs = np.nonzero(fg & (pix_insts == inst_id))
+                        if xs.size == 0:
+                            continue
+                        min_x = float(xs.min())
+                        max_x = float(xs.max())
+                        min_y = float(ys.min())
+                        max_y = float(ys.max())
+                        bw = max_x - min_x
+                        bh = max_y - min_y
+                        boxes.append(
+                            BoundingBoxResult(
+                                label=label,
+                                center=(min_x + bw * 0.5, min_y + bh * 0.5, 0.0),
+                                size=(bw, bh, 0.0),
+                                orientation=(0.0, 0.0, 0.0, 1.0),
+                            )
+                        )
+                elif world is not None and vis_insts:
+                    vis_set = set(vis_insts)
+                    inst_to_nodes: dict[int, list[_NodeRecord]] = {}
+                    for rec in world.nodes.values():
+                        if not rec.mesh_objs:
+                            continue
+                        obj_inst = int(rec.root_obj.pass_index) if rec.root_obj is not None else 0
+                        if obj_inst not in vis_set:
+                            for mobj in rec.mesh_objs:
+                                if int(mobj.pass_index) in vis_set:
+                                    obj_inst = int(mobj.pass_index)
+                                    break
+                        if obj_inst in vis_set:
+                            inst_to_nodes.setdefault(obj_inst, []).append(rec)
+
+                    view_mat = srec.cam_obj.matrix_world.inverted()
+
+                    if bbox_type == BBOX_FULL_2D:
+                        proj_np = np.array(proj_mat, dtype=np.float32)
+                        near_z = -max(1e-3, float(srec.cam_obj.data.clip_start))
+                        # 12 edges of Blender's 8-corner bound_box
+                        bb_edges = (
+                            (0, 1), (1, 2), (2, 3), (3, 0),
+                            (4, 5), (5, 6), (6, 7), (7, 4),
+                            (0, 4), (1, 5), (2, 6), (3, 7),
+                        )
+                        for inst_id in vis_insts:
+                            ginfo = self._panoptic_inst_to_group.get(inst_id)
+                            label = int(ginfo[0]) if ginfo is not None else 0
+                            nodes = inst_to_nodes.get(inst_id)
+                            if label <= 0 or not nodes:
+                                continue
+                            min_x, min_y = math.inf, math.inf
+                            max_x, max_y = -math.inf, -math.inf
+                            for rec in nodes:
+                                for mobj in rec.mesh_objs:
+                                    try:
+                                        if mobj.hide_render:
+                                            continue
+                                    except ReferenceError:
+                                        continue
+                                    co = self._mesh_local_points(mobj)
+                                    mv = np.array(view_mat @ mobj.matrix_world, dtype=np.float32)
+                                    pts_v = co @ mv[:3, :3].T + mv[:3, 3]
+                                    front = pts_v[pts_v[:, 2] < near_z]
+                                    if front.shape[0] < pts_v.shape[0]:
+                                        # Clip bounding-box edges straddling the near plane
+                                        bb_co = np.array(
+                                            [(float(c[0]), float(c[1]), float(c[2])) for c in mobj.bound_box],
+                                            dtype=np.float32,
+                                        )
+                                        bb_v = bb_co @ mv[:3, :3].T + mv[:3, 3]
+                                        clipped_pts = []
+                                        for i0, i1 in bb_edges:
+                                            p0, p1 = bb_v[i0], bb_v[i1]
+                                            in0 = p0[2] < near_z
+                                            in1 = p1[2] < near_z
+                                            if in0 != in1:
+                                                dz = float(p1[2] - p0[2])
+                                                if abs(dz) > 1e-7:
+                                                    t = (near_z - float(p0[2])) / dz
+                                                    clipped_pts.append(p0 + t * (p1 - p0))
+                                        if clipped_pts:
+                                            cp = np.asarray(clipped_pts, dtype=np.float32)
+                                            front = np.vstack([front, cp]) if front.shape[0] > 0 else cp
+                                    if front.shape[0] == 0:
+                                        continue
+                                    ones = np.ones((front.shape[0], 1), dtype=np.float32)
+                                    clip = np.hstack([front, ones]) @ proj_np.T
+                                    inv_w = 1.0 / np.maximum(clip[:, 3], 1e-6)
+                                    px_arr = (clip[:, 0] * inv_w + 1.0) * 0.5 * float(w)
+                                    py_arr = (1.0 - clip[:, 1] * inv_w) * 0.5 * float(h)
+                                    min_x = min(min_x, float(px_arr.min()))
+                                    max_x = max(max_x, float(px_arr.max()))
+                                    min_y = min(min_y, float(py_arr.min()))
+                                    max_y = max(max_y, float(py_arr.max()))
+                            if not math.isfinite(min_x):
+                                continue
+                            min_x = max(0.0, min(float(w), min_x))
+                            max_x = max(0.0, min(float(w), max_x))
+                            min_y = max(0.0, min(float(h), min_y))
+                            max_y = max(0.0, min(float(h), max_y))
+                            bw = max_x - min_x
+                            bh = max_y - min_y
+                            if bw > 0.0 and bh > 0.0:
+                                boxes.append(
+                                    BoundingBoxResult(
+                                        label=label,
+                                        center=(min_x + bw * 0.5, min_y + bh * 0.5, 0.0),
+                                        size=(bw, bh, 0.0),
+                                        orientation=(0.0, 0.0, 0.0, 1.0),
+                                    )
+                                )
+                    else:  # BBOX_BOX_3D
+                        q_view = view_mat.to_quaternion()
+                        q_view.normalize()
+                        for inst_id in vis_insts:
+                            ginfo = self._panoptic_inst_to_group.get(inst_id)
+                            if ginfo is None:
+                                continue
+                            label, grp_id = int(ginfo[0]), int(ginfo[1])
+                            nodes = inst_to_nodes.get(inst_id)
+                            if label <= 0 or not nodes:
+                                continue
+                            ref_obj = None
+                            if len(nodes) == 1 and nodes[0].root_obj is not None:
+                                ref_obj = nodes[0].root_obj
+                            else:
+                                grp_rec = world.nodes.get(grp_id)
+                                if grp_rec is not None and grp_rec.root_obj is not None:
+                                    ref_obj = grp_rec.root_obj
+                                elif nodes[0].root_obj is not None:
+                                    ref_obj = nodes[0].root_obj
+                            if ref_obj is None:
+                                continue
+                            loc, rot, _sc = ref_obj.matrix_world.decompose()
+                            rot.normalize()
+                            body_rt = Matrix.Translation(loc) @ rot.to_matrix().to_4x4()
+                            body_inv = body_rt.inverted()
+
+                            bmin = np.array([math.inf, math.inf, math.inf], dtype=np.float64)
+                            bmax = np.array([-math.inf, -math.inf, -math.inf], dtype=np.float64)
+                            for rec in nodes:
+                                for mobj in rec.mesh_objs:
+                                    try:
+                                        if mobj.hide_render:
+                                            continue
+                                    except ReferenceError:
+                                        continue
+                                    co = self._mesh_local_points(mobj)
+                                    rel = np.array(body_inv @ mobj.matrix_world, dtype=np.float32)
+                                    pts_b = co @ rel[:3, :3].T + rel[:3, 3]
+                                    bmin = np.minimum(bmin, pts_b.min(axis=0))
+                                    bmax = np.maximum(bmax, pts_b.max(axis=0))
+                            if not np.all(np.isfinite(bmin)):
+                                continue
+                            lc = 0.5 * (bmin + bmax)
+                            sz = bmax - bmin
+                            wc = body_rt @ Vector((float(lc[0]), float(lc[1]), float(lc[2])))
+                            vc = view_mat @ wc
+                            q_obb = (q_view @ rot).normalized()
+                            boxes.append(
+                                BoundingBoxResult(
+                                    label=label,
+                                    center=(float(vc.x), float(vc.y), float(vc.z)),
+                                    size=(float(sz[0]), float(sz[1]), float(sz[2])),
+                                    orientation=(float(q_obb.x), float(q_obb.y), float(q_obb.z), float(q_obb.w)),
+                                )
+                            )
+
+                res.width = w
+                res.height = h
+                res.bounding_boxes = boxes
+                res.output_mask |= SENSOR_OUT_BOUNDING_BOXES
+
+    def _execute_wide_angle_camera(
+        self,
+        scene: bpy.types.Scene,
+        srec: _SensorRecord,
+        w: int,
+        h: int,
+        sprops: dict[str, PropertyKV],
+        out_mask: int,
+        res: SensorResultItem,
+    ) -> None:
+        """Execute WideAngleCamera via Cycles 1-pass Equirectangular or EEVEE minimal cubemap faces."""
+        spec = srec.spec
+        r = scene.render
+        vl = scene.view_layers[0]
+        cam_data = srec.cam_obj.data
+        use_agx = bool(self._settings.enabled_features & FEATURE_AGX)
+
+        pf = int(spec.pixel_format)
+        need_exr = pf in (PF_FLOAT32_R, PF_FLOAT32_RGB, PF_FLOAT32_RGBA, PF_L16)
+        env_size = _prop_int(sprops, "lens_env_texture_size", 512)
+        env_size = max(64, min(1024, int(env_size if env_size and env_size > 0 else 512)))
+        bg_rgba = _prop_vec4(sprops, "background_color")
+        aa = _prop_int(sprops, "anti_aliasing")
+        samples = max(1, min(64, int(aa))) if (aa is not None and aa > 0) else self.sensor_samples
+
+        is_cycles = r.engine == "CYCLES"
+        use_equirect = is_cycles and hasattr(cam_data, "panorama_type")
+        lut = self._get_or_build_wide_angle_lut(srec, w, h, sprops, use_equirect=use_equirect)
+        atten = lut["atten"]
+
+        saved_cam_mat = srec.cam_obj.matrix_world.copy()
+        with self._configure_sensor_camera_for_trigger(scene, srec, w, h, max(4, w), max(4, h), sprops):
+            scene.camera = srec.cam_obj
+            r.resolution_percentage = 100
+            r.use_compositing = False
+            r.film_transparent = False
+            r.filter_size = 0.01 if samples == 1 else 1.5
+            vl.material_override = None
+            r.use_file_extension = False
+            if is_cycles:
+                scene.cycles.samples = samples
+                scene.cycles.use_denoising = samples >= 2
+            else:
+                scene.eevee.taa_render_samples = samples
+
+            if need_exr:
+                r.filepath = self._exr_path
+                r.image_settings.file_format = "OPEN_EXR"
+                r.image_settings.color_mode = "RGBA"
+                r.image_settings.color_depth = "32"
+                r.image_settings.exr_codec = "NONE"
+            else:
+                r.image_settings.file_format = "TARGA_RAW"
+                r.image_settings.color_mode = "RGBA"
+
+            def _render_view_image(vw: int, vh: int) -> Optional[np.ndarray]:
+                r.resolution_x = vw
+                r.resolution_y = vh
+                r.pixel_aspect_x = 1.0
+                r.pixel_aspect_y = 1.0
+                with _suppress_stdout(not self.verbose):
+                    if need_exr:
+                        bpy.ops.render.render(write_still=True)
+                    else:
+                        bpy.ops.render.render(write_still=False)
+                        bpy.data.images["Render Result"].save_render(self._tga_path)
+                if need_exr:
+                    return self._read_exr_rgba()[::-1, :, :]
+                tga_res = self.bridge.read_tga_rgb(self._tga_path, want_rgba=True)
+                if tga_res is None:
+                    return None
+                tw, th, buf = tga_res
+                return np.frombuffer(buf, dtype=np.uint8).reshape((th, tw, 4))
+
+            try:
+                with self._override_camera_background(scene, bg_rgba):
+                    with self._apply_visibility_mask(spec.visibility_mask, for_raycast=False, for_sensor=True):
+                        if lut["mode"] == "equirect":
+                            cam_data.type = "PANO"
+                            cam_data.panorama_type = "EQUIRECTANGULAR"
+                            cam_data.longitude_min = -math.pi
+                            cam_data.longitude_max = math.pi
+                            cam_data.latitude_min = -0.5 * math.pi
+                            cam_data.latitude_max = 0.5 * math.pi
+                            ew = max(128, min(2048, env_size * 2))
+                            eh = max(64, min(1024, env_size))
+                            src = _render_view_image(ew, eh)
+                            if src is None:
+                                return
+                            sampled = _bilinear_sample_rgb(src, lut["u"], lut["v"], wrap_x=True)
+                        else:
+                            # 90-deg square cubemap faces (only rendering faces referenced by LUT)
+                            cam_data.type = "PERSP"
+                            cam_data.sensor_fit = "HORIZONTAL"
+                            cam_data.lens_unit = "FOV"
+                            cam_data.angle = math.pi * 0.5
+                            cam_data.shift_x = 0.0
+                            cam_data.shift_y = 0.0
+                            face_rots = {
+                                0: Matrix.Identity(4),
+                                1: Matrix.Rotation(math.pi, 4, "Y"),
+                                2: Matrix.Rotation(-math.pi * 0.5, 4, "Y"),
+                                3: Matrix.Rotation(math.pi * 0.5, 4, "Y"),
+                                4: Matrix.Rotation(math.pi * 0.5, 4, "X"),
+                                5: Matrix.Rotation(-math.pi * 0.5, 4, "X"),
+                            }
+                            sampled = np.zeros((h, w, 4), dtype=np.float32)
+                            sampled[:, :, 3] = 1.0 if need_exr else 255.0
+                            for fid in lut["needed_faces"]:
+                                srec.cam_obj.matrix_world = saved_cam_mat @ face_rots[fid]
+                                face_img = _render_view_image(env_size, env_size)
+                                if face_img is None:
+                                    continue
+                                ys, xs, fu, fv = lut["face_indices"][fid]
+                                sampled[ys, xs] = _bilinear_sample_rgb(face_img, fu, fv, wrap_x=False)
+            finally:
+                srec.cam_obj.matrix_world = saved_cam_mat
+
+        # Apply smoothstep circular cutoff attenuation
+        sampled[:, :, :3] *= atten[:, :, None]
+        if need_exr:
+            exp_scale = float(2.0 ** float(scene.view_settings.exposure))
+            lin_rgba = sampled.astype(np.float32, copy=False)
+            if abs(exp_scale - 1.0) > 1e-5:
+                lin_rgba = lin_rgba.copy()
+                lin_rgba[:, :, :3] *= exp_scale
+            lin_rgba[:, :, 3] = 1.0
+            rgb_u8 = self._color.linear_to_srgb_u8(
+                sampled[:, :, :3], use_agx=use_agx, exposure=float(scene.view_settings.exposure)
+            )
+            rgba_u8 = np.empty((h, w, 4), dtype=np.uint8)
+            rgba_u8[:, :, :3] = rgb_u8
+            rgba_u8[:, :, 3] = 255
+            buf, out_pf, out_bits = _convert_rgba_to_pixel_format(
+                rgba_u8, pf, out_mask, lin_rgba=lin_rgba
+            )
+        else:
+            rgba_u8 = np.empty((h, w, 4), dtype=np.uint8)
+            rgba_u8[:, :, :3] = np.clip(np.rint(sampled[:, :, :3]), 0.0, 255.0).astype(np.uint8)
+            rgba_u8[:, :, 3] = 255
+            buf, out_pf, out_bits = _convert_rgba_to_pixel_format(rgba_u8, pf, out_mask)
+
+        res.width = w
+        res.height = h
+        res.rgb_data = buf
+        res.pixel_format = out_pf
+        res.output_mask |= out_bits
+
     def _handle_sensor_batch(self, payload: bytes) -> bytes:
         trig = decode_sensor_batch_trigger(payload)
         batch_res = SensorBatchResult(world_epoch=self.world_epoch)
@@ -5082,6 +6267,8 @@ class BlenderV2Server:
             r.resolution_x,
             r.resolution_y,
             r.resolution_percentage,
+            r.pixel_aspect_x,
+            r.pixel_aspect_y,
             r.use_file_extension,
             r.filepath,
             r.image_settings.file_format,
@@ -5117,6 +6304,8 @@ class BlenderV2Server:
                 r.resolution_x,
                 r.resolution_y,
                 r.resolution_percentage,
+                r.pixel_aspect_x,
+                r.pixel_aspect_y,
                 r.use_file_extension,
                 r.filepath,
                 r.image_settings.file_format,
@@ -5145,6 +6334,7 @@ class BlenderV2Server:
         t0 = time.perf_counter()
         spec = srec.spec
         out_mask = trig.output_mask if trig.output_mask != 0 else spec.output_mask
+        sprops = _props_dict(spec.properties)
 
         res = SensorResultItem(sensor_id=spec.sensor_id, kind=spec.kind)
 
@@ -5162,77 +6352,137 @@ class BlenderV2Server:
         use_agx = bool(self._settings.enabled_features & FEATURE_AGX)
 
         if spec.kind == SENSOR_CAMERA:
-            want_rgba = bool(out_mask & SENSOR_OUT_RGBA) or (spec.pixel_format == PF_R8G8B8A8)
-            scene.camera = srec.cam_obj
-            r.resolution_x = rw
-            r.resolution_y = rh
-            r.resolution_percentage = 100
-            r.use_compositing = False
-            r.film_transparent = False
-            r.filter_size = 1.5
-            vl.material_override = None
-            r.use_file_extension = False
-            r.image_settings.file_format = "TARGA_RAW"
-            r.image_settings.color_mode = "RGBA"
-            if r.engine == "CYCLES":
-                scene.cycles.samples = self.sensor_samples
-                scene.cycles.use_denoising = self.sensor_samples >= 2
-            else:
-                scene.eevee.taa_render_samples = self.sensor_samples
+            pf = int(spec.pixel_format)
+            need_exr = pf in (PF_FLOAT32_R, PF_FLOAT32_RGB, PF_FLOAT32_RGBA, PF_L16)
+            bg_rgba = _prop_vec4(sprops, "background_color")
+            aa = _prop_int(sprops, "anti_aliasing")
+            samples = max(1, min(64, int(aa))) if (aa is not None and aa > 0) else self.sensor_samples
 
-            with self._apply_visibility_mask(spec.visibility_mask, for_raycast=False, for_sensor=True):
-                with _suppress_stdout(not self.verbose):
-                    bpy.ops.render.render(write_still=False)
-                    bpy.data.images["Render Result"].save_render(self._tga_path)
+            with self._configure_sensor_camera_for_trigger(scene, srec, w, h, rw, rh, sprops):
+                scene.camera = srec.cam_obj
+                r.resolution_x = rw
+                r.resolution_y = rh
+                r.resolution_percentage = 100
+                r.use_compositing = False
+                r.film_transparent = False
+                r.filter_size = 0.01 if samples == 1 else 1.5
+                vl.material_override = None
+                r.use_file_extension = False
+                if need_exr:
+                    r.filepath = self._exr_path
+                    r.image_settings.file_format = "OPEN_EXR"
+                    r.image_settings.color_mode = "RGBA"
+                    r.image_settings.color_depth = "32"
+                    r.image_settings.exr_codec = "NONE"
+                else:
+                    r.image_settings.file_format = "TARGA_RAW"
+                    r.image_settings.color_mode = "RGBA"
+                if r.engine == "CYCLES":
+                    scene.cycles.samples = samples
+                    scene.cycles.use_denoising = samples >= 2
+                else:
+                    scene.eevee.taa_render_samples = samples
 
-            tga_res = self.bridge.read_tga_rgb(self._tga_path, want_rgba=want_rgba)
-            if tga_res is not None:
-                tw, th, buf = tga_res
-                if tw != w or th != h:
-                    ch = 4 if want_rgba else 3
-                    arr = np.frombuffer(buf, dtype=np.uint8).reshape((th, tw, ch))[:h, :w, :]
-                    buf = np.ascontiguousarray(arr).tobytes()
+                with self._override_camera_background(scene, bg_rgba):
+                    with self._apply_visibility_mask(spec.visibility_mask, for_raycast=False, for_sensor=True):
+                        with _suppress_stdout(not self.verbose):
+                            if need_exr:
+                                bpy.ops.render.render(write_still=True)
+                            else:
+                                bpy.ops.render.render(write_still=False)
+                                bpy.data.images["Render Result"].save_render(self._tga_path)
+
+            if need_exr:
+                lin_top = self._read_exr_rgba()[::-1, :, :][:h, :w, :]
+                exp_val = float(scene.view_settings.exposure)
+                exp_scale = float(2.0 ** exp_val)
+                lin_scaled = lin_top.copy()
+                if abs(exp_scale - 1.0) > 1e-5:
+                    lin_scaled[:, :, :3] *= exp_scale
+                lin_scaled[:, :, 3] = 1.0
+                rgb_u8 = self._color.linear_to_srgb_u8(
+                    lin_top[:, :, :3], use_agx=use_agx, exposure=exp_val
+                )
+                rgba_u8 = np.empty((h, w, 4), dtype=np.uint8)
+                rgba_u8[:, :, :3] = rgb_u8
+                rgba_u8[:, :, 3] = 255
+                buf, out_pf, out_bits = _convert_rgba_to_pixel_format(
+                    rgba_u8, pf, out_mask, lin_rgba=lin_scaled
+                )
                 res.width = w
                 res.height = h
                 res.rgb_data = buf
-                res.pixel_format = PF_R8G8B8A8 if want_rgba else PF_R8G8B8
-                res.output_mask = SENSOR_OUT_RGBA if want_rgba else SENSOR_OUT_RGB
+                res.pixel_format = out_pf
+                res.output_mask |= out_bits
+            else:
+                tga_res = self.bridge.read_tga_rgb(self._tga_path, want_rgba=True)
+                if tga_res is not None:
+                    tw, th, raw_buf = tga_res
+                    rgba_u8 = np.frombuffer(raw_buf, dtype=np.uint8).reshape((th, tw, 4))[:h, :w, :]
+                    buf, out_pf, out_bits = _convert_rgba_to_pixel_format(rgba_u8, pf, out_mask)
+                    res.width = w
+                    res.height = h
+                    res.rgb_data = buf
+                    res.pixel_format = out_pf
+                    res.output_mask |= out_bits
 
         elif spec.kind in (SENSOR_DEPTH_CAMERA, SENSOR_RGBD_CAMERA):
             want_depth = (out_mask == 0) or bool(out_mask & SENSOR_OUT_DEPTH)
             want_rgb = (spec.kind == SENSOR_RGBD_CAMERA and out_mask == 0) or bool(out_mask & SENSOR_OUT_RGB)
             want_rgba = bool(out_mask & SENSOR_OUT_RGBA)
+            bg_rgba = _prop_vec4(sprops, "background_color")
+            aa = _prop_int(sprops, "anti_aliasing")
+            rgb_samples = max(1, min(64, int(aa))) if (aa is not None and aa > 0) else self.sensor_samples
 
-            depth_near = spec.depth_near if spec.depth_near > 0.0 else max(1e-3, spec.near_clip)
-            depth_far = spec.depth_far if spec.depth_far > depth_near else max(depth_near + 0.1, spec.far_clip)
-            srec.cam_obj.data.clip_start = max(0.002, min(0.05, depth_near * 0.1))
-            srec.cam_obj.data.clip_end = max(depth_far * 1.1, depth_near + 1.0)
+            near_clip = max(0.002, float(spec.near_clip) if spec.near_clip > 0.0 else 0.05)
+            far_clip = max(near_clip + 1.0, float(spec.far_clip) if spec.far_clip > near_clip else 500.0)
+            depth_near = float(spec.depth_near) if spec.depth_near > 0.0 else near_clip
+            depth_far = float(spec.depth_far) if spec.depth_far > depth_near else max(depth_near + 0.1, far_clip)
 
-            scene.camera = srec.cam_obj
-            r.resolution_x = rw
-            r.resolution_y = rh
-            r.resolution_percentage = 100
-            r.use_file_extension = False
-            r.filepath = self._exr_path
-            r.image_settings.file_format = "OPEN_EXR"
-            r.image_settings.color_mode = "RGBA"
-            r.image_settings.color_depth = "32"
-            r.image_settings.exr_codec = "NONE"
-            r.film_transparent = False
-            r.filter_size = 1.5
-            vl.use_pass_z = True
-            vl.material_override = None
-            r.use_compositing = True
-            scene.compositing_node_group = self._ensure_depth_comp_tree(scene)
-            if r.engine == "CYCLES":
-                scene.cycles.samples = 1 if not (want_rgb or want_rgba) else self.sensor_samples
-                scene.cycles.use_denoising = (want_rgb or want_rgba) and (self.sensor_samples >= 2)
-            else:
-                scene.eevee.taa_render_samples = 1 if not (want_rgb or want_rgba) else self.sensor_samples
+            with self._configure_sensor_camera_for_trigger(scene, srec, w, h, rw, rh, sprops) as proj_mat:
+                # Cover both camera clip range and depth clip range so near-clipped objects
+                # rasterize cleanly into -inf rather than disappearing behind clip_start.
+                srec.cam_obj.data.clip_start = max(0.001, min(near_clip, depth_near) * 0.1)
+                srec.cam_obj.data.clip_end = max(far_clip, depth_far) * 1.1
 
-            with self._apply_visibility_mask(spec.visibility_mask, for_raycast=False, for_sensor=True):
-                with _suppress_stdout(not self.verbose):
-                    bpy.ops.render.render(write_still=True)
+                p00 = float(proj_mat[0][0])
+                p02 = float(proj_mat[0][2])
+                p11 = float(proj_mat[1][1])
+                p12 = float(proj_mat[1][2])
+                slopes_key = (w, h, round(p00, 6), round(p02, 6), round(p11, 6), round(p12, 6))
+                if srec.depth_slopes_key != slopes_key and abs(p00) > 1e-6 and abs(p11) > 1e-6:
+                    x_ndc = 2.0 * (np.arange(w, dtype=np.float32) + 0.5) / float(w) - 1.0
+                    y_ndc = 1.0 - 2.0 * (np.arange(h, dtype=np.float32) + 0.5) / float(h)
+                    srec.kx_sq = ((x_ndc + p02) / p00) ** 2
+                    srec.ky_sq = ((y_ndc + p12) / p11) ** 2
+                    srec.depth_slopes_key = slopes_key
+
+                scene.camera = srec.cam_obj
+                r.resolution_x = rw
+                r.resolution_y = rh
+                r.resolution_percentage = 100
+                r.use_file_extension = False
+                r.filepath = self._exr_path
+                r.image_settings.file_format = "OPEN_EXR"
+                r.image_settings.color_mode = "RGBA"
+                r.image_settings.color_depth = "32"
+                r.image_settings.exr_codec = "NONE"
+                r.film_transparent = False
+                r.filter_size = 1.5 if (want_rgb or want_rgba) else 0.01
+                vl.use_pass_z = True
+                vl.material_override = None
+                r.use_compositing = True
+                scene.compositing_node_group = self._ensure_depth_comp_tree(scene)
+                if r.engine == "CYCLES":
+                    scene.cycles.samples = 1 if not (want_rgb or want_rgba) else rgb_samples
+                    scene.cycles.use_denoising = (want_rgb or want_rgba) and (rgb_samples >= 2)
+                else:
+                    scene.eevee.taa_render_samples = 1 if not (want_rgb or want_rgba) else rgb_samples
+
+                with self._override_camera_background(scene, bg_rgba):
+                    with self._apply_visibility_mask(spec.visibility_mask, for_raycast=False, for_sensor=True):
+                        with _suppress_stdout(not self.verbose):
+                            bpy.ops.render.render(write_still=True)
 
             rgba = self._read_exr_rgba()
             rgba_top = rgba[::-1, :, :][:h, :w, :]
@@ -5241,104 +6491,187 @@ class BlenderV2Server:
 
             if want_depth:
                 z = rgba_top[:, :, 3].astype(np.float32, copy=True)
-                far_mask = (z >= 1e9) | ~np.isfinite(z)
+                far_mask = (z >= 1e9) | ~np.isfinite(z) | (z <= 0.0)
+                far_limit = max(0.0, depth_far - 1e-6)
                 if srec.kx_sq is not None and srec.ky_sq is not None and srec.kx_sq.size == w and srec.ky_sq.size == h:
                     r2 = (z * z) * (1.0 + srec.kx_sq[None, :] + srec.ky_sq[:, None])
-                    far_mask |= r2 > (depth_far * depth_far)
+                    far_mask |= r2 > (far_limit * far_limit)
                 else:
-                    far_mask |= z > depth_far
-                near_mask = (~far_mask) & (z < depth_near)
+                    far_mask |= z > far_limit
+                near_mask = (~far_mask) & (z < (depth_near + 1e-6))
                 z[far_mask] = np.float32(np.inf)
                 z[near_mask] = np.float32(-np.inf)
                 res.depth_data = np.ascontiguousarray(z.ravel(), dtype="<f4")
                 res.output_mask |= SENSOR_OUT_DEPTH
 
             if want_rgb or want_rgba:
-                rgb_u8 = self._color.linear_to_srgb_u8(rgba_top[:, :, :3], use_agx=use_agx)
-                if want_rgba:
-                    rgba_u8 = np.empty((h, w, 4), dtype=np.uint8)
-                    rgba_u8[:, :, :3] = rgb_u8
-                    rgba_u8[:, :, 3] = 255
-                    res.rgb_data = rgba_u8.tobytes()
-                    res.pixel_format = PF_R8G8B8A8
-                    res.output_mask |= SENSOR_OUT_RGBA
-                else:
-                    res.rgb_data = rgb_u8.tobytes()
-                    res.pixel_format = PF_R8G8B8
-                    res.output_mask |= SENSOR_OUT_RGB
+                exp_val = float(scene.view_settings.exposure)
+                rgb_u8 = self._color.linear_to_srgb_u8(
+                    rgba_top[:, :, :3], use_agx=use_agx, exposure=exp_val
+                )
+                rgba_u8 = np.empty((h, w, 4), dtype=np.uint8)
+                rgba_u8[:, :, :3] = rgb_u8
+                rgba_u8[:, :, 3] = 255
+                lin_scaled = rgba_top.copy()
+                exp_scale = float(2.0 ** exp_val)
+                if abs(exp_scale - 1.0) > 1e-5:
+                    lin_scaled[:, :, :3] *= exp_scale
+                lin_scaled[:, :, 3] = 1.0
+                eff_mask = out_mask if (out_mask & (SENSOR_OUT_RGB | SENSOR_OUT_RGBA)) else (
+                    SENSOR_OUT_RGBA if want_rgba else SENSOR_OUT_RGB
+                )
+                buf, out_pf, out_bits = _convert_rgba_to_pixel_format(
+                    rgba_u8, int(spec.pixel_format), eff_mask, lin_rgba=lin_scaled
+                )
+                res.rgb_data = buf
+                res.pixel_format = out_pf
+                res.output_mask |= out_bits
 
         elif spec.kind == SENSOR_GPU_RAYS:
             self._execute_gpu_rays(scene, spec, trig.world_pose, out_mask, res)
 
         elif spec.kind == SENSOR_THERMAL_CAMERA:
-            scene.camera = srec.cam_obj
-            r.engine = "BLENDER_EEVEE"
-            r.resolution_x = rw
-            r.resolution_y = rh
-            r.resolution_percentage = 100
-            r.use_compositing = False
-            r.film_transparent = True
-            r.filter_size = 0.01
-            scene.eevee.taa_render_samples = 1
-            vl.material_override = self._thermal_override_mat
-            r.use_file_extension = False
-            r.filepath = self._exr_path
-            r.image_settings.file_format = "OPEN_EXR"
-            r.image_settings.color_mode = "RGBA"
-            r.image_settings.color_depth = "32"
-            r.image_settings.exr_codec = "NONE"
+            self._refresh_world_sensor_metadata()
+            world = self.namespaces.get("world")
+            amb = float(spec.ambient_temp) if spec.ambient_temp > 0.0 else 295.0
+            amb_range = max(0.0, float(_prop_float(sprops, "thermal_ambient_range", 0.0) or 0.0))
 
-            with self._apply_visibility_mask(spec.visibility_mask, for_raycast=False, for_sensor=True):
-                with _suppress_stdout(not self.verbose):
-                    bpy.ops.render.render(write_still=True)
+            # Check whether any world node uses a heat-signature texture map
+            temp_map_overrides: dict[int, bpy.types.Material] = {}
+            if world is not None:
+                for nid, rec in world.nodes.items():
+                    if not rec.mesh_objs:
+                        continue
+                    _ht, _tk, turi, tmin, tmax, aroots = self._effective_node_temperature(world, nid)
+                    if turi:
+                        eff_min = tmin if (tmin > 0.0 or tmax > 0.0) else (
+                            float(spec.thermal_min_temp) if spec.thermal_min_temp > 0.0 else amb
+                        )
+                        eff_max = tmax if tmax > eff_min else (
+                            float(spec.thermal_max_temp) if spec.thermal_max_temp > eff_min else (eff_min + 50.0)
+                        )
+                        tmat = self._get_thermal_map_material(turi, eff_min, eff_max, aroots)
+                        if tmat is not None:
+                            temp_map_overrides[nid] = tmat
+
+            with self._configure_sensor_camera_for_trigger(scene, srec, w, h, rw, rh, sprops):
+                scene.camera = srec.cam_obj
+                r.engine = "BLENDER_EEVEE"
+                r.resolution_x = rw
+                r.resolution_y = rh
+                r.resolution_percentage = 100
+                r.use_compositing = False
+                r.film_transparent = True
+                r.filter_size = 0.01
+                scene.eevee.taa_render_samples = 1
+                r.use_file_extension = False
+                r.filepath = self._exr_path
+                r.image_settings.file_format = "OPEN_EXR"
+                r.image_settings.color_mode = "RGBA"
+                r.image_settings.color_depth = "32"
+                r.image_settings.exr_codec = "NONE"
+
+                saved_slots: list[tuple[bpy.types.MaterialSlot, str, Optional[bpy.types.Material]]] = []
+                if temp_map_overrides and world is not None:
+                    vl.material_override = None
+                    for nid, rec in world.nodes.items():
+                        omat = temp_map_overrides.get(nid, self._thermal_override_mat)
+                        for mobj in rec.mesh_objs:
+                            try:
+                                for slot in mobj.material_slots:
+                                    saved_slots.append((slot, slot.link, slot.material))
+                                    slot.link = "OBJECT"
+                                    slot.material = omat
+                            except ReferenceError:
+                                pass
+                else:
+                    vl.material_override = self._thermal_override_mat
+
+                try:
+                    with self._apply_visibility_mask(spec.visibility_mask, for_raycast=False, for_sensor=True):
+                        with _suppress_stdout(not self.verbose):
+                            bpy.ops.render.render(write_still=True)
+                finally:
+                    for slot, orig_link, orig_mat in saved_slots:
+                        try:
+                            slot.link = orig_link
+                            slot.material = orig_mat
+                        except ReferenceError:
+                            pass
 
             rgba = self._read_exr_rgba()[::-1, :, :][:h, :w, :]
-            amb = float(spec.ambient_temp) if spec.ambient_temp > 0.0 else 295.0
-            res_step = float(spec.thermal_resolution) if spec.thermal_resolution > 0.0 else 0.01
-            # R=temp_kelvin, G=has_temp (1.0 or 0.0), A=hit alpha
-            hit_temp = (rgba[:, :, 3] > 0.5) & (rgba[:, :, 1] > 0.5)
-            temp_k = np.where(hit_temp, rgba[:, :, 0], amb)
+            # R=temp_kelvin (if G>0.5) or diffuse_luminance gray in [0..1] (if G<=0.5), A=hit alpha
+            hit = rgba[:, :, 3] > 0.5
+            is_heat = hit & (rgba[:, :, 1] > 0.5)
+            is_amb_obj = hit & (~is_heat)
+            temp_k = np.full((h, w), amb, dtype=np.float32)
+            if amb_range > 1e-6:
+                gray = np.clip(rgba[:, :, 0], 0.0, 1.0)
+                amb_varied = amb - (amb_range * 0.5) + (gray * amb_range)
+                temp_k = np.where(is_amb_obj, amb_varied, temp_k)
+            temp_k = np.where(is_heat, rgba[:, :, 0], temp_k)
             if spec.thermal_min_temp > 0.0:
-                temp_k = np.maximum(temp_k, spec.thermal_min_temp)
+                temp_k = np.maximum(temp_k, float(spec.thermal_min_temp))
             if spec.thermal_max_temp > spec.thermal_min_temp and spec.thermal_max_temp > 0.0:
-                temp_k = np.minimum(temp_k, spec.thermal_max_temp)
-            therm_u16 = np.clip(np.rint(temp_k / res_step), 0.0, 65535.0).astype("<u2")
+                temp_k = np.minimum(temp_k, float(spec.thermal_max_temp))
+
+            is_l8 = int(spec.pixel_format) == PF_L8
+            if is_l8:
+                res_step = float(spec.thermal_resolution) if spec.thermal_resolution > 0.0 else 3.0
+                max_q = 255.0
+                out_pf = PF_L8
+            else:
+                res_step = float(spec.thermal_resolution) if spec.thermal_resolution > 0.0 else 0.01
+                max_q = 65535.0
+                out_pf = PF_L16
+            therm_u16 = np.clip(np.rint(temp_k / res_step), 0.0, max_q).astype("<u2")
             res.width = w
             res.height = h
-            res.pixel_format = PF_L16
+            res.pixel_format = out_pf
             res.thermal_data = np.ascontiguousarray(therm_u16.ravel(), dtype="<u2")
             res.output_mask = SENSOR_OUT_THERMAL
 
         elif spec.kind == SENSOR_SEGMENTATION_CAMERA:
-            scene.camera = srec.cam_obj
-            r.engine = "BLENDER_EEVEE"
-            r.resolution_x = rw
-            r.resolution_y = rh
-            r.resolution_percentage = 100
-            r.use_compositing = False
-            r.film_transparent = True
-            r.filter_size = 0.01
-            scene.eevee.taa_render_samples = 1
-            vl.material_override = self._seg_override_mat
-            r.use_file_extension = False
-            r.filepath = self._exr_path
-            r.image_settings.file_format = "OPEN_EXR"
-            r.image_settings.color_mode = "RGBA"
-            r.image_settings.color_depth = "32"
-            r.image_settings.exr_codec = "NONE"
+            self._refresh_world_sensor_metadata()
+            bg_label = int(_prop_int(sprops, "seg_background_label", 0) or 0) & 0xFF
+            bg_color = _prop_vec4(sprops, "seg_background_color", (0.0, 0.0, 0.0, 1.0))
+            colored_map = bool(_prop_bool(sprops, "seg_colored_map", False))
 
-            with self._apply_visibility_mask(spec.visibility_mask, for_raycast=False, for_sensor=True):
-                with _suppress_stdout(not self.verbose):
-                    bpy.ops.render.render(write_still=True)
+            with self._configure_sensor_camera_for_trigger(scene, srec, w, h, rw, rh, sprops):
+                scene.camera = srec.cam_obj
+                r.engine = "BLENDER_EEVEE"
+                r.resolution_x = rw
+                r.resolution_y = rh
+                r.resolution_percentage = 100
+                r.use_compositing = False
+                r.film_transparent = True
+                r.filter_size = 0.01
+                scene.eevee.taa_render_samples = 1
+                vl.material_override = self._seg_override_mat
+                r.use_file_extension = False
+                r.filepath = self._exr_path
+                r.image_settings.file_format = "OPEN_EXR"
+                r.image_settings.color_mode = "RGBA"
+                r.image_settings.color_depth = "32"
+                r.image_settings.exr_codec = "NONE"
+
+                with self._apply_visibility_mask(spec.visibility_mask, for_raycast=False, for_sensor=True):
+                    with _suppress_stdout(not self.verbose):
+                        bpy.ops.render.render(write_still=True)
 
             rgba = self._read_exr_rgba()[::-1, :, :][:h, :w, :]
             hit = rgba[:, :, 3] > 0.5
-            labels = np.where(hit, np.rint(np.maximum(0.0, rgba[:, :, 0])), 0.0).astype("<u4")
-            insts = np.where(hit, np.rint(np.maximum(0.0, rgba[:, :, 1])), 0.0).astype("<u4")
-            if spec.segmentation_type == 1:
-                sem_ids = ((labels & 0xFFFF) << 16) | (insts & 0xFFFF)
-            else:
-                sem_ids = labels
+            raw_labels = (np.where(hit, np.rint(np.maximum(0.0, rgba[:, :, 0])), 0.0).astype("<u4")) & np.uint32(0xFF)
+            raw_insts = (np.where(hit, np.rint(np.maximum(0.0, rgba[:, :, 1])), 0.0).astype("<u4")) & np.uint32(0xFFFF)
+            is_fg = hit & (raw_labels > 0)
+
+            if spec.segmentation_type == 1:  # ST_PANOPTIC
+                bg_val = np.uint32((bg_label & 0xFF) << 16)
+                fg_val = ((raw_labels & np.uint32(0xFF)) << np.uint32(16)) | np.maximum(raw_insts, np.uint32(1))
+                sem_ids = np.where(is_fg, fg_val, bg_val).astype("<u4")
+            else:  # ST_SEMANTIC
+                bg_val = np.uint32(bg_label & 0xFF)
+                sem_ids = np.where(is_fg, raw_labels, bg_val).astype("<u4")
 
             res.width = w
             res.height = h
@@ -5346,16 +6679,27 @@ class BlenderV2Server:
             res.semantic_id_data = np.ascontiguousarray(sem_ids.ravel(), dtype="<u4")
             res.output_mask |= SENSOR_OUT_SEMANTIC_ID
 
-            if out_mask & SENSOR_OUT_RGB:
-                rgb_map = np.zeros((h, w, 3), dtype=np.uint8)
-                unique_ids = np.unique(sem_ids)
-                for uid_val in unique_ids:
-                    if uid_val == 0:
-                        continue
-                    c = _color_from_label(int(uid_val))
-                    rgb_map[sem_ids == uid_val] = c
+            if (out_mask & SENSOR_OUT_RGB) or colored_map:
+                bg_r = int(round(max(0.0, min(1.0, float(bg_color[0]))) * 255.0))
+                bg_g = int(round(max(0.0, min(1.0, float(bg_color[1]))) * 255.0))
+                bg_b = int(round(max(0.0, min(1.0, float(bg_color[2]))) * 255.0))
+                rgb_map = np.empty((h, w, 3), dtype=np.uint8)
+                rgb_map[:, :, 0] = bg_r
+                rgb_map[:, :, 1] = bg_g
+                rgb_map[:, :, 2] = bg_b
+                if np.any(is_fg):
+                    unique_ids = np.unique(sem_ids[is_fg])
+                    for uid_val in unique_ids:
+                        c = _color_from_label(int(uid_val))
+                        rgb_map[is_fg & (sem_ids == uid_val)] = c
                 res.rgb_data = rgb_map.tobytes()
                 res.output_mask |= SENSOR_OUT_RGB
+
+        elif spec.kind == SENSOR_BOUNDING_BOX_CAMERA:
+            self._execute_bounding_box_camera(scene, srec, w, h, rw, rh, sprops, res)
+
+        elif spec.kind == SENSOR_WIDE_ANGLE_CAMERA:
+            self._execute_wide_angle_camera(scene, srec, w, h, sprops, out_mask, res)
 
         res.render_ms = float((time.perf_counter() - t0) * 1000.0)
         return res
@@ -5379,6 +6723,9 @@ class BlenderV2Server:
         want_int = (out_mask == 0) or bool(out_mask & SENSOR_OUT_INTENSITY)
         want_ret = bool(out_mask & SENSOR_OUT_RETURN_INDEX)
         want_sem = bool(out_mask & SENSOR_OUT_SEMANTIC_ID)
+
+        if want_sem:
+            self._refresh_world_sensor_metadata()
 
         if spec.has_ray_table and spec.ray_table.ray_count > 0:
             rt = spec.ray_table
@@ -5444,6 +6791,7 @@ class BlenderV2Server:
 
         max_dist = r_max * 1.001 + 0.01
         ray_cast = scene.ray_cast
+        retro_cache: dict[tuple[str, int], float] = {}
 
         with self._apply_visibility_mask(spec.visibility_mask, for_raycast=True, for_sensor=True):
             bpy.context.view_layer.update()
@@ -5455,7 +6803,7 @@ class BlenderV2Server:
             for idx in range(n_rays):
                 o = o_list[idx] if o_list is not None else (ox, oy, oz)
                 d = d_list[idx]
-                hit, loc, norm, _pidx, obj, _mat = ray_cast(dg, o, d, distance=max_dist)
+                hit, loc, _norm, _pidx, obj, _mat = ray_cast(dg, o, d, distance=max_dist)
                 if not hit or obj is None:
                     continue
                 dx = loc.x - o[0]
@@ -5464,17 +6812,16 @@ class BlenderV2Server:
                 dist = math.sqrt(dx * dx + dy * dy + dz * dz)
 
                 # Rolling-shutter first-order linear velocity compensation if time offsets provided
-                if has_times and time_offs is not None:
+                info = self._obj_to_node.get(obj.name)
+                if has_times and time_offs is not None and info is not None:
                     dt_s = float(time_offs[idx]) * 1e-9
                     if abs(dt_s) > 1e-9:
-                        info = self._obj_to_node.get(obj.name)
-                        if info is not None:
-                            ns = self.namespaces.get(info[0])
-                            nrec = ns.nodes.get(info[1]) if ns else None
-                            if nrec is not None:
-                                lv = nrec.linear_velocity
-                                if lv[0] != 0.0 or lv[1] != 0.0 or lv[2] != 0.0:
-                                    dist += (lv[0] * d[0] + lv[1] * d[1] + lv[2] * d[2]) * dt_s
+                        ns = self.namespaces.get(info[0])
+                        nrec = ns.nodes.get(info[1]) if ns else None
+                        if nrec is not None:
+                            lv = nrec.linear_velocity
+                            if lv[0] != 0.0 or lv[1] != 0.0 or lv[2] != 0.0:
+                                dist += (lv[0] * d[0] + lv[1] * d[1] + lv[2] * d[2]) * dt_s
 
                 if dist > r_max:
                     continue
@@ -5484,8 +6831,20 @@ class BlenderV2Server:
 
                 ranges[idx] = dist
                 if intensities is not None:
-                    ndot = abs(norm.x * d[0] + norm.y * d[1] + norm.z * d[2])
-                    intensities[idx] = max(0.1, min(1.0, ndot))
+                    if info is not None:
+                        retro = retro_cache.get(info)
+                        if retro is None:
+                            ns_hit = self.namespaces.get(info[0])
+                            has_r, val_r = (
+                                self._effective_node_laser_retro(ns_hit, info[1])
+                                if ns_hit is not None
+                                else (False, 0.0)
+                            )
+                            retro = val_r if has_r else 0.0
+                            retro_cache[info] = retro
+                        intensities[idx] = retro
+                    else:
+                        intensities[idx] = 0.0
                 if returns is not None:
                     returns[idx] = 1
                 if semantics is not None:

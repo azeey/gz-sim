@@ -105,6 +105,34 @@ pub mod props {
     pub const APERTURE_FSTOP: &str = "aperture_fstop";
     pub const FOCUS_DISTANCE: &str = "focus_distance";
     pub const TONEMAPPER: &str = "tonemapper";
+
+    // Per-node sensor metadata extensions (NodeUpsert::properties)
+    pub const LASER_RETRO: &str = "laser_retro";
+    pub const TEMPERATURE_MAP_URI: &str = "temperature_map_uri";
+    pub const TEMPERATURE_MIN: &str = "temperature_min";
+    pub const TEMPERATURE_MAX: &str = "temperature_max";
+    pub const TOP_LEVEL_NODE_ID: &str = "top_level_node_id";
+
+    // Per-sensor configuration extensions (SensorUpsert::properties)
+    pub const ANTI_ALIASING: &str = "anti_aliasing";
+    pub const ASPECT_RATIO: &str = "aspect_ratio";
+    pub const BACKGROUND_COLOR: &str = "background_color";
+    pub const PROJECTION_MATRIX: &str = "projection_matrix";
+    pub const THERMAL_AMBIENT_RANGE: &str = "thermal_ambient_range";
+    pub const THERMAL_HEAT_SOURCE_RANGE: &str = "thermal_heat_source_range";
+    pub const SEG_BACKGROUND_LABEL: &str = "seg_background_label";
+    pub const SEG_BACKGROUND_COLOR: &str = "seg_background_color";
+    pub const SEG_COLORED_MAP: &str = "seg_colored_map";
+    pub const BBOX_TYPE: &str = "bbox_type";
+    pub const LENS_TYPE: &str = "lens_type";
+    pub const LENS_C1: &str = "lens_c1";
+    pub const LENS_C2: &str = "lens_c2";
+    pub const LENS_C3: &str = "lens_c3";
+    pub const LENS_F: &str = "lens_f";
+    pub const LENS_FUN: &str = "lens_fun";
+    pub const LENS_CUTOFF_ANGLE: &str = "lens_cutoff_angle";
+    pub const LENS_SCALE_TO_HFOV: &str = "lens_scale_to_hfov";
+    pub const LENS_ENV_TEXTURE_SIZE: &str = "lens_env_texture_size";
 }
 
 #[repr(u16)]
@@ -193,6 +221,8 @@ pub const CAP_HDRI_SKY: u64 = 1 << 6;
 pub const CAP_VIDEO_STREAM: u64 = 1 << 7;
 pub const CAP_SEGMENTATION: u64 = 1 << 8;
 pub const CAP_THERMAL: u64 = 1 << 9;
+pub const CAP_BOUNDING_BOX: u64 = 1 << 10;
+pub const CAP_WIDE_ANGLE: u64 = 1 << 11;
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -384,6 +414,35 @@ pub const SENSOR_OUT_RETURN_INDEX: u32 = 1 << 3;
 pub const SENSOR_OUT_SEMANTIC_ID: u32 = 1 << 4;
 pub const SENSOR_OUT_THERMAL: u32 = 1 << 5;
 pub const SENSOR_OUT_RGBA: u32 = 1 << 6;
+pub const SENSOR_OUT_BOUNDING_BOXES: u32 = 1 << 7;
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum BoundingBoxKind {
+    #[default]
+    Visible2D = 0,
+    Full2D = 1,
+    Box3D = 2,
+}
+
+impl BoundingBoxKind {
+    pub fn from_i64(v: i64) -> Self {
+        match v {
+            0 => Self::Visible2D,
+            1 => Self::Full2D,
+            2 => Self::Box3D,
+            _ => Self::Visible2D,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct BoundingBoxResult {
+    pub label: u32,
+    pub center: [f32; 3],
+    pub size: [f32; 3],
+    pub orientation: [f32; 4], // (qx, qy, qz, qw)
+}
 
 pub const VISUAL_FLAG_VISIBILITY_MASK: u32 = 1 << 0;
 pub const VISUAL_FLAG_DEPTH_CHECK: u32 = 1 << 1;
@@ -466,6 +525,40 @@ impl PropertyKV {
             PropertyValue::Float32(v) => Some(v),
             PropertyValue::Float64(v) => Some(v as f32),
             PropertyValue::Int64(v) => Some(v as f32),
+            _ => None,
+        }
+    }
+
+    pub fn as_f64(&self) -> Option<f64> {
+        match self.value {
+            PropertyValue::Float64(v) => Some(v),
+            PropertyValue::Float32(v) => Some(v as f64),
+            PropertyValue::Int64(v) => Some(v as f64),
+            _ => None,
+        }
+    }
+
+    pub fn as_i64(&self) -> Option<i64> {
+        match self.value {
+            PropertyValue::Int64(v) => Some(v),
+            PropertyValue::Float32(v) => Some(v as i64),
+            PropertyValue::Float64(v) => Some(v as i64),
+            PropertyValue::Bool(b) => Some(if b { 1 } else { 0 }),
+            _ => None,
+        }
+    }
+
+    pub fn as_vec4(&self) -> Option<[f32; 4]> {
+        match self.value {
+            PropertyValue::Vec4f(v) => Some(v),
+            PropertyValue::Vec3f(v) => Some([v[0], v[1], v[2], 1.0]),
+            _ => None,
+        }
+    }
+
+    pub fn as_bytes(&self) -> Option<&[u8]> {
+        match &self.value {
+            PropertyValue::Bytes(b) => Some(b.as_slice()),
             _ => None,
         }
     }
@@ -1240,6 +1333,7 @@ pub struct SensorResultItem {
     pub intensity_buf: ExternalBufferDescriptor,
     pub thermal_buf: ExternalBufferDescriptor,
     pub semantic_buf: ExternalBufferDescriptor,
+    pub bounding_boxes: Vec<BoundingBoxResult>,
 }
 
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -2934,7 +3028,12 @@ pub fn encode_sensor_batch_result(m: &SensorBatchResult) -> Vec<u8> {
             + res.depth_buf.encoded_size()
             + res.intensity_buf.encoded_size()
             + res.thermal_buf.encoded_size()
-            + res.semantic_buf.encoded_size();
+            + res.semantic_buf.encoded_size()
+            + if (res.output_mask & SENSOR_OUT_BOUNDING_BOXES) != 0 {
+                4 + res.bounding_boxes.len() * 44
+            } else {
+                0
+            };
     }
     let mut w = ByteWriter::with_capacity(est);
     w.begin_msg(MsgType::SensorBatchResult, 0);
@@ -2961,6 +3060,22 @@ pub fn encode_sensor_batch_result(m: &SensorBatchResult) -> Vec<u8> {
         write_external_buffer_descriptor(&mut w, &res.intensity_buf);
         write_external_buffer_descriptor(&mut w, &res.thermal_buf);
         write_external_buffer_descriptor(&mut w, &res.semantic_buf);
+        if (res.output_mask & SENSOR_OUT_BOUNDING_BOXES) != 0 {
+            w.write_u32(res.bounding_boxes.len() as u32);
+            for bb in &res.bounding_boxes {
+                w.write_u32(bb.label);
+                w.write_f32(bb.center[0]);
+                w.write_f32(bb.center[1]);
+                w.write_f32(bb.center[2]);
+                w.write_f32(bb.size[0]);
+                w.write_f32(bb.size[1]);
+                w.write_f32(bb.size[2]);
+                w.write_f32(bb.orientation[0]);
+                w.write_f32(bb.orientation[1]);
+                w.write_f32(bb.orientation[2]);
+                w.write_f32(bb.orientation[3]);
+            }
+        }
     }
     w.finish_msg()
 }
@@ -2980,25 +3095,62 @@ pub fn decode_sensor_batch_result(data: &[u8]) -> Option<SensorBatchResult> {
     }
     let mut results = Vec::with_capacity(n as usize);
     for _ in 0..n {
+        let sensor_id = r.read_u64()?;
+        let kind = SensorKind::from_u8(r.read_u8()?);
+        let width = r.read_u32()?;
+        let height = r.read_u32()?;
+        let output_mask = r.read_u32()?;
+        let pixel_format = r.read_u32()?;
+        let render_ms = r.read_f32()?;
+        let rgb_data = r.read_bytes()?;
+        let depth_data = r.read_f32_vec()?;
+        let intensity_data = r.read_f32_vec()?;
+        let return_index_data = r.read_bytes()?;
+        let semantic_id_data = r.read_u32_vec()?;
+        let thermal_data = r.read_u16_vec()?;
+        let rgb_buf = read_external_buffer_descriptor(&mut r)?;
+        let depth_buf = read_external_buffer_descriptor(&mut r)?;
+        let intensity_buf = read_external_buffer_descriptor(&mut r)?;
+        let thermal_buf = read_external_buffer_descriptor(&mut r)?;
+        let semantic_buf = read_external_buffer_descriptor(&mut r)?;
+        let bounding_boxes = if (output_mask & SENSOR_OUT_BOUNDING_BOXES) != 0 {
+            let bcnt = r.read_u32()?;
+            if bcnt > 65536 {
+                return None;
+            }
+            let mut bbs = Vec::with_capacity(bcnt as usize);
+            for _ in 0..bcnt {
+                bbs.push(BoundingBoxResult {
+                    label: r.read_u32()?,
+                    center: [r.read_f32()?, r.read_f32()?, r.read_f32()?],
+                    size: [r.read_f32()?, r.read_f32()?, r.read_f32()?],
+                    orientation: [r.read_f32()?, r.read_f32()?, r.read_f32()?, r.read_f32()?],
+                });
+            }
+            bbs
+        } else {
+            Vec::new()
+        };
         results.push(SensorResultItem {
-            sensor_id: r.read_u64()?,
-            kind: SensorKind::from_u8(r.read_u8()?),
-            width: r.read_u32()?,
-            height: r.read_u32()?,
-            output_mask: r.read_u32()?,
-            pixel_format: r.read_u32()?,
-            render_ms: r.read_f32()?,
-            rgb_data: r.read_bytes()?,
-            depth_data: r.read_f32_vec()?,
-            intensity_data: r.read_f32_vec()?,
-            return_index_data: r.read_bytes()?,
-            semantic_id_data: r.read_u32_vec()?,
-            thermal_data: r.read_u16_vec()?,
-            rgb_buf: read_external_buffer_descriptor(&mut r)?,
-            depth_buf: read_external_buffer_descriptor(&mut r)?,
-            intensity_buf: read_external_buffer_descriptor(&mut r)?,
-            thermal_buf: read_external_buffer_descriptor(&mut r)?,
-            semantic_buf: read_external_buffer_descriptor(&mut r)?,
+            sensor_id,
+            kind,
+            width,
+            height,
+            output_mask,
+            pixel_format,
+            render_ms,
+            rgb_data,
+            depth_data,
+            intensity_data,
+            return_index_data,
+            semantic_id_data,
+            thermal_data,
+            rgb_buf,
+            depth_buf,
+            intensity_buf,
+            thermal_buf,
+            semantic_buf,
+            bounding_boxes,
         });
     }
     Some(SensorBatchResult {
@@ -3625,6 +3777,7 @@ mod tests {
                 intensity_buf: ExternalBufferDescriptor::default(),
                 thermal_buf: ExternalBufferDescriptor::default(),
                 semantic_buf: ExternalBufferDescriptor::default(),
+                bounding_boxes: Vec::new(),
             }],
         };
         let encoded_sbr = encode_sensor_batch_result(&sbr);
@@ -3854,5 +4007,88 @@ mod tests {
         assert_eq!(dec, batch);
         assert_eq!(dec.results[0].rgb_buf.kind, BufferKind::InProcHeap);
         assert_eq!(dec.results[0].rgb_buf.pool_name, "inproc:12:278528");
+    }
+
+    #[test]
+    fn test_bounding_box_result_wire_roundtrip_and_compat() {
+        // 1. When SENSOR_OUT_BOUNDING_BOXES is unset, 0 extra bytes are emitted (strict backward compat)
+        let base_item = SensorResultItem {
+            sensor_id: 50,
+            kind: SensorKind::Camera,
+            width: 4,
+            height: 4,
+            output_mask: SENSOR_OUT_RGB,
+            pixel_format: PF_R8G8B8,
+            ..Default::default()
+        };
+        let mut with_ignored_boxes = base_item.clone();
+        with_ignored_boxes.bounding_boxes = vec![BoundingBoxResult {
+            label: 9,
+            center: [1.0, 2.0, -3.0],
+            size: [0.5, 0.6, 0.7],
+            orientation: [0.0, 0.0, 0.0, 1.0],
+        }];
+        let enc_no_flag_empty = encode_sensor_batch_result(&SensorBatchResult {
+            world_epoch: 1,
+            batch_seq: 1,
+            sim_time: 0.1,
+            results: vec![base_item.clone()],
+        });
+        let enc_no_flag_extra = encode_sensor_batch_result(&SensorBatchResult {
+            world_epoch: 1,
+            batch_seq: 1,
+            sim_time: 0.1,
+            results: vec![with_ignored_boxes],
+        });
+        assert_eq!(enc_no_flag_empty, enc_no_flag_extra);
+        let dec_empty = decode_sensor_batch_result(&enc_no_flag_empty).unwrap();
+        assert!(dec_empty.results[0].bounding_boxes.is_empty());
+
+        // 2. When SENSOR_OUT_BOUNDING_BOXES is set, exact 4 + count * 44 bytes are appended
+        let bbox_item = SensorResultItem {
+            sensor_id: 51,
+            kind: SensorKind::BoundingBoxCamera,
+            width: 640,
+            height: 480,
+            output_mask: SENSOR_OUT_BOUNDING_BOXES,
+            pixel_format: PF_UNKNOWN,
+            bounding_boxes: vec![
+                BoundingBoxResult {
+                    label: 7,
+                    center: [320.5, 240.0, 0.0],
+                    size: [100.0, 80.0, 0.0],
+                    orientation: [0.0, 0.0, 0.0, 1.0],
+                },
+                BoundingBoxResult {
+                    label: 42,
+                    center: [0.25, -0.5, -4.0],
+                    size: [2.0, 1.0, 1.5],
+                    orientation: [0.0, 0.70710677, 0.0, 0.70710677],
+                },
+            ],
+            ..Default::default()
+        };
+        let empty_bbox_item = SensorResultItem {
+            bounding_boxes: Vec::new(),
+            ..bbox_item.clone()
+        };
+        let enc_two = encode_sensor_batch_result(&SensorBatchResult {
+            world_epoch: 3,
+            batch_seq: 12,
+            sim_time: 1.5,
+            results: vec![bbox_item.clone()],
+        });
+        let enc_zero = encode_sensor_batch_result(&SensorBatchResult {
+            world_epoch: 3,
+            batch_seq: 12,
+            sim_time: 1.5,
+            results: vec![empty_bbox_item],
+        });
+        assert_eq!(enc_two.len() - enc_zero.len(), 2 * 44);
+        assert_eq!(enc_zero.len() - enc_no_flag_empty.len(), 4);
+
+        let dec = decode_sensor_batch_result(&enc_two).unwrap();
+        assert_eq!(dec.results.len(), 1);
+        assert_eq!(dec.results[0].bounding_boxes, bbox_item.bounding_boxes);
     }
 }

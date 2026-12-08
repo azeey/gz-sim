@@ -75,9 +75,13 @@ class _ColorTransform:
         except Exception:
             pass
 
-    def linear_to_srgb_u8(self, rgb_lin: np.ndarray, use_agx: bool) -> np.ndarray:
+    def linear_to_srgb_u8(
+        self, rgb_lin: np.ndarray, use_agx: bool, exposure: float = 0.0
+    ) -> np.ndarray:
         """Convert contiguous (H, W, 3) float32 linear RGB into (H, W, 3) uint8 sRGB."""
         buf = np.ascontiguousarray(rgb_lin, dtype=np.float32)
+        if abs(float(exposure)) > 1e-4:
+            buf = buf * float(2.0 ** float(exposure))
         proc = self._ocio_agx if use_agx else self._ocio_std
         if proc is not None:
             proc.applyRGB(buf)

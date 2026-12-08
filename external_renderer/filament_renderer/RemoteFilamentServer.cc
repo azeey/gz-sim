@@ -82,7 +82,6 @@ struct ScopedAutoreleasePool
 
 // gz::rendering::PixelFormat numeric values (kept local so
 // gz_remote_filament_server has zero link dependency on libgz-rendering).
-constexpr uint32_t kPfUnknown = 0u;
 constexpr uint32_t kPfL8 = 1u;
 constexpr uint32_t kPfR8G8B8 = 2u;
 constexpr uint32_t kPfB8G8R8 = 3u;
@@ -205,21 +204,6 @@ proto::AssetKind GuessAssetKind(const std::string &_path)
   return proto::AssetKind::Unknown;
 }
 
-double FarRangeSq(double _far)
-{
-  const double maxD = std::numeric_limits<double>::max();
-  if (std::isnan(_far) || _far < 0.0)
-    return _far < 0.0 ? -1.0 : _far;
-  double s = _far * _far;
-  if (std::isinf(s))
-    return std::isinf(_far) ? s : maxD;
-  while (s > 0.0 && std::sqrt(s) > _far)
-    s = std::nextafter(s, 0.0);
-  while (s < maxD && std::sqrt(std::nextafter(s, maxD)) <= _far)
-    s = std::nextafter(s, maxD);
-  return s;
-}
-
 void SegmentationPaletteColor(
     uint32_t _id, uint8_t &_r, uint8_t &_g, uint8_t &_b)
 {
@@ -254,6 +238,271 @@ bool TryPropFloat(const proto::PropertyKV &_kv, float &_out)
     return true;
   }
   return false;
+}
+
+bool TryPropDouble(const proto::PropertyKV &_kv, double &_out)
+{
+  if (_kv.type == proto::PropertyValueType::Float64)
+  {
+    _out = _kv.double_val;
+    return true;
+  }
+  if (_kv.type == proto::PropertyValueType::Float32)
+  {
+    _out = static_cast<double>(_kv.vec_val[0]);
+    return true;
+  }
+  if (_kv.type == proto::PropertyValueType::Int64)
+  {
+    _out = static_cast<double>(_kv.int_val);
+    return true;
+  }
+  return false;
+}
+
+bool TryPropInt64(const proto::PropertyKV &_kv, int64_t &_out)
+{
+  if (_kv.type == proto::PropertyValueType::Int64)
+  {
+    _out = _kv.int_val;
+    return true;
+  }
+  if (_kv.type == proto::PropertyValueType::Bool)
+  {
+    _out = _kv.bool_val ? 1 : 0;
+    return true;
+  }
+  if (_kv.type == proto::PropertyValueType::Float32)
+  {
+    _out = static_cast<int64_t>(_kv.vec_val[0]);
+    return true;
+  }
+  if (_kv.type == proto::PropertyValueType::Float64)
+  {
+    _out = static_cast<int64_t>(_kv.double_val);
+    return true;
+  }
+  return false;
+}
+
+bool TryPropBool(const proto::PropertyKV &_kv, bool &_out)
+{
+  if (_kv.type == proto::PropertyValueType::Bool)
+  {
+    _out = _kv.bool_val;
+    return true;
+  }
+  if (_kv.type == proto::PropertyValueType::Int64)
+  {
+    _out = (_kv.int_val != 0);
+    return true;
+  }
+  return false;
+}
+
+bool TryPropVec4(const proto::PropertyKV &_kv, float _out[4])
+{
+  if (_kv.type == proto::PropertyValueType::Vec4f)
+  {
+    _out[0] = _kv.vec_val[0];
+    _out[1] = _kv.vec_val[1];
+    _out[2] = _kv.vec_val[2];
+    _out[3] = _kv.vec_val[3];
+    return true;
+  }
+  if (_kv.type == proto::PropertyValueType::Vec3f)
+  {
+    _out[0] = _kv.vec_val[0];
+    _out[1] = _kv.vec_val[1];
+    _out[2] = _kv.vec_val[2];
+    _out[3] = 1.0f;
+    return true;
+  }
+  return false;
+}
+
+bool IsExplicitColorConvertFormat(uint32_t _pf) noexcept
+{
+  return _pf == kPfB8G8R8 || _pf == kPfL8 || _pf == kPfL16 ||
+         _pf == kPfFloat32R;
+}
+
+uint32_t BytesPerPixelForColorFormat(uint32_t _pf) noexcept
+{
+  switch (_pf)
+  {
+    case kPfL8:
+      return 1u;
+    case kPfL16:
+      return 2u;
+    case kPfR8G8B8:
+    case kPfB8G8R8:
+      return 3u;
+    case kPfFloat32R:
+    case kPfR8G8B8A8:
+    default:
+      return 4u;
+  }
+}
+
+void ConvertRgba8ToTargetFormat(
+    const uint8_t *_rgba,
+    uint32_t _w,
+    uint32_t _h,
+    uint32_t _targetPf,
+    uint8_t *_dst,
+    uint32_t &_outStrideBytes,
+    uint32_t &_outPf,
+    uint32_t &_outMaskBit)
+{
+  const size_t n = static_cast<size_t>(_w) * _h;
+  if (_targetPf == kPfB8G8R8)
+  {
+    for (size_t i = 0; i < n; ++i)
+    {
+      _dst[i * 3u + 0u] = _rgba[i * 4u + 2u];
+      _dst[i * 3u + 1u] = _rgba[i * 4u + 1u];
+      _dst[i * 3u + 2u] = _rgba[i * 4u + 0u];
+    }
+    _outStrideBytes = _w * 3u;
+    _outPf = kPfB8G8R8;
+    _outMaskBit = proto::kSensorOutRgb;
+    return;
+  }
+  if (_targetPf == kPfL8)
+  {
+    for (size_t i = 0; i < n; ++i)
+    {
+      const double lum = 0.299 * _rgba[i * 4u + 0u] +
+                         0.587 * _rgba[i * 4u + 1u] +
+                         0.114 * _rgba[i * 4u + 2u];
+      _dst[i] = static_cast<uint8_t>(std::clamp(std::lround(lum), 0l, 255l));
+    }
+    _outStrideBytes = _w;
+    _outPf = kPfL8;
+    _outMaskBit = proto::kSensorOutRgb;
+    return;
+  }
+  if (_targetPf == kPfL16)
+  {
+    auto *dst16 = reinterpret_cast<uint16_t *>(_dst);
+    for (size_t i = 0; i < n; ++i)
+    {
+      const double lum = 0.299 * _rgba[i * 4u + 0u] +
+                         0.587 * _rgba[i * 4u + 1u] +
+                         0.114 * _rgba[i * 4u + 2u];
+      dst16[i] = static_cast<uint16_t>(
+          std::clamp(std::lround(lum * 257.0), 0l, 65535l));
+    }
+    _outStrideBytes = _w * 2u;
+    _outPf = kPfL16;
+    _outMaskBit = proto::kSensorOutRgb;
+    return;
+  }
+  if (_targetPf == kPfFloat32R)
+  {
+    auto *dstF = reinterpret_cast<float *>(_dst);
+    for (size_t i = 0; i < n; ++i)
+    {
+      const float lum = (0.299f * _rgba[i * 4u + 0u] +
+                         0.587f * _rgba[i * 4u + 1u] +
+                         0.114f * _rgba[i * 4u + 2u]) /
+                        255.0f;
+      dstF[i] = lum;
+    }
+    _outStrideBytes = _w * 4u;
+    _outPf = kPfFloat32R;
+    _outMaskBit = proto::kSensorOutRgb;
+    return;
+  }
+  if (_targetPf == kPfR8G8B8)
+  {
+    for (size_t i = 0; i < n; ++i)
+    {
+      _dst[i * 3u + 0u] = _rgba[i * 4u + 0u];
+      _dst[i * 3u + 1u] = _rgba[i * 4u + 1u];
+      _dst[i * 3u + 2u] = _rgba[i * 4u + 2u];
+    }
+    _outStrideBytes = _w * 3u;
+    _outPf = kPfR8G8B8;
+    _outMaskBit = proto::kSensorOutRgb;
+    return;
+  }
+  std::memcpy(_dst, _rgba, n * 4u);
+  _outStrideBytes = _w * 4u;
+  _outPf = kPfR8G8B8A8;
+  _outMaskBit = proto::kSensorOutRgba;
+}
+
+// Compute exact OpenGL/Ogre camera view transform matching BaseCamera::ViewMatrix()
+// (+X right, +Y up, -Z forward).
+void ComputeCameraGlView(
+    const gz::math::Pose3d &_camWorldPose,
+    gz::math::Matrix3d &_outRGlWorld,
+    gz::math::Vector3d &_outTGl,
+    gz::math::Quaterniond &_outQGlWorld)
+{
+  gz::math::Matrix3d r(_camWorldPose.Rot());
+  const gz::math::Matrix3d tf(0.0, 0.0, -1.0,
+                              -1.0, 0.0,  0.0,
+                               0.0, 1.0,  0.0);
+  r = r * tf;
+  r.Transpose();
+  _outRGlWorld = r;
+  _outTGl = -(r * _camWorldPose.Pos());
+  _outQGlWorld = gz::math::Quaterniond(r);
+  _outQGlWorld.Normalize();
+}
+
+// Compute exact OpenGL [-1, +1] NDC projection matrix matching Filament/BaseCamera.
+gz::math::Matrix4d ComputeCameraGlProj(
+    uint32_t _w,
+    uint32_t _h,
+    double _hfov,
+    double _nearClip,
+    double _farClip,
+    bool _isOrtho,
+    double _customAspect,
+    bool _hasCustomProj,
+    const double _customProj[16])
+{
+  if (_hasCustomProj && _customProj)
+  {
+    gz::math::Matrix4d m;
+    for (int r = 0; r < 4; ++r)
+      for (int c = 0; c < 4; ++c)
+        m(r, c) = _customProj[r * 4 + c];
+    return m;
+  }
+  const double aspect =
+      (_customAspect > 1e-4)
+          ? _customAspect
+          : (static_cast<double>(std::max(1u, _w)) /
+             static_cast<double>(std::max(1u, _h)));
+  const double n = std::max(1e-4, _nearClip);
+  const double f = std::max(n + 1e-3, _farClip);
+  gz::math::Matrix4d m = gz::math::Matrix4d::Zero;
+  if (_isOrtho)
+  {
+    const double halfH = 10.0;
+    const double halfW = halfH * aspect;
+    m(0, 0) = 1.0 / halfW;
+    m(1, 1) = 1.0 / halfH;
+    m(2, 2) = -2.0 / (f - n);
+    m(2, 3) = -(f + n) / (f - n);
+    m(3, 3) = 1.0;
+  }
+  else
+  {
+    const double fx = 1.0 / std::tan(_hfov * 0.5);
+    const double fy = fx * aspect;
+    m(0, 0) = fx;
+    m(1, 1) = fy;
+    m(2, 2) = -(f + n) / (f - n);
+    m(2, 3) = -(2.0 * f * n) / (f - n);
+    m(3, 2) = -1.0;
+  }
+  return m;
 }
 
 }  // namespace
@@ -1020,7 +1269,8 @@ void RemoteFilamentServer::ProcessControlRpcs()
 uint64_t RemoteFilamentServer::CapabilitiesMask() const
 {
   return proto::kCapRayTracing | proto::kCapRayTable | proto::kCapAreaLights |
-         proto::kCapHdriSky | proto::kCapSegmentation | proto::kCapThermal;
+         proto::kCapHdriSky | proto::kCapSegmentation | proto::kCapThermal |
+         proto::kCapBoundingBox | proto::kCapWideAngle;
 }
 
 std::vector<uint8_t> RemoteFilamentServer::HandleHandshake(
@@ -1532,20 +1782,48 @@ void RemoteFilamentServer::ClampDepthPlaneInPlace(
     return;
 
   const size_t total = static_cast<size_t>(_w) * _h;
+  const double aspect =
+      (_rec.ext.aspectRatio > 1e-4)
+          ? _rec.ext.aspectRatio
+          : (static_cast<double>(_w) / static_cast<double>(_h));
+  const std::array<double, 4> projKey =
+      _rec.ext.hasProjectionMatrix
+          ? std::array<double, 4>{_rec.ext.projectionMatrix[0],
+                                  _rec.ext.projectionMatrix[5],
+                                  _rec.ext.projectionMatrix[2],
+                                  _rec.ext.projectionMatrix[6]}
+          : std::array<double, 4>{0.0, 0.0, 0.0, 0.0};
+
   if (_rec.cachedSlopeW != _w || _rec.cachedSlopeH != _h ||
       std::abs(_rec.cachedSlopeHfov - _hfov) > 1e-9 ||
       std::abs(_rec.cachedSlopeFar - _farClip) > 1e-9 ||
+      std::abs(_rec.cachedSlopeAspect - aspect) > 1e-9 ||
+      _rec.cachedSlopeHasProj != _rec.ext.hasProjectionMatrix ||
+      _rec.cachedSlopeProjKey != projKey ||
       _rec.maxDepthLut.size() != total)
   {
     _rec.cachedSlopeW = _w;
     _rec.cachedSlopeH = _h;
     _rec.cachedSlopeHfov = _hfov;
     _rec.cachedSlopeFar = _farClip;
+    _rec.cachedSlopeAspect = aspect;
+    _rec.cachedSlopeHasProj = _rec.ext.hasProjectionMatrix;
+    _rec.cachedSlopeProjKey = projKey;
     _rec.maxDepthLut.resize(total);
-    const double fx = (_w * 0.5) / std::tan(_hfov * 0.5);
-    const double fy = fx;
-    const double cx = _w * 0.5;
-    const double cy = _h * 0.5;
+
+    double fx = (_w * 0.5) / std::tan(_hfov * 0.5);
+    double fy = (_h * 0.5) * (aspect / std::tan(_hfov * 0.5));
+    double cx = _w * 0.5;
+    double cy = _h * 0.5;
+    if (_rec.ext.hasProjectionMatrix &&
+        std::abs(_rec.ext.projectionMatrix[0]) > 1e-6 &&
+        std::abs(_rec.ext.projectionMatrix[5]) > 1e-6)
+    {
+      fx = _w * 0.5 * std::abs(_rec.ext.projectionMatrix[0]);
+      fy = _h * 0.5 * std::abs(_rec.ext.projectionMatrix[5]);
+      cx = _w * 0.5 * (1.0 - _rec.ext.projectionMatrix[2]);
+      cy = _h * 0.5 * (1.0 + _rec.ext.projectionMatrix[6]);
+    }
     const double farLim = std::max(0.0, _farClip - 1e-6);
     std::vector<double> colK2(_w);
     for (uint32_t u = 0; u < _w; ++u)
@@ -1618,6 +1896,14 @@ size_t RemoteFilamentServer::HandleSensorBatchDirect(
     }
   }
 
+  struct BboxGroupInfo
+  {
+    uint64_t groupKey = 0;
+    uint64_t topLevelNodeId = 0;
+    uint32_t label = 0;
+    std::vector<ActiveVisualRef> members;
+  };
+
   // Per-item batched execution state: allows ALL GPU raster sensors in the
   // batch to share ONE BeginFrame()/EndFrame()/FlushAndWait() while CPU
   // multi-threaded SAH BVH Lidar runs in parallel during GPU execution!
@@ -1630,9 +1916,13 @@ size_t RemoteFilamentServer::HandleSensorBatchDirect(
     uint32_t h = 0;
     uint32_t outMask = 0;
     bool wantColor = false;
+    bool wantWideAngle = false;
     bool wantDepth = false;
     bool wantFlat = false;
     bool isLidar = false;
+    bool isBbox = false;
+    bool colorNeedsCpuConvert = false;
+    uint32_t colorTargetPf = kPfR8G8B8A8;
 
     // External ring slot state
     bool useExtPool = false;
@@ -1652,12 +1942,21 @@ size_t RemoteFilamentServer::HandleSensorBatchDirect(
     uint8_t *flatReadbackDst = nullptr;
     size_t flatReadbackBytes = 0;
 
-    // Flat pass descriptor (Thermal or Segmentation)
+    // Flat pass descriptor (Thermal, Segmentation, or BoundingBox ID pass)
     std::vector<std::pair<FilamentVisualHandle *, uint32_t>> flatVisualColors;
+    std::unordered_map<FilamentVisualHandle *, filament::MaterialInstance *>
+        flatCustomMats;
     filament::math::float4 flatClearColor{0.0f, 0.0f, 0.0f, 1.0f};
-    double nearClip = 0.05;
-    double farClip = 100.0;
+    std::vector<BboxGroupInfo> bboxGroups;  // 1-indexed by flat ID (index 0 unused)
+
+    // Separate color vs depth clip planes (prevents depth_far clipping RGB!)
+    double colorNearClip = 0.05;
+    double colorFarClip = 100.0;
+    double depthNearClip = 0.05;
+    double depthFarClip = 100.0;
     double hfov = 1.0471975511965976;
+    bool thermalIsL8 = false;
+    bool segEmitRgb = true;
     float itemRenderMs = 0.0f;
   };
 
@@ -1689,10 +1988,19 @@ size_t RemoteFilamentServer::HandleSensorBatchDirect(
     bp.pose = FromWirePose(item.world_pose);
     rec->lastWorldPose = bp.pose;
     bp.outMask = (item.output_mask != 0) ? item.output_mask : rec->spec.output_mask;
-    bp.hfov = (rec->spec.hfov > 0.01 && rec->spec.hfov < 3.13)
-                  ? rec->spec.hfov : 1.0471975511965976;
 
     const auto kind = rec->spec.kind;
+    if (kind == proto::SensorKind::WideAngleCamera)
+    {
+      bp.hfov = (rec->spec.hfov > 0.01 && rec->spec.hfov <= 2.0 * GZ_PI + 1e-3)
+                    ? rec->spec.hfov : 1.0471975511965976;
+    }
+    else
+    {
+      bp.hfov = (rec->spec.hfov > 0.01 && rec->spec.hfov < 3.13)
+                    ? rec->spec.hfov : 1.0471975511965976;
+    }
+
     if (kind == proto::SensorKind::GpuRays)
     {
       bp.isLidar = true;
@@ -1732,31 +2040,49 @@ size_t RemoteFilamentServer::HandleSensorBatchDirect(
       bp.w = (item.width > 0) ? item.width : std::max(1u, rec->spec.width);
       bp.h = (item.height > 0) ? item.height : std::max(1u, rec->spec.height);
       const size_t n = static_cast<size_t>(bp.w) * bp.h;
-      const double baseNear = (rec->spec.near_clip > 0.0) ? rec->spec.near_clip : 0.05;
-      const double baseFar = (rec->spec.far_clip > baseNear) ? rec->spec.far_clip : 100.0;
-      bp.nearClip = (rec->spec.depth_near > 0.0) ? rec->spec.depth_near : baseNear;
-      bp.farClip = (rec->spec.depth_far > bp.nearClip) ? rec->spec.depth_far : baseFar;
+      bp.colorNearClip = (rec->spec.near_clip > 0.0) ? rec->spec.near_clip : 0.05;
+      bp.colorFarClip =
+          (rec->spec.far_clip > bp.colorNearClip) ? rec->spec.far_clip : 100.0;
+      bp.depthNearClip =
+          (rec->spec.depth_near > 0.0) ? rec->spec.depth_near : bp.colorNearClip;
+      bp.depthFarClip = (rec->spec.depth_far > bp.depthNearClip)
+                            ? rec->spec.depth_far
+                            : bp.colorFarClip;
 
       if (kind == proto::SensorKind::Camera ||
           kind == proto::SensorKind::WideAngleCamera)
       {
-        bp.wantColor = true;
+        if (kind == proto::SensorKind::WideAngleCamera)
+          bp.wantWideAngle = true;
+        else
+          bp.wantColor = true;
         needGpuFrame = true;
-        // Zero-swizzle RGBA8 directly into IOSurface/SHM ring slot!
+
+        const bool explicitConv =
+            IsExplicitColorConvertFormat(rec->spec.pixel_format);
+        bp.colorNeedsCpuConvert = explicitConv;
+        bp.colorTargetPf = explicitConv ? rec->spec.pixel_format : kPfR8G8B8A8;
         const uint64_t rgbaBytes = static_cast<uint64_t>(n) * 4u;
-        if (this->EnsureSensorPool(*rec, rgbaBytes, preferInProc))
+        const uint64_t slotBytes =
+            explicitConv
+                ? (static_cast<uint64_t>(n) *
+                   BytesPerPixelForColorFormat(bp.colorTargetPf))
+                : rgbaBytes;
+        if (this->EnsureSensorPool(*rec, slotBytes, preferInProc))
         {
           bp.slotBase = rec->bufferWriter.BeginWrite(bp.slot);
           bp.useExtPool = (bp.slotBase != nullptr);
         }
-        if (bp.useExtPool)
+        if (bp.useExtPool && !bp.colorNeedsCpuConvert)
         {
+          // Zero-swizzle RGBA8 directly into IOSurface/SHM/InProcHeap ring slot!
           bp.rgbOff = 0u;
           bp.colorReadbackDst = bp.slotBase;
           bp.colorReadbackBytes = static_cast<size_t>(rgbaBytes);
         }
         else
         {
+          bp.rgbOff = 0u;
           rec->rgbaTmpBuf.resize(static_cast<size_t>(rgbaBytes));
           bp.colorReadbackDst = rec->rgbaTmpBuf.data();
           bp.colorReadbackBytes = rec->rgbaTmpBuf.size();
@@ -1775,11 +2101,24 @@ size_t RemoteFilamentServer::HandleSensorBatchDirect(
         needGpuFrame = needGpuFrame || bp.wantColor || bp.wantDepth;
         needVisualList = needVisualList || bp.wantDepth;
 
-        const uint64_t dBytes = bp.wantDepth ? (static_cast<uint64_t>(n) * sizeof(float)) : 0u;
+        const bool explicitConv =
+            bp.wantColor && IsExplicitColorConvertFormat(rec->spec.pixel_format);
+        bp.colorNeedsCpuConvert = explicitConv;
+        bp.colorTargetPf = explicitConv ? rec->spec.pixel_format : kPfR8G8B8A8;
+
+        const uint64_t dBytes =
+            bp.wantDepth ? (static_cast<uint64_t>(n) * sizeof(float)) : 0u;
         bp.depthOff = 0u;
         bp.rgbOff = bp.wantDepth ? proto::AlignSensorPlaneOffset(dBytes) : 0u;
         const uint64_t rgbaBytes = bp.wantColor ? (static_cast<uint64_t>(n) * 4u) : 0u;
-        const uint64_t totalSlot = bp.rgbOff + rgbaBytes;
+        const uint64_t colorSlotBytes =
+            bp.wantColor
+                ? (explicitConv
+                       ? (static_cast<uint64_t>(n) *
+                          BytesPerPixelForColorFormat(bp.colorTargetPf))
+                       : rgbaBytes)
+                : 0u;
+        const uint64_t totalSlot = bp.rgbOff + colorSlotBytes;
 
         if (totalSlot > 0 && this->EnsureSensorPool(*rec, totalSlot, preferInProc))
         {
@@ -1791,7 +2130,8 @@ size_t RemoteFilamentServer::HandleSensorBatchDirect(
         {
           if (bp.useExtPool)
           {
-            bp.depthReadbackDst = reinterpret_cast<float *>(bp.slotBase + bp.depthOff);
+            bp.depthReadbackDst =
+                reinterpret_cast<float *>(bp.slotBase + bp.depthOff);
           }
           else
           {
@@ -1802,7 +2142,7 @@ size_t RemoteFilamentServer::HandleSensorBatchDirect(
         }
         if (bp.wantColor)
         {
-          if (bp.useExtPool)
+          if (bp.useExtPool && !bp.colorNeedsCpuConvert)
           {
             bp.colorReadbackDst = bp.slotBase + bp.rgbOff;
             bp.colorReadbackBytes = static_cast<size_t>(rgbaBytes);
@@ -1820,9 +2160,12 @@ size_t RemoteFilamentServer::HandleSensorBatchDirect(
       else if (kind == proto::SensorKind::ThermalCamera)
       {
         bp.wantFlat = true;
+        bp.thermalIsL8 = (rec->spec.pixel_format == kPfL8);
         needGpuFrame = true;
         needVisualList = true;
 
+        // Both PF_L8 and PF_L16 use uint16_t elements (RemoteThermalCamera contract;
+        // PF_L8 clamps values to [0..255]).
         const uint64_t thermBytes = static_cast<uint64_t>(n) * sizeof(uint16_t);
         bp.thermOff = 0u;
         if (this->EnsureSensorPool(*rec, thermBytes, preferInProc))
@@ -1837,14 +2180,16 @@ size_t RemoteFilamentServer::HandleSensorBatchDirect(
       else if (kind == proto::SensorKind::SegmentationCamera)
       {
         bp.wantFlat = true;
+        bp.segEmitRgb =
+            rec->ext.segColoredMap || ((bp.outMask & proto::kSensorOutRgb) != 0u);
         needGpuFrame = true;
         needVisualList = true;
 
         const uint64_t semBytes = static_cast<uint64_t>(n) * sizeof(uint32_t);
         bp.semOff = 0u;
         bp.rgbOff = proto::AlignSensorPlaneOffset(semBytes);
-        const uint64_t rgbBytes = static_cast<uint64_t>(n) * 3u;
-        const uint64_t totalSlot = bp.rgbOff + rgbBytes;
+        const uint64_t rgbBytes = bp.segEmitRgb ? (static_cast<uint64_t>(n) * 3u) : 0u;
+        const uint64_t totalSlot = bp.segEmitRgb ? (bp.rgbOff + rgbBytes) : semBytes;
         if (this->EnsureSensorPool(*rec, totalSlot, preferInProc))
         {
           bp.slotBase = rec->bufferWriter.BeginWrite(bp.slot);
@@ -1854,15 +2199,40 @@ size_t RemoteFilamentServer::HandleSensorBatchDirect(
         bp.flatReadbackDst = rec->rgbaTmpBuf.data();
         bp.flatReadbackBytes = rec->rgbaTmpBuf.size();
       }
+      else if (kind == proto::SensorKind::BoundingBoxCamera)
+      {
+        bp.wantFlat = true;
+        bp.isBbox = true;
+        needGpuFrame = true;
+        needVisualList = true;
+        rec->rgbaTmpBuf.resize(n * 4u);
+        bp.flatReadbackDst = rec->rgbaTmpBuf.data();
+        bp.flatReadbackBytes = rec->rgbaTmpBuf.size();
+      }
 
       if (!rec->camView)
         rec->camView = this->engine_->CreateCameraView(false);
       if (rec->camView)
       {
-        this->engine_->ConfigureCameraView(
-            *rec->camView, bp.w, bp.h, bp.hfov, bp.nearClip, bp.farClip,
-            rec->spec.is_orthographic, rec->spec.visibility_mask,
-            bp.wantColor, bp.wantDepth, bp.wantFlat);
+        this->engine_->SetCameraExtensions(
+            *rec->camView, rec->ext.aspectRatio, rec->ext.hasProjectionMatrix,
+            rec->ext.hasProjectionMatrix ? rec->ext.projectionMatrix : nullptr,
+            rec->ext.hasBackgroundColor, rec->ext.backgroundColor,
+            rec->ext.antiAliasing);
+        if (bp.wantWideAngle)
+        {
+          this->engine_->ConfigureWideAngleView(
+              *rec->camView, bp.w, bp.h, bp.hfov, bp.colorNearClip,
+              bp.colorFarClip, rec->spec.visibility_mask, rec->ext.lens);
+        }
+        else
+        {
+          this->engine_->ConfigureCameraView(
+              *rec->camView, bp.w, bp.h, bp.hfov, bp.colorNearClip,
+              bp.colorFarClip, rec->spec.is_orthographic,
+              rec->spec.visibility_mask, bp.wantColor, bp.wantDepth,
+              bp.wantFlat);
+        }
         this->engine_->SetCameraWorldPose(*rec->camView, bp.pose);
       }
     }
@@ -1870,12 +2240,17 @@ size_t RemoteFilamentServer::HandleSensorBatchDirect(
     plans.push_back(std::move(bp));
   }
 
-  // Prepare visual list + pre-warm flat material instances BEFORE BeginFrame()
-  // so Filament commits every uniform buffer on BeginFrame()!
+  // Prepare visual list + pre-warm flat/thermal material instances BEFORE
+  // BeginFrame() so Filament commits every uniform buffer on BeginFrame()!
+  std::vector<ActiveVisualRef> activeRefs;
   std::vector<FilamentVisualHandle *> allVisuals;
   if (needVisualList)
   {
-    this->CollectAllActiveVisuals(allVisuals);
+    this->CollectAllActiveVisualRefs(activeRefs);
+    allVisuals.reserve(activeRefs.size());
+    for (const auto &r : activeRefs)
+      allVisuals.push_back(r.vis);
+
     (void)this->engine_->GetDepthMaterialInstance();
     for (auto &bp : plans)
     {
@@ -1888,13 +2263,17 @@ size_t RemoteFilamentServer::HandleSensorBatchDirect(
                               ? bp.rec->spec.thermal_resolution : 0.01f;
         const float amb = (bp.rec->spec.ambient_temp > 0.0f)
                               ? bp.rec->spec.ambient_temp : 295.0f;
+        const float ambRange = bp.rec->ext.thermalAmbientRange;
+        const long maxQuantL = bp.thermalIsL8 ? 255l : 65535l;
         const float minT = (bp.rec->spec.thermal_min_temp > 0.0f)
                                ? bp.rec->spec.thermal_min_temp : 0.0f;
+        const float defaultMaxT = static_cast<float>(maxQuantL) * res;
         const float maxT = (bp.rec->spec.thermal_max_temp > minT)
-                               ? bp.rec->spec.thermal_max_temp : 10000.0f;
+                               ? bp.rec->spec.thermal_max_temp : defaultMaxT;
         auto encodeTemp = [&](float _tempK) -> uint32_t {
           const float clamped = std::clamp(_tempK, minT, maxT);
-          const long raw = std::clamp(std::lround(clamped / res), 0l, 65535l);
+          const long raw =
+              std::clamp(std::lround(clamped / res), 0l, maxQuantL);
           return static_cast<uint32_t>(raw);
         };
         const uint32_t ambRaw = encodeTemp(amb);
@@ -1902,11 +2281,33 @@ size_t RemoteFilamentServer::HandleSensorBatchDirect(
             ((ambRaw >> 0) & 0xFFu) / 255.0f,
             ((ambRaw >> 8) & 0xFFu) / 255.0f,
             0.0f, 1.0f};
-        bp.flatVisualColors.reserve(allVisuals.size());
-        for (auto *vis : allVisuals)
+        bp.flatVisualColors.reserve(activeRefs.size());
+        for (const auto &ref : activeRefs)
         {
-          const uint32_t rgb24 =
-              encodeTemp(vis->hasTemperature ? vis->temperature : amb);
+          auto *vis = ref.vis;
+          if (!vis->temperatureMapPath.empty())
+          {
+            if (auto *tmi = this->engine_->GetThermalTextureMaterialInstance(
+                    *vis, minT, maxT, res, static_cast<float>(maxQuantL)))
+            {
+              bp.flatCustomMats[vis] = tmi;
+              bp.flatVisualColors.emplace_back(vis, ambRaw);
+              continue;
+            }
+          }
+          float effTemp = amb;
+          if (vis->hasTemperature)
+          {
+            effTemp = vis->temperature;
+          }
+          else if (ambRange > 0.0f)
+          {
+            // Match thermal_camera_fs.glsl: darker albedo = warmer within
+            // [amb - ambRange/2, amb + ambRange/2]
+            const float dNorm = 1.0f - vis->albedoGray;
+            effTemp = amb - ambRange * 0.5f + (1.0f - dNorm) * ambRange;
+          }
+          const uint32_t rgb24 = encodeTemp(effTemp);
           (void)this->engine_->GetFlatMaterialInstance(rgb24);
           bp.flatVisualColors.emplace_back(vis, rgb24);
         }
@@ -1914,17 +2315,89 @@ size_t RemoteFilamentServer::HandleSensorBatchDirect(
       else if (kind == proto::SensorKind::SegmentationCamera)
       {
         const bool isPanoptic = (bp.rec->spec.segmentation_type == 1);
-        bp.flatClearColor = {0.0f, 0.0f, 0.0f, 1.0f};
-        bp.flatVisualColors.reserve(allVisuals.size());
-        uint32_t instCounter = 1u;
-        for (auto *vis : allVisuals)
+        const uint32_t bgLabel = bp.rec->ext.segBackgroundLabel & 0xFFu;
+        const uint32_t bgId = isPanoptic ? (bgLabel << 16) : bgLabel;
+        bp.flatClearColor = {
+            ((bgId >> 0) & 0xFFu) / 255.0f,
+            ((bgId >> 8) & 0xFFu) / 255.0f,
+            ((bgId >> 16) & 0xFFu) / 255.0f,
+            1.0f};
+        bp.flatVisualColors.reserve(activeRefs.size());
+        for (const auto &ref : activeRefs)
         {
-          const uint32_t id = isPanoptic
-                                  ? (((vis->label & 0xFFu) << 16) |
-                                     (instCounter++ & 0xFFFFu))
-                                  : (vis->label & 0xFFFFFFu);
+          auto *vis = ref.vis;
+          uint32_t id = bgId;
+          if (vis->label != 0u)
+          {
+            if (isPanoptic)
+            {
+              const uint64_t effEnt =
+                  this->ResolveEffectiveEntityId(*ref.ns, ref.nodeId);
+              const uint64_t groupKey =
+                  (vis->topLevelNodeId != 0u)
+                      ? vis->topLevelNodeId
+                      : (effEnt != 0u ? effEnt : ref.nodeId);
+              const uint16_t instId =
+                  this->GetOrAllocPanopticInstanceId(groupKey);
+              id = ((vis->label & 0xFFu) << 16) | static_cast<uint32_t>(instId);
+            }
+            else
+            {
+              id = (vis->label & 0xFFu);
+            }
+          }
           (void)this->engine_->GetFlatMaterialInstance(id);
           bp.flatVisualColors.emplace_back(vis, id);
+        }
+      }
+      else if (kind == proto::SensorKind::BoundingBoxCamera)
+      {
+        bp.flatClearColor = {0.0f, 0.0f, 0.0f, 1.0f};
+        bp.bboxGroups.clear();
+        bp.bboxGroups.emplace_back();  // slot 0 reserved for background/unlabeled
+        std::unordered_map<uint64_t, uint32_t> groupKeyToIdx;
+        const uint32_t effMask = bp.rec->spec.visibility_mask & ~0x1u;
+        bp.flatVisualColors.reserve(activeRefs.size());
+        (void)this->engine_->GetFlatMaterialInstance(0u);
+        for (const auto &ref : activeRefs)
+        {
+          auto *vis = ref.vis;
+          if ((vis->visibilityFlags & effMask) == 0u)
+            continue;
+          if (vis->label == 0u)
+          {
+            // Render unlabeled geometry as ID 0 so it properly occludes labeled
+            // objects in the Z-buffer without generating boxes itself.
+            bp.flatVisualColors.emplace_back(vis, 0u);
+            continue;
+          }
+          const uint64_t effEnt =
+              this->ResolveEffectiveEntityId(*ref.ns, ref.nodeId);
+          const uint64_t groupKey =
+              (vis->topLevelNodeId != 0u)
+                  ? vis->topLevelNodeId
+                  : (effEnt != 0u ? effEnt : ref.nodeId);
+          uint32_t gid = 0u;
+          if (auto it = groupKeyToIdx.find(groupKey); it != groupKeyToIdx.end())
+          {
+            gid = it->second;
+          }
+          else if (bp.bboxGroups.size() < 0xFFFFFFu)
+          {
+            gid = static_cast<uint32_t>(bp.bboxGroups.size());
+            BboxGroupInfo gi;
+            gi.groupKey = groupKey;
+            gi.topLevelNodeId = vis->topLevelNodeId;
+            gi.label = vis->label;
+            bp.bboxGroups.push_back(std::move(gi));
+            groupKeyToIdx[groupKey] = gid;
+          }
+          if (gid != 0u)
+          {
+            bp.bboxGroups[gid].members.push_back(ref);
+            (void)this->engine_->GetFlatMaterialInstance(gid);
+            bp.flatVisualColors.emplace_back(vis, gid);
+          }
         }
       }
     }
@@ -1935,10 +2408,12 @@ size_t RemoteFilamentServer::HandleSensorBatchDirect(
   const auto tGpuSub0 = Clock::now();
   if (needGpuFrame && this->engine_->BeginFrame())
   {
-    // 2a. Color views first (materials untouched)
+    // 2a. Color & WideAngle views first (materials untouched)
     for (auto &bp : plans)
     {
-      if (bp.wantColor && bp.rec->camView)
+      if (bp.wantWideAngle && bp.rec->camView)
+        this->engine_->RenderWideAngleView(*bp.rec->camView);
+      else if (bp.wantColor && bp.rec->camView)
         this->engine_->RenderColorView(*bp.rec->camView);
     }
     // 2b. Depth views (depth material override & restore)
@@ -1946,14 +2421,15 @@ size_t RemoteFilamentServer::HandleSensorBatchDirect(
     {
       if (bp.wantDepth && bp.rec->camView)
         this->engine_->RenderDepthView(
-            *bp.rec->camView, bp.nearClip, bp.farClip, allVisuals);
+            *bp.rec->camView, bp.depthNearClip, bp.depthFarClip, allVisuals);
     }
-    // 2c. Flat views (Thermal & Segmentation)
+    // 2c. Flat views (Thermal, Segmentation, BoundingBox ID pass)
     for (auto &bp : plans)
     {
       if (bp.wantFlat && bp.rec->camView)
         this->engine_->RenderFlatPassView(
-            *bp.rec->camView, bp.flatVisualColors, bp.flatClearColor);
+            *bp.rec->camView, bp.flatVisualColors, bp.flatClearColor,
+            bp.flatCustomMats.empty() ? nullptr : &bp.flatCustomMats);
     }
 
     // Queue ALL non-blocking GPU->CPU readPixels BEFORE EndFrame() so Metal
@@ -1964,7 +2440,8 @@ size_t RemoteFilamentServer::HandleSensorBatchDirect(
     {
       if (!bp.rec->camView)
         continue;
-      if (bp.wantColor && bp.colorReadbackDst && bp.rec->camView->colorTarget.target)
+      if ((bp.wantColor || bp.wantWideAngle) && bp.colorReadbackDst &&
+          bp.rec->camView->colorTarget.target)
       {
         renderer->readPixels(
             bp.rec->camView->colorTarget.target, 0, 0, bp.w, bp.h,
@@ -2076,7 +2553,7 @@ size_t RemoteFilamentServer::HandleSensorBatchDirect(
   const float perGpuItemMs =
       gpuItemCount > 0 ? (gpuBatchMs / static_cast<float>(gpuItemCount)) : 0.0f;
 
-  // Phase 5: In-place post-processing (depth clamp, flat decode) + publish slots
+  // Phase 5: In-place post-processing (depth clamp, flat decode, bbox extract) + publish slots
   const auto tPost0 = Clock::now();
   std::vector<RenderedSensorView> views;
   views.reserve(plans.size());
@@ -2123,22 +2600,37 @@ size_t RemoteFilamentServer::HandleSensorBatchDirect(
     {
       if (bp.useExtPool)
       {
+        uint32_t strideBytes = bp.w * 4u;
+        uint32_t outPf = kPfR8G8B8A8;
+        uint32_t outBit = proto::kSensorOutRgba;
+        uint64_t byteLen = static_cast<uint64_t>(n) * 4u;
+        if (bp.colorNeedsCpuConvert)
+        {
+          ConvertRgba8ToTargetFormat(
+              bp.rec->rgbaTmpBuf.data(), bp.w, bp.h, bp.colorTargetPf,
+              bp.slotBase + bp.rgbOff, strideBytes, outPf, outBit);
+          byteLen = static_cast<uint64_t>(strideBytes) * bp.h;
+        }
         const uint64_t seq = bp.rec->bufferWriter.EndWrite(bp.slot);
         if (seq > 0)
         {
-          v.pixelFormat = kPfR8G8B8A8;
-          v.outputMask = proto::kSensorOutRgba;
+          v.pixelFormat = outPf;
+          v.outputMask = outBit;
           v.rgbBuf = bp.rec->bufferWriter.MakeDescriptor(
-              bp.slot, seq, bp.rgbOff, n * 4u, bp.w, bp.h, bp.w * 4u,
-              kPfR8G8B8A8);
+              bp.slot, seq, bp.rgbOff, byteLen, bp.w, bp.h, strideBytes, outPf);
         }
       }
       else
       {
-        const bool wantRgba = (bp.rec->spec.pixel_format == kPfR8G8B8A8) ||
-                              ((bp.outMask & proto::kSensorOutRgba) != 0 &&
-                               bp.rec->spec.pixel_format != kPfR8G8B8);
-        if (wantRgba)
+        uint32_t inlineTargetPf = bp.rec->spec.pixel_format;
+        if (!IsExplicitColorConvertFormat(inlineTargetPf))
+        {
+          const bool wantRgba = (inlineTargetPf == kPfR8G8B8A8) ||
+                                ((bp.outMask & proto::kSensorOutRgba) != 0 &&
+                                 inlineTargetPf != kPfR8G8B8);
+          inlineTargetPf = wantRgba ? kPfR8G8B8A8 : kPfR8G8B8;
+        }
+        if (inlineTargetPf == kPfR8G8B8A8)
         {
           v.pixelFormat = kPfR8G8B8A8;
           v.outputMask = proto::kSensorOutRgba;
@@ -2147,17 +2639,17 @@ size_t RemoteFilamentServer::HandleSensorBatchDirect(
         }
         else
         {
-          bp.rec->rgbBuf.resize(n * 3u);
-          const uint8_t *src = bp.rec->rgbaTmpBuf.data();
-          uint8_t *dst = bp.rec->rgbBuf.data();
-          for (size_t i = 0; i < n; ++i)
-          {
-            dst[i * 3u + 0u] = src[i * 4u + 0u];
-            dst[i * 3u + 1u] = src[i * 4u + 1u];
-            dst[i * 3u + 2u] = src[i * 4u + 2u];
-          }
-          v.pixelFormat = kPfR8G8B8;
-          v.outputMask = proto::kSensorOutRgb;
+          const size_t outBytes =
+              n * static_cast<size_t>(BytesPerPixelForColorFormat(inlineTargetPf));
+          bp.rec->rgbBuf.resize(outBytes);
+          uint32_t strideBytes = 0;
+          uint32_t outPf = inlineTargetPf;
+          uint32_t outBit = proto::kSensorOutRgb;
+          ConvertRgba8ToTargetFormat(
+              bp.rec->rgbaTmpBuf.data(), bp.w, bp.h, inlineTargetPf,
+              bp.rec->rgbBuf.data(), strideBytes, outPf, outBit);
+          v.pixelFormat = outPf;
+          v.outputMask = outBit;
           v.rgbPtr = bp.rec->rgbBuf.data();
           v.rgbBytes = bp.rec->rgbBuf.size();
         }
@@ -2170,10 +2662,21 @@ size_t RemoteFilamentServer::HandleSensorBatchDirect(
       {
         this->ClampDepthPlaneInPlace(
             *bp.rec, bp.depthReadbackDst, bp.w, bp.h, bp.hfov,
-            bp.nearClip, bp.farClip);
+            bp.depthNearClip, bp.depthFarClip);
       }
       if (bp.useExtPool)
       {
+        uint32_t cStride = bp.w * 4u;
+        uint32_t cPf = kPfR8G8B8A8;
+        uint32_t cBit = proto::kSensorOutRgba;
+        uint64_t cLen = static_cast<uint64_t>(n) * 4u;
+        if (bp.wantColor && bp.colorNeedsCpuConvert)
+        {
+          ConvertRgba8ToTargetFormat(
+              bp.rec->rgbaTmpBuf.data(), bp.w, bp.h, bp.colorTargetPf,
+              bp.slotBase + bp.rgbOff, cStride, cPf, cBit);
+          cLen = static_cast<uint64_t>(cStride) * bp.h;
+        }
         const uint64_t seq = bp.rec->bufferWriter.EndWrite(bp.slot);
         if (seq > 0)
         {
@@ -2186,11 +2689,10 @@ size_t RemoteFilamentServer::HandleSensorBatchDirect(
           }
           if (bp.wantColor)
           {
-            v.pixelFormat = kPfR8G8B8A8;
-            v.outputMask |= proto::kSensorOutRgba;
+            v.pixelFormat = cPf;
+            v.outputMask |= cBit;
             v.rgbBuf = bp.rec->bufferWriter.MakeDescriptor(
-                bp.slot, seq, bp.rgbOff, n * 4u, bp.w, bp.h, bp.w * 4u,
-                kPfR8G8B8A8);
+                bp.slot, seq, bp.rgbOff, cLen, bp.w, bp.h, cStride, cPf);
           }
         }
       }
@@ -2204,8 +2706,13 @@ size_t RemoteFilamentServer::HandleSensorBatchDirect(
         }
         if (bp.wantColor)
         {
-          const bool wantRgba = (bp.outMask & proto::kSensorOutRgba) != 0;
-          if (wantRgba)
+          uint32_t inlineTargetPf = bp.rec->spec.pixel_format;
+          if (!IsExplicitColorConvertFormat(inlineTargetPf))
+          {
+            const bool wantRgba = (bp.outMask & proto::kSensorOutRgba) != 0;
+            inlineTargetPf = wantRgba ? kPfR8G8B8A8 : kPfR8G8B8;
+          }
+          if (inlineTargetPf == kPfR8G8B8A8)
           {
             v.pixelFormat = kPfR8G8B8A8;
             v.outputMask |= proto::kSensorOutRgba;
@@ -2214,17 +2721,17 @@ size_t RemoteFilamentServer::HandleSensorBatchDirect(
           }
           else
           {
-            bp.rec->rgbBuf.resize(n * 3u);
-            const uint8_t *src = bp.rec->rgbaTmpBuf.data();
-            uint8_t *dst = bp.rec->rgbBuf.data();
-            for (size_t i = 0; i < n; ++i)
-            {
-              dst[i * 3u + 0u] = src[i * 4u + 0u];
-              dst[i * 3u + 1u] = src[i * 4u + 1u];
-              dst[i * 3u + 2u] = src[i * 4u + 2u];
-            }
-            v.pixelFormat = kPfR8G8B8;
-            v.outputMask |= proto::kSensorOutRgb;
+            const size_t outBytes =
+                n * static_cast<size_t>(BytesPerPixelForColorFormat(inlineTargetPf));
+            bp.rec->rgbBuf.resize(outBytes);
+            uint32_t cStride = 0;
+            uint32_t cPf = inlineTargetPf;
+            uint32_t cBit = proto::kSensorOutRgb;
+            ConvertRgba8ToTargetFormat(
+                bp.rec->rgbaTmpBuf.data(), bp.w, bp.h, inlineTargetPf,
+                bp.rec->rgbBuf.data(), cStride, cPf, cBit);
+            v.pixelFormat = cPf;
+            v.outputMask |= cBit;
             v.rgbPtr = bp.rec->rgbBuf.data();
             v.rgbBytes = bp.rec->rgbBuf.size();
           }
@@ -2243,13 +2750,17 @@ size_t RemoteFilamentServer::HandleSensorBatchDirect(
         bp.rec->thermalBuf.resize(n);
         tDst = bp.rec->thermalBuf.data();
       }
+      const uint16_t maxVal16 = bp.thermalIsL8 ? 255u : 65535u;
       const uint8_t *src = bp.rec->rgbaTmpBuf.data();
       for (size_t i = 0; i < n; ++i)
       {
-        tDst[i] = static_cast<uint16_t>(src[i * 4u + 0u]) |
-                  (static_cast<uint16_t>(src[i * 4u + 1u]) << 8u);
+        const uint16_t val =
+            static_cast<uint16_t>(src[i * 4u + 0u]) |
+            (static_cast<uint16_t>(src[i * 4u + 1u]) << 8u);
+        tDst[i] = std::min(val, maxVal16);
       }
-      v.pixelFormat = kPfL16;
+      const uint32_t thermPf = bp.thermalIsL8 ? kPfL8 : kPfL16;
+      v.pixelFormat = thermPf;
       if (bp.useExtPool)
       {
         const uint64_t seq = bp.rec->bufferWriter.EndWrite(bp.slot);
@@ -2257,7 +2768,7 @@ size_t RemoteFilamentServer::HandleSensorBatchDirect(
         {
           v.thermalBuf = bp.rec->bufferWriter.MakeDescriptor(
               bp.slot, seq, bp.thermOff, n * sizeof(uint16_t), bp.w, bp.h,
-              bp.w * static_cast<uint32_t>(sizeof(uint16_t)), kPfL16);
+              bp.w * static_cast<uint32_t>(sizeof(uint16_t)), thermPf);
           v.outputMask = proto::kSensorOutThermal;
         }
       }
@@ -2270,33 +2781,65 @@ size_t RemoteFilamentServer::HandleSensorBatchDirect(
     }
     else if (bp.rec->spec.kind == proto::SensorKind::SegmentationCamera)
     {
+      const bool isPanoptic = (bp.rec->spec.segmentation_type == 1);
+      const uint32_t bgLabel = bp.rec->ext.segBackgroundLabel & 0xFFu;
+      uint8_t bgR = 0u, bgG = 0u, bgB = 0u;
+      if (bp.rec->ext.hasSegBackgroundColor)
+      {
+        bgR = static_cast<uint8_t>(std::clamp(
+            std::lround(bp.rec->ext.segBackgroundColor[0] * 255.0f), 0l, 255l));
+        bgG = static_cast<uint8_t>(std::clamp(
+            std::lround(bp.rec->ext.segBackgroundColor[1] * 255.0f), 0l, 255l));
+        bgB = static_cast<uint8_t>(std::clamp(
+            std::lround(bp.rec->ext.segBackgroundColor[2] * 255.0f), 0l, 255l));
+      }
+
       uint32_t *semDst = nullptr;
       uint8_t *rgbDst = nullptr;
       if (bp.useExtPool)
       {
         semDst = reinterpret_cast<uint32_t *>(bp.slotBase + bp.semOff);
-        rgbDst = bp.slotBase + bp.rgbOff;
+        if (bp.segEmitRgb)
+          rgbDst = bp.slotBase + bp.rgbOff;
       }
       else
       {
         bp.rec->semanticBuf.resize(n);
-        bp.rec->segRgbBuf.resize(n * 3u);
         semDst = bp.rec->semanticBuf.data();
-        rgbDst = bp.rec->segRgbBuf.data();
+        if (bp.segEmitRgb)
+        {
+          bp.rec->segRgbBuf.resize(n * 3u);
+          rgbDst = bp.rec->segRgbBuf.data();
+        }
       }
       const uint8_t *src = bp.rec->rgbaTmpBuf.data();
       for (size_t i = 0; i < n; ++i)
       {
-        const uint32_t id =
+        const uint32_t raw24 =
             static_cast<uint32_t>(src[i * 4u + 0u]) |
             (static_cast<uint32_t>(src[i * 4u + 1u]) << 8u) |
             (static_cast<uint32_t>(src[i * 4u + 2u]) << 16u);
+        const uint32_t id = isPanoptic ? raw24 : (raw24 & 0xFFu);
         semDst[i] = id;
-        uint8_t cr = 0, cg = 0, cb = 0;
-        SegmentationPaletteColor(id, cr, cg, cb);
-        rgbDst[i * 3u + 0u] = cr;
-        rgbDst[i * 3u + 1u] = cg;
-        rgbDst[i * 3u + 2u] = cb;
+        if (rgbDst)
+        {
+          const bool isBg =
+              isPanoptic ? ((id & 0xFFFFu) == 0u) : (id == bgLabel);
+          if (isBg)
+          {
+            rgbDst[i * 3u + 0u] = bgR;
+            rgbDst[i * 3u + 1u] = bgG;
+            rgbDst[i * 3u + 2u] = bgB;
+          }
+          else
+          {
+            uint8_t cr = 0, cg = 0, cb = 0;
+            SegmentationPaletteColor(id, cr, cg, cb);
+            rgbDst[i * 3u + 0u] = cr;
+            rgbDst[i * 3u + 1u] = cg;
+            rgbDst[i * 3u + 2u] = cb;
+          }
+        }
       }
       v.pixelFormat = kPfR8G8B8;
       if (bp.useExtPool)
@@ -2307,20 +2850,319 @@ size_t RemoteFilamentServer::HandleSensorBatchDirect(
           v.semanticBuf = bp.rec->bufferWriter.MakeDescriptor(
               bp.slot, seq, bp.semOff, n * sizeof(uint32_t), bp.w, bp.h,
               bp.w * static_cast<uint32_t>(sizeof(uint32_t)), 0u);
-          v.rgbBuf = bp.rec->bufferWriter.MakeDescriptor(
-              bp.slot, seq, bp.rgbOff, n * 3u, bp.w, bp.h, bp.w * 3u,
-              kPfR8G8B8);
-          v.outputMask = proto::kSensorOutSemanticId | proto::kSensorOutRgb;
+          v.outputMask = proto::kSensorOutSemanticId;
+          if (bp.segEmitRgb)
+          {
+            v.rgbBuf = bp.rec->bufferWriter.MakeDescriptor(
+                bp.slot, seq, bp.rgbOff, n * 3u, bp.w, bp.h, bp.w * 3u,
+                kPfR8G8B8);
+            v.outputMask |= proto::kSensorOutRgb;
+          }
         }
       }
       else
       {
         v.semanticPtr = bp.rec->semanticBuf.data();
         v.semanticCount = bp.rec->semanticBuf.size();
-        v.rgbPtr = bp.rec->segRgbBuf.data();
-        v.rgbBytes = bp.rec->segRgbBuf.size();
-        v.outputMask = proto::kSensorOutSemanticId | proto::kSensorOutRgb;
+        v.outputMask = proto::kSensorOutSemanticId;
+        if (bp.segEmitRgb)
+        {
+          v.rgbPtr = bp.rec->segRgbBuf.data();
+          v.rgbBytes = bp.rec->segRgbBuf.size();
+          v.outputMask |= proto::kSensorOutRgb;
+        }
       }
+    }
+    else if (bp.isBbox)
+    {
+      const size_t numGroups = bp.bboxGroups.size();
+      std::vector<uint8_t> groupVis(numGroups, 0u);
+      std::vector<uint32_t> visMinX(numGroups, bp.w);
+      std::vector<uint32_t> visMinY(numGroups, bp.h);
+      std::vector<uint32_t> visMaxX(numGroups, 0u);
+      std::vector<uint32_t> visMaxY(numGroups, 0u);
+
+      const uint8_t *src = bp.rec->rgbaTmpBuf.data();
+      for (uint32_t py = 0; py < bp.h; ++py)
+      {
+        const size_t rowBase = static_cast<size_t>(py) * bp.w;
+        for (uint32_t px = 0; px < bp.w; ++px)
+        {
+          const size_t idx4 = (rowBase + px) * 4u;
+          const uint32_t gid =
+              static_cast<uint32_t>(src[idx4 + 0u]) |
+              (static_cast<uint32_t>(src[idx4 + 1u]) << 8u) |
+              (static_cast<uint32_t>(src[idx4 + 2u]) << 16u);
+          if (gid > 0u && gid < numGroups)
+          {
+            groupVis[gid] = 1u;
+            if (px < visMinX[gid]) visMinX[gid] = px;
+            if (py < visMinY[gid]) visMinY[gid] = py;
+            if (px > visMaxX[gid]) visMaxX[gid] = px;
+            if (py > visMaxY[gid]) visMaxY[gid] = py;
+          }
+        }
+      }
+
+      const auto bboxMode = bp.rec->ext.bboxType;
+      gz::math::Matrix3d rGlWorld;
+      gz::math::Vector3d tGl;
+      gz::math::Quaterniond qGlWorld;
+      gz::math::Matrix4d projGl;
+      if (bboxMode != proto::BoundingBoxKind::Visible2D)
+      {
+        ComputeCameraGlView(bp.pose, rGlWorld, tGl, qGlWorld);
+        if (bboxMode == proto::BoundingBoxKind::Full2D)
+        {
+          projGl = ComputeCameraGlProj(
+              bp.w, bp.h, bp.hfov, bp.colorNearClip, bp.colorFarClip,
+              bp.rec->spec.is_orthographic, bp.rec->ext.aspectRatio,
+              bp.rec->ext.hasProjectionMatrix,
+              bp.rec->ext.hasProjectionMatrix ? bp.rec->ext.projectionMatrix
+                                              : nullptr);
+        }
+      }
+
+      auto localAabbForVisual = [&](FilamentVisualHandle *_vis) -> BvhAabb {
+        BvhAabb out;
+        for (const auto &b : _vis->blasList)
+        {
+          if (b && !b->Empty())
+            out.Expand(b->LocalAabb());
+        }
+        if (!out.Valid() && _vis->unscaledLocalAabb.Valid())
+          out = _vis->unscaledLocalAabb;
+        return out;
+      };
+
+      for (size_t gid = 1u; gid < numGroups; ++gid)
+      {
+        if (!groupVis[gid])
+          continue;
+        const auto &grp = bp.bboxGroups[gid];
+        if (grp.members.empty())
+          continue;
+
+        if (bboxMode == proto::BoundingBoxKind::Visible2D)
+        {
+          const float minX = static_cast<float>(visMinX[gid]);
+          const float minY = static_cast<float>(visMinY[gid]);
+          const float bw = static_cast<float>(visMaxX[gid] - visMinX[gid]);
+          const float bh = static_cast<float>(visMaxY[gid] - visMinY[gid]);
+          proto::BoundingBoxResult bb;
+          bb.label = grp.label;
+          bb.center[0] = minX + bw * 0.5f;
+          bb.center[1] = minY + bh * 0.5f;
+          bb.center[2] = 0.0f;
+          bb.size[0] = bw;
+          bb.size[1] = bh;
+          bb.size[2] = 0.0f;
+          bb.orientation[0] = 0.0f;
+          bb.orientation[1] = 0.0f;
+          bb.orientation[2] = 0.0f;
+          bb.orientation[3] = 1.0f;
+          v.boundingBoxes.push_back(bb);
+        }
+        else if (bboxMode == proto::BoundingBoxKind::Full2D)
+        {
+          double sMinX = std::numeric_limits<double>::infinity();
+          double sMinY = std::numeric_limits<double>::infinity();
+          double sMaxX = -std::numeric_limits<double>::infinity();
+          double sMaxY = -std::numeric_limits<double>::infinity();
+          const double nearZ = -std::max(1e-4, bp.colorNearClip);
+          const double dw = static_cast<double>(bp.w);
+          const double dh = static_cast<double>(bp.h);
+
+          auto addViewPoint = [&](const gz::math::Vector3d &_vp) {
+            const double cx = projGl(0, 0) * _vp.X() + projGl(0, 1) * _vp.Y() +
+                              projGl(0, 2) * _vp.Z() + projGl(0, 3);
+            const double cy = projGl(1, 0) * _vp.X() + projGl(1, 1) * _vp.Y() +
+                              projGl(1, 2) * _vp.Z() + projGl(1, 3);
+            const double cw = projGl(3, 0) * _vp.X() + projGl(3, 1) * _vp.Y() +
+                              projGl(3, 2) * _vp.Z() + projGl(3, 3);
+            if (std::abs(cw) < 1e-9)
+              return;
+            const double ndcX = cx / cw;
+            const double ndcY = cy / cw;
+            const double sx = std::clamp((ndcX * 0.5 + 0.5) * dw, 0.0, dw);
+            const double sy = std::clamp((1.0 - (ndcY * 0.5 + 0.5)) * dh, 0.0, dh);
+            if (sx < sMinX) sMinX = sx;
+            if (sy < sMinY) sMinY = sy;
+            if (sx > sMaxX) sMaxX = sx;
+            if (sy > sMaxY) sMaxY = sy;
+          };
+
+          static constexpr int kBoxEdges[12][2] = {
+              {0, 1}, {1, 3}, {3, 2}, {2, 0},
+              {4, 5}, {5, 7}, {7, 6}, {6, 4},
+              {0, 4}, {1, 5}, {2, 6}, {3, 7}};
+
+          for (const auto &m : grp.members)
+          {
+            if (m.vis->gltfBlasPending)
+              this->engine_->EnsureVisualBlas(*m.vis);
+            const BvhAabb lb = localAabbForVisual(m.vis);
+            if (!lb.Valid())
+              continue;
+            const gz::math::Matrix4d wm =
+                this->ComputeNodeWorldMatrix(*m.ns, m.nodeId, true);
+
+            gz::math::Vector3d cornersV[8];
+            bool allInFront = true;
+            for (int ci = 0; ci < 8; ++ci)
+            {
+              const gz::math::Vector3d lp(
+                  (ci & 1) ? lb.bmax.x : lb.bmin.x,
+                  (ci & 2) ? lb.bmax.y : lb.bmin.y,
+                  (ci & 4) ? lb.bmax.z : lb.bmin.z);
+              const gz::math::Vector3d wp = wm * lp;
+              cornersV[ci] = rGlWorld * wp + tGl;
+              if (cornersV[ci].Z() > nearZ)
+                allInFront = false;
+            }
+
+            size_t totalTris = 0;
+            for (const auto &b : m.vis->blasList)
+              if (b)
+                totalTris += b->TriangleCount();
+
+            if (allInFront && totalTris > 0 && totalTris <= 4096u)
+            {
+              for (const auto &b : m.vis->blasList)
+              {
+                if (!b)
+                  continue;
+                for (const auto &tri : b->Triangles())
+                {
+                  const BvhVec3 vs[3] = {tri.v0, tri.v0 + tri.e1, tri.v0 + tri.e2};
+                  for (int k = 0; k < 3; ++k)
+                  {
+                    const gz::math::Vector3d wp =
+                        wm * gz::math::Vector3d(vs[k].x, vs[k].y, vs[k].z);
+                    addViewPoint(rGlWorld * wp + tGl);
+                  }
+                }
+              }
+            }
+            else
+            {
+              for (int ei = 0; ei < 12; ++ei)
+              {
+                gz::math::Vector3d a = cornersV[kBoxEdges[ei][0]];
+                gz::math::Vector3d b = cornersV[kBoxEdges[ei][1]];
+                const bool aBehind = (a.Z() > nearZ);
+                const bool bBehind = (b.Z() > nearZ);
+                if (aBehind && bBehind)
+                  continue;
+                if (aBehind || bBehind)
+                {
+                  const double denom = b.Z() - a.Z();
+                  if (std::abs(denom) < 1e-9)
+                    continue;
+                  const double t = (nearZ - a.Z()) / denom;
+                  const gz::math::Vector3d clipP = a + (b - a) * t;
+                  if (aBehind)
+                    a = clipP;
+                  else
+                    b = clipP;
+                }
+                addViewPoint(a);
+                addViewPoint(b);
+              }
+            }
+          }
+
+          if (sMaxX >= sMinX && sMaxY >= sMinY && std::isfinite(sMinX))
+          {
+            const float bw = static_cast<float>(sMaxX - sMinX);
+            const float bh = static_cast<float>(sMaxY - sMinY);
+            proto::BoundingBoxResult bb;
+            bb.label = grp.label;
+            bb.center[0] = static_cast<float>(sMinX) + bw * 0.5f;
+            bb.center[1] = static_cast<float>(sMinY) + bh * 0.5f;
+            bb.center[2] = 0.0f;
+            bb.size[0] = bw;
+            bb.size[1] = bh;
+            bb.size[2] = 0.0f;
+            bb.orientation[0] = 0.0f;
+            bb.orientation[1] = 0.0f;
+            bb.orientation[2] = 0.0f;
+            bb.orientation[3] = 1.0f;
+            v.boundingBoxes.push_back(bb);
+          }
+        }
+        else  // BoundingBoxKind::Box3D
+        {
+          // Determine oriented reference frame from top-level model node
+          // (or the visual itself for single-link objects).
+          const auto &firstM = grp.members[0];
+          gz::math::Quaterniond qBodyWorld =
+              this->ComputeNodeWorldPose(*firstM.ns, firstM.nodeId).Rot();
+          if (grp.topLevelNodeId != 0u &&
+              this->FindNodeInScope(*firstM.ns, grp.topLevelNodeId) != nullptr)
+          {
+            qBodyWorld =
+                this->ComputeNodeWorldPose(*firstM.ns, grp.topLevelNodeId).Rot();
+          }
+          qBodyWorld.Normalize();
+          const gz::math::Quaterniond qBodyInv = qBodyWorld.Inverse();
+
+          gz::math::Vector3d minL(
+              std::numeric_limits<double>::infinity(),
+              std::numeric_limits<double>::infinity(),
+              std::numeric_limits<double>::infinity());
+          gz::math::Vector3d maxL(
+              -std::numeric_limits<double>::infinity(),
+              -std::numeric_limits<double>::infinity(),
+              -std::numeric_limits<double>::infinity());
+
+          for (const auto &m : grp.members)
+          {
+            const BvhAabb lb = localAabbForVisual(m.vis);
+            if (!lb.Valid())
+              continue;
+            const gz::math::Matrix4d wm =
+                this->ComputeNodeWorldMatrix(*m.ns, m.nodeId, true);
+            for (int ci = 0; ci < 8; ++ci)
+            {
+              const gz::math::Vector3d lp(
+                  (ci & 1) ? lb.bmax.x : lb.bmin.x,
+                  (ci & 2) ? lb.bmax.y : lb.bmin.y,
+                  (ci & 4) ? lb.bmax.z : lb.bmin.z);
+              const gz::math::Vector3d wp = wm * lp;
+              const gz::math::Vector3d rp = qBodyInv.RotateVector(wp);
+              minL.Min(rp);
+              maxL.Max(rp);
+            }
+          }
+
+          if (minL.X() <= maxL.X() && minL.Y() <= maxL.Y() && minL.Z() <= maxL.Z())
+          {
+            const gz::math::Vector3d obbSize = maxL - minL;
+            const gz::math::Vector3d worldCenter =
+                qBodyWorld.RotateVector((minL + maxL) * 0.5);
+            const gz::math::Vector3d viewCenter = rGlWorld * worldCenter + tGl;
+            gz::math::Quaterniond qViewBox = qGlWorld * qBodyWorld;
+            qViewBox.Normalize();
+
+            proto::BoundingBoxResult bb;
+            bb.label = grp.label;
+            bb.center[0] = static_cast<float>(viewCenter.X());
+            bb.center[1] = static_cast<float>(viewCenter.Y());
+            bb.center[2] = static_cast<float>(viewCenter.Z());
+            bb.size[0] = static_cast<float>(obbSize.X());
+            bb.size[1] = static_cast<float>(obbSize.Y());
+            bb.size[2] = static_cast<float>(obbSize.Z());
+            bb.orientation[0] = static_cast<float>(qViewBox.X());
+            bb.orientation[1] = static_cast<float>(qViewBox.Y());
+            bb.orientation[2] = static_cast<float>(qViewBox.Z());
+            bb.orientation[3] = static_cast<float>(qViewBox.W());
+            v.boundingBoxes.push_back(bb);
+          }
+        }
+      }
+
+      v.outputMask = proto::kSensorOutBoundingBoxes;
     }
 
     views.push_back(std::move(v));
@@ -2341,6 +3183,8 @@ size_t RemoteFilamentServer::HandleSensorBatchDirect(
                   proto::EncodedSize(v.intensityBuf) +
                   proto::EncodedSize(v.thermalBuf) +
                   proto::EncodedSize(v.semanticBuf);
+    if ((v.outputMask & proto::kSensorOutBoundingBoxes) != 0u)
+      totalBytes += 4u + v.boundingBoxes.size() * 44u;
   }
 
   auto serializeInto = [&](uint8_t *_dst, size_t _cap) -> bool {
@@ -2442,6 +3286,26 @@ size_t RemoteFilamentServer::HandleSensorBatchDirect(
       putExtBuf(v.intensityBuf);
       putExtBuf(v.thermalBuf);
       putExtBuf(v.semanticBuf);
+
+      if ((v.outputMask & proto::kSensorOutBoundingBoxes) != 0u)
+      {
+        const uint32_t bbCount = static_cast<uint32_t>(v.boundingBoxes.size());
+        putPod(bbCount);
+        for (const auto &bb : v.boundingBoxes)
+        {
+          putPod(bb.label);
+          putPod(bb.center[0]);
+          putPod(bb.center[1]);
+          putPod(bb.center[2]);
+          putPod(bb.size[0]);
+          putPod(bb.size[1]);
+          putPod(bb.size[2]);
+          putPod(bb.orientation[0]);
+          putPod(bb.orientation[1]);
+          putPod(bb.orientation[2]);
+          putPod(bb.orientation[3]);
+        }
+      }
     }
     return true;
   };
@@ -2713,6 +3577,8 @@ void RemoteFilamentServer::ApplyDeltaBatch(const proto::SceneDeltaBatch &_batch)
     {
       this->worldEpoch_ += 1;
       this->worldLatestSeq_ = _batch.seq;
+      this->panopticGroupToInstId_.clear();
+      this->nextPanopticInstId_ = 1u;
     }
   }
 
@@ -3060,6 +3926,41 @@ void RemoteFilamentServer::UpsertNode(
   rec.baseMaterial = effMat;
   rec.hasCustomMaterial = hasCustomMat;
 
+  // Parse extended per-node sensor metadata from NodeUpsert::properties
+  for (const auto &kv : _n.properties)
+  {
+    float fv = 0.0f;
+    int64_t iv = 0;
+    if (kv.key == proto::props::kLaserRetro && TryPropFloat(kv, fv))
+    {
+      rec.hasLaserRetro = true;
+      rec.laserRetro = std::clamp(fv, 0.0f, 2000.0f);
+    }
+    else if (kv.key == proto::props::kTemperatureMapUri &&
+             kv.type == proto::PropertyValueType::String && !kv.str_val.empty())
+    {
+      proto::AssetRef ref;
+      ref.uri = kv.str_val;
+      const std::string resolved = this->ResolveAssetUri(ref, _assetRoots);
+      rec.temperatureMapPath = !resolved.empty() ? resolved : kv.str_val;
+    }
+    else if (kv.key == proto::props::kTemperatureMin && TryPropFloat(kv, fv))
+    {
+      rec.hasTempMin = true;
+      rec.tempMin = fv;
+    }
+    else if (kv.key == proto::props::kTemperatureMax && TryPropFloat(kv, fv))
+    {
+      rec.hasTempMax = true;
+      rec.tempMax = fv;
+    }
+    else if (kv.key == proto::props::kTopLevelNodeId && TryPropInt64(kv, iv) &&
+             iv > 0)
+    {
+      rec.topLevelNodeId = static_cast<uint64_t>(iv);
+    }
+  }
+
   const EffectiveNodeState eff = this->ComputeEffectiveNodeState(_ns, rec);
   rec.visual->visible = eff.visible;
   rec.visual->visibilityFlags = eff.visFlags;
@@ -3068,6 +3969,24 @@ void RemoteFilamentServer::UpsertNode(
   rec.visual->depthCheckEnabled = eff.depthCheck;
   rec.visual->transparency = eff.transparency;
   rec.visual->renderOrder = eff.renderOrder;
+  rec.visual->label = eff.label;
+  rec.visual->topLevelNodeId = eff.topLevelNodeId;
+  rec.visual->hasTemperature = eff.hasTemperature;
+  rec.visual->temperature = eff.temperature;
+  rec.visual->temperatureMapPath = eff.temperatureMapPath;
+  rec.visual->hasTempMin = eff.hasTempMin;
+  rec.visual->tempMin = eff.tempMin;
+  rec.visual->hasTempMax = eff.hasTempMax;
+  rec.visual->tempMax = eff.tempMax;
+  rec.visual->hasLaserRetro = eff.hasLaserRetro;
+  rec.visual->laserRetro = eff.laserRetro;
+  rec.visual->albedoGray =
+      hasCustomMat
+          ? std::clamp(0.299f * effMat.baseColor[0] +
+                           0.587f * effMat.baseColor[1] +
+                           0.114f * effMat.baseColor[2],
+                       0.0f, 1.0f)
+          : 0.5f;
 
   MaterialParamsCache attachMat = effMat;
   if (eff.transparency > 0.001f)
@@ -3330,6 +4249,148 @@ void RemoteFilamentServer::UpsertLight(
   _ns.lights[_l.light_id] = std::move(rec);
 }
 
+RemoteFilamentServer::SensorExtConfig RemoteFilamentServer::ParseSensorExtConfig(
+    const proto::SensorUpsert &_s)
+{
+  SensorExtConfig ext;
+  // Pass 1: apply lens_type preset defaults before explicit overrides
+  for (const auto &kv : _s.properties)
+  {
+    int64_t iv = 0;
+    if (kv.key == proto::props::kLensType && TryPropInt64(kv, iv))
+    {
+      ext.lens.lensType = static_cast<int>(iv);
+      switch (ext.lens.lensType)
+      {
+        case 0:  // Gnomonic
+          ext.lens.c1 = 1.0; ext.lens.c2 = 1.0; ext.lens.c3 = 0.0;
+          ext.lens.f = 1.0; ext.lens.funType = 2;
+          break;
+        case 1:  // Stereographic
+          ext.lens.c1 = 2.0; ext.lens.c2 = 2.0; ext.lens.c3 = 0.0;
+          ext.lens.f = 1.0; ext.lens.funType = 2;
+          break;
+        case 2:  // Equidistant
+          ext.lens.c1 = 1.0; ext.lens.c2 = 1.0; ext.lens.c3 = 0.0;
+          ext.lens.f = 1.0; ext.lens.funType = 0;
+          break;
+        case 3:  // EquisolidAngle
+          ext.lens.c1 = 2.0; ext.lens.c2 = 2.0; ext.lens.c3 = 0.0;
+          ext.lens.f = 1.0; ext.lens.funType = 1;
+          break;
+        case 4:  // Orthographic
+          ext.lens.c1 = 1.0; ext.lens.c2 = 1.0; ext.lens.c3 = 0.0;
+          ext.lens.f = 1.0; ext.lens.funType = 1;
+          break;
+        default:  // Custom (5)
+          break;
+      }
+    }
+  }
+
+  // Pass 2: parse all sensor extension properties
+  for (const auto &kv : _s.properties)
+  {
+    float fv = 0.0f;
+    double dv = 0.0;
+    int64_t iv = 0;
+    bool bv = false;
+    float v4[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    if (kv.key == proto::props::kAntiAliasing && TryPropInt64(kv, iv))
+    {
+      ext.antiAliasing = static_cast<int>(std::clamp<int64_t>(iv, 0, 16));
+    }
+    else if (kv.key == proto::props::kAspectRatio && TryPropDouble(kv, dv) &&
+             dv > 1e-4)
+    {
+      ext.aspectRatio = dv;
+    }
+    else if (kv.key == proto::props::kBackgroundColor && TryPropVec4(kv, v4))
+    {
+      ext.hasBackgroundColor = true;
+      std::memcpy(ext.backgroundColor, v4, sizeof(v4));
+    }
+    else if (kv.key == proto::props::kProjectionMatrix &&
+             kv.type == proto::PropertyValueType::Bytes &&
+             kv.bytes_val.size() >= 64u)
+    {
+      ext.hasProjectionMatrix = true;
+      for (size_t i = 0; i < 16u; ++i)
+      {
+        float elem = 0.0f;
+        std::memcpy(&elem, kv.bytes_val.data() + i * 4u, sizeof(float));
+        ext.projectionMatrix[i] = static_cast<double>(elem);
+      }
+    }
+    else if (kv.key == proto::props::kThermalAmbientRange && TryPropFloat(kv, fv))
+    {
+      ext.thermalAmbientRange = std::max(0.0f, fv);
+    }
+    else if (kv.key == proto::props::kThermalHeatSourceRange && TryPropFloat(kv, fv))
+    {
+      ext.thermalHeatSourceRange = std::max(0.0f, fv);
+    }
+    else if (kv.key == proto::props::kSegBackgroundLabel && TryPropInt64(kv, iv))
+    {
+      ext.segBackgroundLabel = static_cast<uint32_t>(iv & 0xFF);
+    }
+    else if (kv.key == proto::props::kSegBackgroundColor && TryPropVec4(kv, v4))
+    {
+      ext.hasSegBackgroundColor = true;
+      std::memcpy(ext.segBackgroundColor, v4, sizeof(v4));
+    }
+    else if (kv.key == proto::props::kSegColoredMap && TryPropBool(kv, bv))
+    {
+      ext.segColoredMap = bv;
+    }
+    else if (kv.key == proto::props::kBboxType && TryPropInt64(kv, iv))
+    {
+      if (iv == 0)
+        ext.bboxType = proto::BoundingBoxKind::Visible2D;
+      else if (iv == 1)
+        ext.bboxType = proto::BoundingBoxKind::Full2D;
+      else if (iv == 2)
+        ext.bboxType = proto::BoundingBoxKind::Box3D;
+    }
+    else if (kv.key == proto::props::kLensC1 && TryPropDouble(kv, dv))
+    {
+      ext.lens.c1 = dv;
+    }
+    else if (kv.key == proto::props::kLensC2 && TryPropDouble(kv, dv))
+    {
+      ext.lens.c2 = dv;
+    }
+    else if (kv.key == proto::props::kLensC3 && TryPropDouble(kv, dv))
+    {
+      ext.lens.c3 = dv;
+    }
+    else if (kv.key == proto::props::kLensF && TryPropDouble(kv, dv))
+    {
+      ext.lens.f = dv;
+    }
+    else if (kv.key == proto::props::kLensFun && TryPropInt64(kv, iv))
+    {
+      ext.lens.funType = static_cast<int>(std::clamp<int64_t>(iv, 0, 2));
+    }
+    else if (kv.key == proto::props::kLensCutoffAngle && TryPropDouble(kv, dv) &&
+             dv > 0.0)
+    {
+      ext.lens.cutoffAngle = dv;
+    }
+    else if (kv.key == proto::props::kLensScaleToHfov && TryPropBool(kv, bv))
+    {
+      ext.lens.scaleToHfov = bv;
+    }
+    else if (kv.key == proto::props::kLensEnvTextureSize &&
+             TryPropInt64(kv, iv) && iv > 0)
+    {
+      ext.lens.envTextureSize =
+          static_cast<uint32_t>(std::clamp<int64_t>(iv, 64, 2048));
+    }
+  }
+  return ext;
+}
+
 void RemoteFilamentServer::UpsertSensor(
     NamespaceState &_ns,
     uint64_t _clientId,
@@ -3342,6 +4403,44 @@ void RemoteFilamentServer::UpsertSensor(
   if (_s.parent_id != 0)
     wp = this->ComputeNodeWorldPose(_ns, _s.parent_id) * wp;
 
+  const SensorExtConfig ext = ParseSensorExtConfig(_s);
+
+  auto configureViewForSensor = [&](FilamentCameraView &_cv) {
+    const uint32_t w = std::max(1u, _s.width);
+    const uint32_t h = std::max(1u, _s.height);
+    const double nearC = (_s.near_clip > 0.0) ? _s.near_clip : 0.05;
+    const double farC = (_s.far_clip > nearC) ? _s.far_clip : 100.0;
+    this->engine_->SetCameraExtensions(
+        _cv, ext.aspectRatio, ext.hasProjectionMatrix,
+        ext.hasProjectionMatrix ? ext.projectionMatrix : nullptr,
+        ext.hasBackgroundColor, ext.backgroundColor, ext.antiAliasing);
+    if (_s.kind == proto::SensorKind::WideAngleCamera)
+    {
+      const double hfov = (_s.hfov > 0.01 && _s.hfov <= 2.0 * GZ_PI + 1e-3)
+                              ? _s.hfov : 1.0472;
+      this->engine_->ConfigureWideAngleView(
+          _cv, w, h, hfov, nearC, farC, _s.visibility_mask, ext.lens);
+    }
+    else
+    {
+      const double hfov = (_s.hfov > 0.01 && _s.hfov < 3.13) ? _s.hfov : 1.0472;
+      const bool needColor =
+          (_s.kind == proto::SensorKind::Camera ||
+           _s.kind == proto::SensorKind::RgbdCamera ||
+           (_s.kind == proto::SensorKind::DepthCamera &&
+            (_s.output_mask & (proto::kSensorOutRgb | proto::kSensorOutRgba)) != 0));
+      const bool needDepth = (_s.kind == proto::SensorKind::DepthCamera ||
+                              _s.kind == proto::SensorKind::RgbdCamera);
+      const bool needFlat = (_s.kind == proto::SensorKind::ThermalCamera ||
+                             _s.kind == proto::SensorKind::SegmentationCamera ||
+                             _s.kind == proto::SensorKind::BoundingBoxCamera);
+      this->engine_->ConfigureCameraView(
+          _cv, w, h, hfov, nearC, farC, _s.is_orthographic,
+          _s.visibility_mask, needColor, needDepth, needFlat);
+    }
+    this->engine_->SetCameraWorldPose(_cv, wp);
+  };
+
   if (auto it = _ns.sensors.find(_s.sensor_id);
       it != _ns.sensors.end() && it->second)
   {
@@ -3349,29 +4448,10 @@ void RemoteFilamentServer::UpsertSensor(
     if (existing.spec.kind == _s.kind)
     {
       existing.spec = _s;
+      existing.ext = ext;
       existing.lastWorldPose = wp;
       if (existing.camView)
-      {
-        const uint32_t w = std::max(1u, _s.width);
-        const uint32_t h = std::max(1u, _s.height);
-        const double nearC = (_s.near_clip > 0.0) ? _s.near_clip : 0.05;
-        const double farC = (_s.far_clip > nearC) ? _s.far_clip : 100.0;
-        const double hfov = (_s.hfov > 0.01 && _s.hfov < 3.13) ? _s.hfov : 1.0472;
-        const bool needColor =
-            (_s.kind == proto::SensorKind::Camera ||
-             _s.kind == proto::SensorKind::WideAngleCamera ||
-             _s.kind == proto::SensorKind::RgbdCamera ||
-             (_s.kind == proto::SensorKind::DepthCamera &&
-              (_s.output_mask & (proto::kSensorOutRgb | proto::kSensorOutRgba)) != 0));
-        const bool needDepth = (_s.kind == proto::SensorKind::DepthCamera ||
-                                _s.kind == proto::SensorKind::RgbdCamera);
-        const bool needFlat = (_s.kind == proto::SensorKind::ThermalCamera ||
-                               _s.kind == proto::SensorKind::SegmentationCamera);
-        this->engine_->ConfigureCameraView(
-            *existing.camView, w, h, hfov, nearC, farC, _s.is_orthographic,
-            _s.visibility_mask, needColor, needDepth, needFlat);
-        this->engine_->SetCameraWorldPose(*existing.camView, wp);
-      }
+        configureViewForSensor(*existing.camView);
       this->SyncViewportsForCamera(_ns, _clientId, _s.sensor_id, wp, &_s);
       return;
     }
@@ -3380,6 +4460,7 @@ void RemoteFilamentServer::UpsertSensor(
 
   auto rec = std::make_unique<SensorRecord>();
   rec->spec = _s;
+  rec->ext = ext;
   rec->namespacePrefix = _ns.prefix;
   rec->lastWorldPose = wp;
 
@@ -3387,27 +4468,7 @@ void RemoteFilamentServer::UpsertSensor(
   {
     rec->camView = this->engine_->CreateCameraView(_s.is_viewport);
     if (rec->camView)
-    {
-      const uint32_t w = std::max(1u, _s.width);
-      const uint32_t h = std::max(1u, _s.height);
-      const double nearC = (_s.near_clip > 0.0) ? _s.near_clip : 0.05;
-      const double farC = (_s.far_clip > nearC) ? _s.far_clip : 100.0;
-      const double hfov = (_s.hfov > 0.01 && _s.hfov < 3.13) ? _s.hfov : 1.0472;
-      const bool needColor =
-          (_s.kind == proto::SensorKind::Camera ||
-           _s.kind == proto::SensorKind::WideAngleCamera ||
-           _s.kind == proto::SensorKind::RgbdCamera ||
-           (_s.kind == proto::SensorKind::DepthCamera &&
-            (_s.output_mask & (proto::kSensorOutRgb | proto::kSensorOutRgba)) != 0));
-      const bool needDepth = (_s.kind == proto::SensorKind::DepthCamera ||
-                              _s.kind == proto::SensorKind::RgbdCamera);
-      const bool needFlat = (_s.kind == proto::SensorKind::ThermalCamera ||
-                             _s.kind == proto::SensorKind::SegmentationCamera);
-      this->engine_->ConfigureCameraView(
-          *rec->camView, w, h, hfov, nearC, farC, _s.is_orthographic,
-          _s.visibility_mask, needColor, needDepth, needFlat);
-      this->engine_->SetCameraWorldPose(*rec->camView, wp);
-    }
+      configureViewForSensor(*rec->camView);
   }
 
   // If a ViewportState already exists for this camera, keep its owned viewport
@@ -4130,6 +5191,34 @@ RemoteFilamentServer::ComputeEffectiveNodeState(
 
     eff.visible = eff.visible && node->spec.visible;
 
+    // Inherit per-node sensor metadata down the hierarchy (leaf overrides parent).
+    if (node->spec.label != 0u)
+      eff.label = node->spec.label;
+    if (node->topLevelNodeId != 0u)
+      eff.topLevelNodeId = node->topLevelNodeId;
+    if (node->spec.has_temperature)
+    {
+      eff.hasTemperature = true;
+      eff.temperature = node->spec.temperature;
+    }
+    if (!node->temperatureMapPath.empty())
+      eff.temperatureMapPath = node->temperatureMapPath;
+    if (node->hasTempMin)
+    {
+      eff.hasTempMin = true;
+      eff.tempMin = node->tempMin;
+    }
+    if (node->hasTempMax)
+    {
+      eff.hasTempMax = true;
+      eff.tempMax = node->tempMax;
+    }
+    if (node->hasLaserRetro)
+    {
+      eff.hasLaserRetro = true;
+      eff.laserRetro = node->laserRetro;
+    }
+
     const bool bleedProtected = (!isLeaf && leafGuiOnly && !ancestorGuiOnly);
     if (!bleedProtected)
     {
@@ -4189,6 +5278,38 @@ void RemoteFilamentServer::RefreshNodeVisual(
   }
   _rec.appliedDepthCheck = eff.depthCheck;
   _rec.appliedTransparency = eff.transparency;
+
+  // Keep effective inherited sensor metadata synced on the Filament visual handle.
+  _rec.visual->label = eff.label;
+  _rec.visual->topLevelNodeId = eff.topLevelNodeId;
+  _rec.visual->hasTemperature = eff.hasTemperature;
+  _rec.visual->temperature = eff.temperature;
+  _rec.visual->temperatureMapPath = eff.temperatureMapPath;
+  _rec.visual->hasTempMin = eff.hasTempMin;
+  _rec.visual->tempMin = eff.tempMin;
+  _rec.visual->hasTempMax = eff.hasTempMax;
+  _rec.visual->tempMax = eff.tempMax;
+  _rec.visual->hasLaserRetro = eff.hasLaserRetro;
+  _rec.visual->laserRetro = eff.laserRetro;
+  if (const MaterialRecord *mr =
+          (_rec.spec.material_id != 0)
+              ? this->ResolveMaterial(_ns, _rec.spec.material_id)
+              : nullptr)
+  {
+    _rec.visual->albedoGray = std::clamp(
+        0.299f * mr->params.baseColor[0] +
+            0.587f * mr->params.baseColor[1] +
+            0.114f * mr->params.baseColor[2],
+        0.0f, 1.0f);
+  }
+  else if (_rec.hasCustomMaterial)
+  {
+    _rec.visual->albedoGray = std::clamp(
+        0.299f * _rec.baseMaterial.baseColor[0] +
+            0.587f * _rec.baseMaterial.baseColor[1] +
+            0.114f * _rec.baseMaterial.baseColor[2],
+        0.0f, 1.0f);
+  }
 
   this->engine_->ApplyVisualVisualState(
       *_rec.visual, eff.visible, eff.visFlags, eff.wireframe, eff.castShadows,
@@ -4418,6 +5539,37 @@ void RemoteFilamentServer::CollectAllActiveVisuals(
   }
 }
 
+void RemoteFilamentServer::CollectAllActiveVisualRefs(
+    std::vector<ActiveVisualRef> &_out)
+{
+  _out.clear();
+  for (auto &[nsName, ns] : this->namespaces_)
+  {
+    for (auto &[nid, rec] : ns.nodes)
+    {
+      if (!rec.visual || !rec.visual->inScene || rec.visual->primSlots.empty())
+        continue;
+      if (IsGuiOnlyVisibilityFlags(rec.visual->visibilityFlags))
+        continue;
+      _out.push_back({&ns, nid, &rec, rec.visual.get()});
+    }
+  }
+}
+
+uint16_t RemoteFilamentServer::GetOrAllocPanopticInstanceId(uint64_t _groupKey)
+{
+  if (auto it = this->panopticGroupToInstId_.find(_groupKey);
+      it != this->panopticGroupToInstId_.end())
+  {
+    return it->second;
+  }
+  uint16_t id = this->nextPanopticInstId_++;
+  if (id == 0u)
+    id = this->nextPanopticInstId_++;
+  this->panopticGroupToInstId_[_groupKey] = id;
+  return id;
+}
+
 void RemoteFilamentServer::EnsureTlasBuilt()
 {
   if (!this->tlasDirty_ || !this->engine_)
@@ -4461,9 +5613,9 @@ void RemoteFilamentServer::EnsureTlasBuilt()
         inst.entityId = effEntId;
         inst.visibilityFlags = eff.visFlags;
         inst.isGuiOnly = eff.isGuiOnly;
-        inst.label = rec.spec.label;
-        inst.temperature = rec.visual->temperature;
-        inst.reflectance = rec.visual->reflectance;
+        inst.label = eff.label;
+        inst.temperature = eff.temperature;
+        inst.reflectance = eff.laserRetro;
         inst.hasVelocity = rec.hasVelocity;
         inst.linVel = {static_cast<float>(rec.linearVel.X()),
                        static_cast<float>(rec.linearVel.Y()),

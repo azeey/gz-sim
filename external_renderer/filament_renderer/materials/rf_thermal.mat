@@ -1,0 +1,33 @@
+// Remote Filament textured heat-signature thermal material (16-bit quantized temp in R,G)
+material {
+    name : rf_thermal,
+    shadingModel : unlit,
+    blending : opaque,
+    depthWrite : true,
+    doubleSided : true,
+    requires : [ uv0 ],
+    parameters : [
+        { type : sampler2d, name : tempMap },
+        { type : float, name : texMinTemp },
+        { type : float, name : texMaxTemp },
+        { type : float, name : camMinTemp },
+        { type : float, name : camMaxTemp },
+        { type : float, name : resolution },
+        { type : float, name : maxQuant }
+    ]
+}
+
+fragment {
+    void material(inout MaterialInputs material) {
+        prepareMaterial(material);
+        float heat = texture(materialParams_tempMap, getUV0()).r;
+        float tempK = mix(materialParams.texMinTemp, materialParams.texMaxTemp, heat);
+        tempK = clamp(tempK, materialParams.camMinTemp, materialParams.camMaxTemp);
+        float raw = clamp(
+            floor(tempK / max(materialParams.resolution, 1e-6) + 0.5),
+            0.0, materialParams.maxQuant);
+        float hi = floor(raw / 256.0);
+        float lo = raw - hi * 256.0;
+        material.baseColor = vec4(lo / 255.0, hi / 255.0, 0.0, 1.0);
+    }
+}

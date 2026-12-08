@@ -216,9 +216,17 @@ struct FilamentVisualHandle
   float renderOrder = 0.0f;
   uint32_t visibilityFlags = 0xFFFFFFFFu;
   uint32_t label = 0;
+  uint64_t topLevelNodeId = 0;
   bool hasTemperature = false;
   float temperature = 295.0f;
-  float reflectance = 0.5f;
+  std::string temperatureMapPath;
+  bool hasTempMin = false;
+  float tempMin = 0.0f;
+  bool hasTempMax = false;
+  float tempMax = 0.0f;
+  bool hasLaserRetro = false;
+  float laserRetro = 0.0f;
+  float albedoGray = 0.5f;
   bool inScene = false;
   bool xrayCounted = false;
 };
@@ -258,6 +266,35 @@ struct FilamentLightHandle
   bool inScene = false;
 };
 
+/// \brief Gazebo CameraLens parameters for WideAngleCamera cubemap remap.
+struct WideAngleLensParams
+{
+  int lensType = 0;            // 0=Gnomonic,1=Stereo,2=Equidist,3=Equisolid,4=Ortho,5=Custom
+  double c1 = 1.0;
+  double c2 = 1.0;
+  double c3 = 0.0;
+  double f = 1.0;
+  int funType = 2;             // 0=Identity, 1=Sin, 2=Tan
+  double cutoffAngle = 1.5707963267948966;
+  bool scaleToHfov = true;
+  uint32_t envTextureSize = 512u;
+};
+
+/// \brief Lazy 6-face cubemap + fullscreen lens remap state for WideAngleCamera.
+struct WideAngleCameraState
+{
+  uint32_t envSize = 0u;
+  std::array<OffscreenTarget, 6> faceTargets{};
+  std::array<::utils::Entity, 6> faceCamEntities{};
+  std::array<filament::Camera *, 6> faceCameras{};
+  std::array<filament::View *, 6> faceViews{};
+  filament::Scene *remapScene = nullptr;
+  ::utils::Entity remapQuadEntity;
+  filament::View *remapView = nullptr;
+  filament::MaterialInstance *remapMatInst = nullptr;
+  WideAngleLensParams lens;
+};
+
 /// \brief Handle for a Filament Camera + View + OffscreenTargets.
 struct FilamentCameraView
 {
@@ -276,6 +313,14 @@ struct FilamentCameraView
   double farClip = 100.0;
   bool isOrthographic = false;
   uint32_t visibilityMask = 0xFFFFFFFFu;
+  double customAspectRatio = 0.0;
+  bool hasCustomProj = false;
+  filament::math::mat4 customProj{};
+  bool hasCustomBgColor = false;
+  float customBgColor[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+  filament::Skybox *customSkybox = nullptr;
+  int antiAliasing = 0;
+  std::unique_ptr<WideAngleCameraState> wideAngle;
 };
 
 /// \brief Native Google Filament rendering engine wrapper (Z-up Gazebo world,
@@ -356,6 +401,12 @@ class FilamentSceneEngine
       float _transparencyOverride = -1.0f);
   filament::MaterialInstance *GetDepthMaterialInstance();
   filament::MaterialInstance *GetFlatMaterialInstance(uint32_t _rgb24);
+  filament::MaterialInstance *GetThermalTextureMaterialInstance(
+      FilamentVisualHandle &_vis,
+      float _camMinTemp,
+      float _camMaxTemp,
+      float _resolution,
+      float _maxQuant);
 
   // Visuals
   std::unique_ptr<FilamentVisualHandle> CreateVisual();
@@ -457,11 +508,29 @@ class FilamentSceneEngine
       bool _needColor,
       bool _needDepth,
       bool _needFlat);
+  void SetCameraExtensions(
+      FilamentCameraView &_cv,
+      double _customAspectRatio,
+      bool _hasCustomProj,
+      const double *_rowMajorProj16,
+      bool _hasCustomBgColor,
+      const float _bgColor[4],
+      int _antiAliasing);
+  void ConfigureWideAngleView(
+      FilamentCameraView &_cv,
+      uint32_t _width,
+      uint32_t _height,
+      double _hfov,
+      double _nearClip,
+      double _farClip,
+      uint32_t _visibilityMask,
+      const WideAngleLensParams &_lens);
   void SetCameraWorldPose(FilamentCameraView &_cv, const gz::math::Pose3d &_pose);
   void ApplyViewportQualityToView(FilamentCameraView &_cv);
 
   // Rendering passes (call inside BeginFrame()/EndFrame() or standalone)
   void RenderColorView(FilamentCameraView &_cv);
+  void RenderWideAngleView(FilamentCameraView &_cv);
   void RenderColorViewToSwapChain(FilamentCameraView &_cv);
   void RenderDepthView(
       FilamentCameraView &_cv,
@@ -471,7 +540,9 @@ class FilamentSceneEngine
   void RenderFlatPassView(
       FilamentCameraView &_cv,
       const std::vector<std::pair<FilamentVisualHandle *, uint32_t>> &_visualColors,
-      const filament::math::float4 &_clearColor);
+      const filament::math::float4 &_clearColor,
+      const std::unordered_map<FilamentVisualHandle *,
+                               filament::MaterialInstance *> *_customMats = nullptr);
 
   // Lazily load CPU BVH triangles for a glTF asset when RayPick or GpuRays needs it
   void EnsureVisualBlas(FilamentVisualHandle &_vis);
@@ -535,6 +606,11 @@ class FilamentSceneEngine
       gz::rendering::remote::GeometryKind _kind);
   void EnsureVisualWireframe(FilamentVisualHandle &_vis);
   void ApplyExposureToCamera(filament::Camera *_cam, float _ev100) const;
+  void EnsureWideAngleQuadMesh();
+  void DestroyWideAngleState(std::unique_ptr<WideAngleCameraState> &_wa);
+  void ApplyCameraProjection(
+      FilamentCameraView &_cv, double _nearClip, double _farClip) const;
+  void ApplySensorAntiAliasing(filament::View *_view, int _aa) const;
   void UpdateXrayChannelCount(int _delta);
   void UpdateHdrSkyboxIntensity();
 
@@ -575,6 +651,11 @@ class FilamentSceneEngine
   filament::Texture *blackCubeTex_ = nullptr;
   filament::MaterialInstance *depthMatInst_ = nullptr;
   std::unordered_map<uint32_t, filament::MaterialInstance *> flatMatCache_;
+  std::unordered_map<std::string, filament::MaterialInstance *> thermalMatCache_;
+  filament::VertexBuffer *wideAngleQuadVb_ = nullptr;
+  filament::IndexBuffer *wideAngleQuadIb_ = nullptr;
+  ::utils::Entity wideAngleOrthoCamEntity_;
+  filament::Camera *wideAngleOrthoCam_ = nullptr;
 
   // Unit primitive & Assimp submesh caches
   std::unordered_map<int, std::shared_ptr<SharedSubMeshGpu>> unitPrimitives_;

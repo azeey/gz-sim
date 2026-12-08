@@ -950,6 +950,28 @@ void FilamentSceneEngine::Shutdown()
   for (auto &[rgb, mi] : this->flatMatCache_)
     this->engine_->destroy(mi);
   this->flatMatCache_.clear();
+  for (auto &[k, mi] : this->thermalMatCache_)
+    this->engine_->destroy(mi);
+  this->thermalMatCache_.clear();
+
+  if (this->wideAngleQuadVb_)
+  {
+    this->engine_->destroy(this->wideAngleQuadVb_);
+    this->wideAngleQuadVb_ = nullptr;
+  }
+  if (this->wideAngleQuadIb_)
+  {
+    this->engine_->destroy(this->wideAngleQuadIb_);
+    this->wideAngleQuadIb_ = nullptr;
+  }
+  if (!this->wideAngleOrthoCamEntity_.isNull())
+  {
+    this->engine_->destroyCameraComponent(this->wideAngleOrthoCamEntity_);
+    this->engine_->getTransformManager().destroy(this->wideAngleOrthoCamEntity_);
+    ::utils::EntityManager::get().destroy(this->wideAngleOrthoCamEntity_);
+    this->wideAngleOrthoCamEntity_ = {};
+    this->wideAngleOrthoCam_ = nullptr;
+  }
 
   if (this->scene_)
   {
@@ -2834,6 +2856,8 @@ filament::Material *FilamentSceneEngine::GetMaterial(const std::string &_name)
   else if (_name == "rf_depth_packed") { pkgData = RF_WASM_MATERIALS_RF_DEPTH_PACKED_DATA; pkgSize = RF_WASM_MATERIALS_RF_DEPTH_PACKED_SIZE; }
   else if (_name == "rf_depth") { pkgData = RF_WASM_MATERIALS_RF_DEPTH_DATA; pkgSize = RF_WASM_MATERIALS_RF_DEPTH_SIZE; }
   else if (_name == "rf_flat") { pkgData = RF_WASM_MATERIALS_RF_FLAT_DATA; pkgSize = RF_WASM_MATERIALS_RF_FLAT_SIZE; }
+  else if (_name == "rf_thermal") { pkgData = RF_WASM_MATERIALS_RF_THERMAL_DATA; pkgSize = RF_WASM_MATERIALS_RF_THERMAL_SIZE; }
+  else if (_name == "rf_wide_angle") { pkgData = RF_WASM_MATERIALS_RF_WIDE_ANGLE_DATA; pkgSize = RF_WASM_MATERIALS_RF_WIDE_ANGLE_SIZE; }
   if (!pkgData || pkgSize == 0)
   {
     std::cerr << "[gz_filament_wasm] Unknown embedded material '" << _name
@@ -3201,6 +3225,61 @@ filament::MaterialInstance *FilamentSceneEngine::GetFlatMaterialInstance(
                                 ((key >> 16) & 0xFFu) / 255.0f});
   mi->commit(*this->engine_);
   this->flatMatCache_[key] = mi;
+  return mi;
+}
+
+filament::MaterialInstance *
+FilamentSceneEngine::GetThermalTextureMaterialInstance(
+    FilamentVisualHandle &_vis,
+    float _camMinTemp,
+    float _camMaxTemp,
+    float _resolution,
+    float _maxQuant)
+{
+  if (!this->engine_ || _vis.temperatureMapPath.empty())
+    return nullptr;
+  filament::Texture *tex =
+      this->LoadTexture2D(_vis.temperatureMapPath, /*_srgb=*/false);
+  if (!tex)
+    return nullptr;
+  const float texMin = _vis.hasTempMin ? _vis.tempMin : _camMinTemp;
+  const float texMax =
+      (_vis.hasTempMax && _vis.tempMax > texMin) ? _vis.tempMax : _camMaxTemp;
+  const float safeRes = std::max(_resolution, 1e-6f);
+
+  // Key cache by full thermal parameter tuple so multiple ThermalCameras with
+  // different formats/resolutions in the same BeginFrame() never clobber UBOs.
+  char keyBuf[256];
+  std::snprintf(
+      keyBuf, sizeof(keyBuf), "|%.4f|%.4f|%.4f|%.4f|%.6f|%.1f",
+      texMin, texMax, _camMinTemp, _camMaxTemp, safeRes, _maxQuant);
+  const std::string key = _vis.temperatureMapPath + keyBuf;
+  if (auto it = this->thermalMatCache_.find(key);
+      it != this->thermalMatCache_.end())
+  {
+    return it->second;
+  }
+
+  auto *mat = this->GetMaterial("rf_thermal");
+  if (!mat)
+    return nullptr;
+  auto *mi = mat->createInstance();
+  if (!mi)
+    return nullptr;
+
+  filament::TextureSampler sampler(
+      filament::TextureSampler::MinFilter::LINEAR,
+      filament::TextureSampler::MagFilter::LINEAR,
+      filament::TextureSampler::WrapMode::CLAMP_TO_EDGE);
+  mi->setParameter("tempMap", tex, sampler);
+  mi->setParameter("texMinTemp", texMin);
+  mi->setParameter("texMaxTemp", texMax);
+  mi->setParameter("camMinTemp", _camMinTemp);
+  mi->setParameter("camMaxTemp", _camMaxTemp);
+  mi->setParameter("resolution", safeRes);
+  mi->setParameter("maxQuant", _maxQuant);
+  mi->commit(*this->engine_);
+  this->thermalMatCache_[key] = mi;
   return mi;
 }
 
@@ -6144,6 +6223,190 @@ std::unique_ptr<FilamentCameraView> FilamentSceneEngine::CreateCameraView(
   return cv;
 }
 
+void FilamentSceneEngine::EnsureWideAngleQuadMesh()
+{
+  if (!this->engine_ || this->wideAngleQuadVb_)
+    return;
+
+  // Fullscreen clip-space quad [-1,1]^2 with uv0 in [0,1]^2 (bottom-left (0,0), top-right (1,1))
+  auto *pos = new float[4 * 3]{
+      -1.0f, -1.0f, 0.0f,
+       1.0f, -1.0f, 0.0f,
+       1.0f,  1.0f, 0.0f,
+      -1.0f,  1.0f, 0.0f};
+  auto *uvs = new float[4 * 2]{
+      0.0f, 0.0f,
+      1.0f, 0.0f,
+      1.0f, 1.0f,
+      0.0f, 1.0f};
+  auto *idx = new uint16_t[6]{0, 1, 2, 0, 2, 3};
+
+  this->wideAngleQuadVb_ =
+      filament::VertexBuffer::Builder()
+          .vertexCount(4)
+          .bufferCount(2)
+          .attribute(filament::VertexAttribute::POSITION, 0,
+                     filament::VertexBuffer::AttributeType::FLOAT3)
+          .attribute(filament::VertexAttribute::UV0, 1,
+                     filament::VertexBuffer::AttributeType::FLOAT2)
+          .build(*this->engine_);
+  this->wideAngleQuadVb_->setBufferAt(
+      *this->engine_, 0,
+      filament::VertexBuffer::BufferDescriptor(
+          pos, 4 * 3 * sizeof(float), &FreeArrayBuffer<float>));
+  this->wideAngleQuadVb_->setBufferAt(
+      *this->engine_, 1,
+      filament::VertexBuffer::BufferDescriptor(
+          uvs, 4 * 2 * sizeof(float), &FreeArrayBuffer<float>));
+
+  this->wideAngleQuadIb_ =
+      filament::IndexBuffer::Builder()
+          .indexCount(6)
+          .bufferType(filament::IndexBuffer::IndexType::USHORT)
+          .build(*this->engine_);
+  this->wideAngleQuadIb_->setBuffer(
+      *this->engine_,
+      filament::IndexBuffer::BufferDescriptor(
+          idx, 6 * sizeof(uint16_t), &FreeArrayBuffer<uint16_t>));
+
+  this->wideAngleOrthoCamEntity_ = ::utils::EntityManager::get().create();
+  this->engine_->getTransformManager().create(this->wideAngleOrthoCamEntity_);
+  this->wideAngleOrthoCam_ =
+      this->engine_->createCamera(this->wideAngleOrthoCamEntity_);
+  this->wideAngleOrthoCam_->setProjection(
+      filament::Camera::Projection::ORTHO, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0);
+}
+
+void FilamentSceneEngine::DestroyWideAngleState(
+    std::unique_ptr<WideAngleCameraState> &_wa)
+{
+  if (!_wa || !this->engine_)
+  {
+    _wa.reset();
+    return;
+  }
+  auto &tm = this->engine_->getTransformManager();
+  auto &rm = this->engine_->getRenderableManager();
+  for (int i = 0; i < 6; ++i)
+  {
+    this->DestroyOffscreenTarget(_wa->faceTargets[i]);
+    if (_wa->faceViews[i])
+    {
+      this->engine_->destroy(_wa->faceViews[i]);
+      _wa->faceViews[i] = nullptr;
+    }
+    if (!_wa->faceCamEntities[i].isNull())
+    {
+      this->engine_->destroyCameraComponent(_wa->faceCamEntities[i]);
+      if (tm.hasComponent(_wa->faceCamEntities[i]))
+        tm.destroy(_wa->faceCamEntities[i]);
+      ::utils::EntityManager::get().destroy(_wa->faceCamEntities[i]);
+      _wa->faceCamEntities[i] = {};
+      _wa->faceCameras[i] = nullptr;
+    }
+  }
+  if (_wa->remapView)
+  {
+    this->engine_->destroy(_wa->remapView);
+    _wa->remapView = nullptr;
+  }
+  if (!_wa->remapQuadEntity.isNull())
+  {
+    if (_wa->remapScene)
+      _wa->remapScene->remove(_wa->remapQuadEntity);
+    if (rm.hasComponent(_wa->remapQuadEntity))
+      rm.destroy(_wa->remapQuadEntity);
+    if (tm.hasComponent(_wa->remapQuadEntity))
+      tm.destroy(_wa->remapQuadEntity);
+    ::utils::EntityManager::get().destroy(_wa->remapQuadEntity);
+    _wa->remapQuadEntity = {};
+  }
+  if (_wa->remapMatInst)
+  {
+    this->engine_->destroy(_wa->remapMatInst);
+    _wa->remapMatInst = nullptr;
+  }
+  if (_wa->remapScene)
+  {
+    this->engine_->destroy(_wa->remapScene);
+    _wa->remapScene = nullptr;
+  }
+  _wa.reset();
+}
+
+void FilamentSceneEngine::ApplyCameraProjection(
+    FilamentCameraView &_cv, double _nearClip, double _farClip) const
+{
+  if (!_cv.camera)
+    return;
+  const double nearC = std::max(1e-4, _nearClip);
+  const double farC = std::max(nearC + 1e-3, _farClip);
+  const double aspect =
+      (_cv.customAspectRatio > 1e-4)
+          ? _cv.customAspectRatio
+          : (static_cast<double>(std::max(1u, _cv.width)) /
+             static_cast<double>(std::max(1u, _cv.height)));
+  if (_cv.hasCustomProj)
+  {
+    filament::math::mat4 p = _cv.customProj;
+    if (std::abs(nearC - _cv.nearClip) > 1e-9 ||
+        std::abs(farC - _cv.farClip) > 1e-9)
+    {
+      // Adjust Z depth row for widened depth-pass clip planes while keeping fx/fy/cx/cy.
+      if (std::abs(p[2][3] + 1.0) < 1e-3)
+      {
+        p[2][2] = -(farC + nearC) / (farC - nearC);
+        p[3][2] = -(2.0 * farC * nearC) / (farC - nearC);
+      }
+      else if (std::abs(p[3][3] - 1.0) < 1e-3)
+      {
+        p[2][2] = -2.0 / (farC - nearC);
+        p[3][2] = -(farC + nearC) / (farC - nearC);
+      }
+    }
+    _cv.camera->setCustomProjection(p, nearC, farC);
+  }
+  else if (_cv.isOrthographic)
+  {
+    const double halfH = 10.0;
+    const double halfW = halfH * aspect;
+    _cv.camera->setProjection(
+        filament::Camera::Projection::ORTHO,
+        -halfW, halfW, -halfH, halfH, nearC, farC);
+  }
+  else
+  {
+    const double hfovDeg = _cv.hfov * (180.0 / GZ_PI);
+    _cv.camera->setProjection(
+        hfovDeg, aspect, nearC, farC,
+        filament::Camera::Fov::HORIZONTAL);
+  }
+}
+
+void FilamentSceneEngine::ApplySensorAntiAliasing(
+    filament::View *_view, int _aa) const
+{
+  if (!_view)
+    return;
+  filament::View::MultiSampleAntiAliasingOptions msaa{};
+  if (_aa >= 2)
+  {
+    _view->setAntiAliasing(filament::View::AntiAliasing::FXAA);
+#ifndef __EMSCRIPTEN__
+    msaa.enabled = true;
+    msaa.sampleCount = static_cast<uint8_t>(std::clamp(_aa, 2, 4));
+#else
+    msaa.enabled = false;
+#endif
+  }
+  else
+  {
+    _view->setAntiAliasing(filament::View::AntiAliasing::NONE);
+    msaa.enabled = false;
+  }
+  _view->setMultiSampleAntiAliasingOptions(msaa);
+}
+
 void FilamentSceneEngine::DestroyCameraView(
     std::unique_ptr<FilamentCameraView> &_cv)
 {
@@ -6160,6 +6423,14 @@ void FilamentSceneEngine::DestroyCameraView(
       std::remove(this->sensorViews_.begin(), this->sensorViews_.end(),
                   _cv.get()),
       this->sensorViews_.end());
+  this->DestroyWideAngleState(_cv->wideAngle);
+  if (_cv->customSkybox)
+  {
+    if (this->scene_ && this->scene_->getSkybox() == _cv->customSkybox)
+      this->scene_->setSkybox(this->colorSkybox_);
+    this->engine_->destroy(_cv->customSkybox);
+    _cv->customSkybox = nullptr;
+  }
   this->DestroyOffscreenTarget(_cv->colorTarget);
   this->DestroyOffscreenTarget(_cv->depthTarget);
   this->DestroyOffscreenTarget(_cv->flatTarget);
@@ -6177,6 +6448,53 @@ void FilamentSceneEngine::DestroyCameraView(
     ::utils::EntityManager::get().destroy(_cv->poseEntity);
   }
   _cv.reset();
+}
+
+void FilamentSceneEngine::SetCameraExtensions(
+    FilamentCameraView &_cv,
+    double _customAspectRatio,
+    bool _hasCustomProj,
+    const double *_rowMajorProj16,
+    bool _hasCustomBgColor,
+    const float _bgColor[4],
+    int _antiAliasing)
+{
+  _cv.customAspectRatio = (_customAspectRatio > 1e-4) ? _customAspectRatio : 0.0;
+  _cv.hasCustomProj = (_hasCustomProj && _rowMajorProj16 != nullptr);
+  if (_cv.hasCustomProj)
+  {
+    for (int r = 0; r < 4; ++r)
+      for (int c = 0; c < 4; ++c)
+        _cv.customProj[c][r] = _rowMajorProj16[r * 4 + c];
+  }
+  _cv.hasCustomBgColor = _hasCustomBgColor;
+  if (_hasCustomBgColor && _bgColor)
+  {
+    _cv.customBgColor[0] = _bgColor[0];
+    _cv.customBgColor[1] = _bgColor[1];
+    _cv.customBgColor[2] = _bgColor[2];
+    _cv.customBgColor[3] = _bgColor[3];
+    if (this->engine_)
+    {
+      if (!_cv.customSkybox)
+      {
+        _cv.customSkybox =
+            filament::Skybox::Builder()
+                .color({_bgColor[0], _bgColor[1], _bgColor[2], 1.0f})
+                .build(*this->engine_);
+        _cv.customSkybox->setLayerMask(0xff, kSkyLayer);
+      }
+      else
+      {
+        _cv.customSkybox->setColor({_bgColor[0], _bgColor[1], _bgColor[2], 1.0f});
+      }
+    }
+  }
+  _cv.antiAliasing = _antiAliasing;
+  if (_cv.camera && _cv.width > 0 && _cv.height > 0)
+    this->ApplyCameraProjection(_cv, _cv.nearClip, _cv.farClip);
+  if (!_cv.isViewport && _cv.view)
+    this->ApplySensorAntiAliasing(_cv.view, _cv.antiAliasing);
 }
 
 void FilamentSceneEngine::ConfigureCameraView(
@@ -6202,25 +6520,11 @@ void FilamentSceneEngine::ConfigureCameraView(
 
   if (_cv.camera)
   {
-    const double aspect =
-        static_cast<double>(_cv.width) / static_cast<double>(_cv.height);
-    if (_cv.isOrthographic)
-    {
-      const double halfH = 10.0;
-      const double halfW = halfH * aspect;
-      _cv.camera->setProjection(
-          filament::Camera::Projection::ORTHO,
-          -halfW, halfW, -halfH, halfH, _cv.nearClip, _cv.farClip);
-    }
-    else
-    {
-      const double hfovDeg = _cv.hfov * (180.0 / GZ_PI);
-      _cv.camera->setProjection(
-          hfovDeg, aspect, _cv.nearClip, _cv.farClip,
-          filament::Camera::Fov::HORIZONTAL);
-    }
+    this->ApplyCameraProjection(_cv, _cv.nearClip, _cv.farClip);
     this->ApplyExposureToCamera(_cv.camera, this->quality_.exposureEv);
   }
+  if (!_cv.isViewport && _cv.view)
+    this->ApplySensorAntiAliasing(_cv.view, _cv.antiAliasing);
 
   if (_needColor)
   {
@@ -6242,6 +6546,203 @@ void FilamentSceneEngine::ConfigureCameraView(
     this->EnsureOffscreenTarget(
         _cv.flatTarget, _cv.width, _cv.height,
         filament::Texture::InternalFormat::RGBA8);
+  }
+}
+
+void FilamentSceneEngine::ConfigureWideAngleView(
+    FilamentCameraView &_cv,
+    uint32_t _width,
+    uint32_t _height,
+    double _hfov,
+    double _nearClip,
+    double _farClip,
+    uint32_t _visibilityMask,
+    const WideAngleLensParams &_lens)
+{
+  if (!this->engine_ || !this->scene_)
+    return;
+
+  _cv.width = std::max(1u, _width);
+  _cv.height = std::max(1u, _height);
+  _cv.hfov = (_hfov > 0.01 && _hfov <= 2.0 * GZ_PI + 1e-3)
+                 ? _hfov : 1.0471975511965976;
+  _cv.nearClip = std::max(1e-3, _nearClip);
+  _cv.farClip = std::max(_cv.nearClip + 0.1, _farClip);
+  _cv.isOrthographic = false;
+  _cv.visibilityMask = _visibilityMask;
+
+  this->EnsureOffscreenTarget(
+      _cv.colorTarget, _cv.width, _cv.height,
+      filament::Texture::InternalFormat::RGBA8);
+
+  if (!_cv.wideAngle)
+  {
+    this->EnsureWideAngleQuadMesh();
+    auto wa = std::make_unique<WideAngleCameraState>();
+    auto &tm = this->engine_->getTransformManager();
+    const auto poseInst = tm.getInstance(_cv.poseEntity);
+
+    using namespace filament::math;
+    // Six right-handed 90-deg cube-face rotations in OpenGL camera frame (+X right,+Y up,-Z fwd)
+    const mat4f kFaceRots[6] = {
+        // 0: Front (-Z)
+        mat4f(float4{ 1, 0, 0, 0}, float4{0, 1, 0, 0}, float4{ 0,  0,  1, 0}, float4{0, 0, 0, 1}),
+        // 1: Back (+Z)
+        mat4f(float4{-1, 0, 0, 0}, float4{0, 1, 0, 0}, float4{ 0,  0, -1, 0}, float4{0, 0, 0, 1}),
+        // 2: Right (+X)
+        mat4f(float4{ 0, 0, 1, 0}, float4{0, 1, 0, 0}, float4{-1,  0,  0, 0}, float4{0, 0, 0, 1}),
+        // 3: Left (-X)
+        mat4f(float4{ 0, 0,-1, 0}, float4{0, 1, 0, 0}, float4{ 1,  0,  0, 0}, float4{0, 0, 0, 1}),
+        // 4: Up (+Y)
+        mat4f(float4{ 1, 0, 0, 0}, float4{0, 0, 1, 0}, float4{ 0, -1,  0, 0}, float4{0, 0, 0, 1}),
+        // 5: Down (-Y)
+        mat4f(float4{ 1, 0, 0, 0}, float4{0, 0,-1, 0}, float4{ 0,  1,  0, 0}, float4{0, 0, 0, 1}),
+    };
+    const mat4f camFix = CameraFix();
+    for (int i = 0; i < 6; ++i)
+    {
+      wa->faceCamEntities[i] = ::utils::EntityManager::get().create();
+      tm.create(wa->faceCamEntities[i], poseInst, camFix * kFaceRots[i]);
+      wa->faceCameras[i] = this->engine_->createCamera(wa->faceCamEntities[i]);
+      wa->faceViews[i] = this->engine_->createView();
+      wa->faceViews[i]->setScene(this->scene_);
+      wa->faceViews[i]->setCamera(wa->faceCameras[i]);
+      wa->faceViews[i]->setPostProcessingEnabled(true);
+      wa->faceViews[i]->setColorGrading(this->colorGrading_);
+      wa->faceViews[i]->setDithering(filament::View::Dithering::NONE);
+      wa->faceViews[i]->setScreenSpaceRefractionEnabled(false);
+      filament::View::RenderQuality rq;
+      rq.hdrColorBuffer = filament::View::QualityLevel::MEDIUM;
+      wa->faceViews[i]->setRenderQuality(rq);
+      filament::View::AmbientOcclusionOptions ao{};
+      ao.enabled = false;
+      wa->faceViews[i]->setAmbientOcclusionOptions(ao);
+      filament::View::BloomOptions bloom{};
+      bloom.enabled = false;
+      wa->faceViews[i]->setBloomOptions(bloom);
+      filament::View::TemporalAntiAliasingOptions taa{};
+      taa.enabled = false;
+      wa->faceViews[i]->setTemporalAntiAliasingOptions(taa);
+      wa->faceViews[i]->setShadowType(filament::View::ShadowType::PCF);
+    }
+
+    auto *mat = this->GetMaterial("rf_wide_angle");
+    if (mat && this->wideAngleQuadVb_ && this->wideAngleQuadIb_)
+    {
+      wa->remapMatInst = mat->createInstance();
+      wa->remapScene = this->engine_->createScene();
+      wa->remapQuadEntity = ::utils::EntityManager::get().create();
+      tm.create(wa->remapQuadEntity);
+      filament::RenderableManager::Builder(1)
+          .boundingBox({{-1.0f, -1.0f, -1.0f}, {1.0f, 1.0f, 1.0f}})
+          .geometry(0, filament::RenderableManager::PrimitiveType::TRIANGLES,
+                    this->wideAngleQuadVb_, this->wideAngleQuadIb_, 0, 6)
+          .material(0, wa->remapMatInst)
+          .culling(false)
+          .castShadows(false)
+          .receiveShadows(false)
+          .layerMask(0xff, 0x01)
+          .build(*this->engine_, wa->remapQuadEntity);
+      wa->remapScene->addEntity(wa->remapQuadEntity);
+
+      wa->remapView = this->engine_->createView();
+      wa->remapView->setScene(wa->remapScene);
+      wa->remapView->setCamera(this->wideAngleOrthoCam_);
+      wa->remapView->setPostProcessingEnabled(false);
+      wa->remapView->setAntiAliasing(filament::View::AntiAliasing::NONE);
+      wa->remapView->setDithering(filament::View::Dithering::NONE);
+      wa->remapView->setShadowingEnabled(false);
+      wa->remapView->setVisibleLayers(0xff, 0x01);
+    }
+    _cv.wideAngle = std::move(wa);
+  }
+
+  auto &wa = *_cv.wideAngle;
+  wa.lens = _lens;
+  const uint32_t envSize = std::clamp(_lens.envTextureSize, 64u, 2048u);
+  wa.envSize = envSize;
+
+  for (int i = 0; i < 6; ++i)
+  {
+    this->EnsureOffscreenTarget(
+        wa.faceTargets[i], envSize, envSize,
+        filament::Texture::InternalFormat::RGBA8);
+    if (wa.faceCameras[i])
+    {
+      wa.faceCameras[i]->setProjection(
+          90.0, 1.0, _cv.nearClip, _cv.farClip,
+          filament::Camera::Fov::HORIZONTAL);
+      this->ApplyExposureToCamera(wa.faceCameras[i], this->quality_.exposureEv);
+    }
+    if (wa.faceViews[i])
+      this->ApplySensorAntiAliasing(wa.faceViews[i], _cv.antiAliasing);
+  }
+
+  if (wa.remapMatInst)
+  {
+    auto applyFun = [](int _ft, double _a) -> double {
+      if (_ft == 1)
+        return std::sin(_a);
+      if (_ft == 2)
+        return std::tan(_a);
+      return _a;
+    };
+    const double c1 = (std::abs(_lens.c1) > 1e-9) ? _lens.c1 : 1.0;
+    const double c2 = (std::abs(_lens.c2) > 1e-9) ? _lens.c2 : 1.0;
+    const double c3 = _lens.c3;
+    double fEff = (std::abs(_lens.f) > 1e-9) ? _lens.f : 1.0;
+    if (_lens.scaleToHfov)
+    {
+      const double arg = (_cv.hfov * 0.5) / c2 + c3;
+      const double fv = applyFun(_lens.funType, arg);
+      if (std::abs(c1 * fv) > 1e-6)
+        fEff = 1.0 / (c1 * fv);
+    }
+    double cutRadius = 1e6;
+    const double cutArg = _lens.cutoffAngle / c2 + c3;
+    if (_lens.funType == 2 && cutArg >= GZ_PI * 0.5 - 1e-4)
+    {
+      cutRadius = 1e6;
+    }
+    else if (_lens.funType == 1 && cutArg >= GZ_PI * 0.5)
+    {
+      cutRadius = std::abs(c1 * fEff);
+    }
+    else
+    {
+      cutRadius = std::abs(c1 * fEff * applyFun(_lens.funType, cutArg));
+    }
+
+    const double ratio =
+        (_cv.customAspectRatio > 1e-4)
+            ? _cv.customAspectRatio
+            : (static_cast<double>(_cv.width) / static_cast<double>(_cv.height));
+    const float flipFaceY =
+        (this->activeBackend_ == filament::Engine::Backend::OPENGL) ? 0.0f : 1.0f;
+
+    filament::TextureSampler sampler(
+        filament::TextureSampler::MinFilter::LINEAR,
+        filament::TextureSampler::MagFilter::LINEAR,
+        filament::TextureSampler::WrapMode::CLAMP_TO_EDGE);
+    const char *kFaceParamNames[6] = {
+        "faceFront", "faceBack", "faceRight", "faceLeft", "faceUp", "faceDown"};
+    for (int i = 0; i < 6; ++i)
+    {
+      if (wa.faceTargets[i].colorTex)
+      {
+        wa.remapMatInst->setParameter(
+            kFaceParamNames[i], wa.faceTargets[i].colorTex, sampler);
+      }
+    }
+    wa.remapMatInst->setParameter("ratio", static_cast<float>(ratio));
+    wa.remapMatInst->setParameter("c1", static_cast<float>(c1));
+    wa.remapMatInst->setParameter("c2", static_cast<float>(c2));
+    wa.remapMatInst->setParameter("c3", static_cast<float>(c3));
+    wa.remapMatInst->setParameter("fEff", static_cast<float>(fEff));
+    wa.remapMatInst->setParameter("funType", static_cast<float>(_lens.funType));
+    wa.remapMatInst->setParameter("cutRadius", static_cast<float>(cutRadius));
+    wa.remapMatInst->setParameter("flipFaceY", flipFaceY);
+    wa.remapMatInst->commit(*this->engine_);
   }
 }
 
@@ -6299,6 +6800,7 @@ void FilamentSceneEngine::RenderColorView(FilamentCameraView &_cv)
   {
     _cv.view->setPostProcessingEnabled(true);
     _cv.view->setColorGrading(this->colorGrading_);
+    this->ApplySensorAntiAliasing(_cv.view, _cv.antiAliasing);
 #ifdef __EMSCRIPTEN__
     _cv.view->setShadowingEnabled(false);
 #else
@@ -6317,9 +6819,26 @@ void FilamentSceneEngine::RenderColorView(FilamentCameraView &_cv)
       _cv.isViewport ? _cv.visibilityMask : (_cv.visibilityMask & ~0x1u);
   _cv.view->setVisibleLayers(0xff, this->MaskToColorLayers(effMask));
 
+  filament::Skybox *prevSky = nullptr;
+  const bool swappedSky =
+      (_cv.hasCustomBgColor && _cv.customSkybox && this->scene_);
+  if (swappedSky)
+  {
+    prevSky = this->scene_->getSkybox();
+    this->scene_->setSkybox(_cv.customSkybox);
+  }
+
   filament::Renderer::ClearOptions clear;
-  clear.clearColor = {this->bgColor_[0], this->bgColor_[1],
-                      this->bgColor_[2], 1.0};
+  if (_cv.hasCustomBgColor)
+  {
+    clear.clearColor = {_cv.customBgColor[0], _cv.customBgColor[1],
+                        _cv.customBgColor[2], 1.0};
+  }
+  else
+  {
+    clear.clearColor = {this->bgColor_[0], this->bgColor_[1],
+                        this->bgColor_[2], 1.0};
+  }
   clear.clear = true;
   clear.discard = true;
   this->renderer_->setClearOptions(clear);
@@ -6328,6 +6847,94 @@ void FilamentSceneEngine::RenderColorView(FilamentCameraView &_cv)
     this->renderer_->render(_cv.view);
   else
     this->renderer_->renderStandaloneView(_cv.view);
+
+  if (swappedSky)
+    this->scene_->setSkybox(prevSky);
+}
+
+void FilamentSceneEngine::RenderWideAngleView(FilamentCameraView &_cv)
+{
+  if (!this->renderer_ || !_cv.wideAngle || !_cv.colorTarget.target)
+    return;
+  auto &wa = *_cv.wideAngle;
+  if (!wa.remapView || !wa.remapMatInst)
+    return;
+
+  const uint32_t effMask = _cv.visibilityMask & ~0x1u;
+  const uint8_t layers = this->MaskToColorLayers(effMask);
+  filament::Skybox *prevSky = nullptr;
+  const bool swappedSky =
+      (_cv.hasCustomBgColor && _cv.customSkybox && this->scene_);
+  if (swappedSky)
+  {
+    prevSky = this->scene_->getSkybox();
+    this->scene_->setSkybox(_cv.customSkybox);
+  }
+
+  filament::Renderer::ClearOptions faceClear;
+  if (_cv.hasCustomBgColor)
+  {
+    faceClear.clearColor = {_cv.customBgColor[0], _cv.customBgColor[1],
+                            _cv.customBgColor[2], 1.0};
+  }
+  else
+  {
+    faceClear.clearColor = {this->bgColor_[0], this->bgColor_[1],
+                            this->bgColor_[2], 1.0};
+  }
+  faceClear.clear = true;
+  faceClear.discard = true;
+
+  // Skip the back face (+Z) when cutoff angle cannot reach beyond ~129 deg.
+  const bool needBackFace = (wa.lens.cutoffAngle > 2.25) || (_cv.hfov > 4.5);
+  const bool needSideFaces = (wa.lens.cutoffAngle > 0.78) || (_cv.hfov > 1.56);
+
+  for (int i = 0; i < 6; ++i)
+  {
+    if (i == 1 && !needBackFace)
+      continue;
+    if (i >= 2 && !needSideFaces)
+      continue;
+    if (!wa.faceViews[i] || !wa.faceTargets[i].target)
+      continue;
+    wa.faceViews[i]->setPostProcessingEnabled(true);
+    wa.faceViews[i]->setColorGrading(this->colorGrading_);
+    this->ApplySensorAntiAliasing(wa.faceViews[i], _cv.antiAliasing);
+#ifdef __EMSCRIPTEN__
+    wa.faceViews[i]->setShadowingEnabled(false);
+#else
+    wa.faceViews[i]->setShadowingEnabled(
+        (this->quality_.enabledFeatures & proto::kFeatureShadows) != 0u);
+#endif
+    if (wa.faceCameras[i])
+      this->ApplyExposureToCamera(wa.faceCameras[i], this->quality_.exposureEv);
+
+    wa.faceViews[i]->setRenderTarget(wa.faceTargets[i].target);
+    wa.faceViews[i]->setViewport({0, 0, wa.envSize, wa.envSize});
+    wa.faceViews[i]->setVisibleLayers(0xff, layers);
+    this->renderer_->setClearOptions(faceClear);
+
+    if (this->inFrame_)
+      this->renderer_->render(wa.faceViews[i]);
+    else
+      this->renderer_->renderStandaloneView(wa.faceViews[i]);
+  }
+
+  if (swappedSky)
+    this->scene_->setSkybox(prevSky);
+
+  // Fullscreen lens projection remap pass into _cv.colorTarget
+  wa.remapView->setRenderTarget(_cv.colorTarget.target);
+  wa.remapView->setViewport({0, 0, _cv.width, _cv.height});
+  filament::Renderer::ClearOptions remapClear;
+  remapClear.clearColor = {0.0, 0.0, 0.0, 1.0};
+  remapClear.clear = true;
+  remapClear.discard = true;
+  this->renderer_->setClearOptions(remapClear);
+  if (this->inFrame_)
+    this->renderer_->render(wa.remapView);
+  else
+    this->renderer_->renderStandaloneView(wa.remapView);
 }
 
 void FilamentSceneEngine::RenderColorViewToSwapChain(FilamentCameraView &_cv)
@@ -6368,19 +6975,12 @@ void FilamentSceneEngine::RenderDepthView(
   if (!depthMat)
     return;
 
-  // Render with slightly widened near/far so points just outside [near, far]
-  // rasterize cleanly and clamp to -inf / +inf matching Gazebo conventions.
+  // Render AND cull with slightly widened near/far so objects strictly inside
+  // [0.1*near, near) rasterize cleanly and clamp to -inf (matching Gazebo),
+  // while preserving ortho and custom projection matrices.
   const double renderNear = std::max(1e-3, _nearClip * 0.1);
   const double renderFar = std::max(renderNear + 0.1, _farClip * 1.1);
-  const double aspect =
-      static_cast<double>(_cv.width) / static_cast<double>(_cv.height);
-  const double hfovDeg = _cv.hfov * (180.0 / GZ_PI);
-  _cv.camera->setCustomProjection(
-      filament::Camera::projection(filament::Camera::Fov::HORIZONTAL, hfovDeg,
-                                   aspect, renderNear, renderFar),
-      filament::Camera::projection(filament::Camera::Fov::HORIZONTAL, hfovDeg,
-                                   aspect, _nearClip, _farClip),
-      _nearClip, _farClip);
+  this->ApplyCameraProjection(_cv, renderNear, renderFar);
 
   auto &rm = this->engine_->getRenderableManager();
   for (auto *vis : _visuals)
@@ -6397,8 +6997,16 @@ void FilamentSceneEngine::RenderDepthView(
 
   const bool prevShadow = _cv.view->isShadowingEnabled();
   const bool prevPost = _cv.view->isPostProcessingEnabled();
+  const auto prevAa = _cv.view->getAntiAliasing();
+  const auto prevMsaa = _cv.view->getMultiSampleAntiAliasingOptions();
   _cv.view->setShadowingEnabled(false);
   _cv.view->setPostProcessingEnabled(false);
+  _cv.view->setAntiAliasing(filament::View::AntiAliasing::NONE);
+  {
+    filament::View::MultiSampleAntiAliasingOptions noMsaa{};
+    noMsaa.enabled = false;
+    _cv.view->setMultiSampleAntiAliasingOptions(noMsaa);
+  }
   _cv.view->setRenderTarget(_cv.depthTarget.target);
   _cv.view->setViewport({0, 0, _cv.width, _cv.height});
   const uint32_t effMask =
@@ -6420,12 +7028,14 @@ void FilamentSceneEngine::RenderDepthView(
   clear.discard = true;
   this->renderer_->setClearOptions(clear);
 
-  // Temporarily hide overlay DynamicGeoms so GUI markers/grids do not
-  // contaminate DepthCamera linear depth maps.
+  // Temporarily hide GUI-only or masked-out DynamicGeoms (e.g., grids, gizmos,
+  // debug markers) so they never contaminate DepthCamera linear depth maps.
   std::vector<::utils::Entity> hiddenDyn;
   for (auto *dg : this->activeDynGeoms_)
   {
-    if (dg && dg->inScene && !dg->entity.isNull())
+    if (dg && dg->inScene && !dg->entity.isNull() &&
+        (IsGuiOnlyVisibilityFlags(dg->visibilityFlags) ||
+         (dg->visibilityFlags & effMask) == 0u))
     {
       this->scene_->remove(dg->entity);
       hiddenDyn.push_back(dg->entity);
@@ -6442,10 +7052,10 @@ void FilamentSceneEngine::RenderDepthView(
 
   _cv.view->setShadowingEnabled(prevShadow);
   _cv.view->setPostProcessingEnabled(prevPost);
-  // Restore original projection and materials
-  _cv.camera->setProjection(
-      hfovDeg, aspect, _cv.nearClip, _cv.farClip,
-      filament::Camera::Fov::HORIZONTAL);
+  _cv.view->setAntiAliasing(prevAa);
+  _cv.view->setMultiSampleAntiAliasingOptions(prevMsaa);
+  // Restore original camera projection and materials
+  this->ApplyCameraProjection(_cv, _cv.nearClip, _cv.farClip);
   for (auto *vis : _visuals)
   {
     if (!vis || !vis->inScene)
@@ -6462,7 +7072,9 @@ void FilamentSceneEngine::RenderDepthView(
 void FilamentSceneEngine::RenderFlatPassView(
     FilamentCameraView &_cv,
     const std::vector<std::pair<FilamentVisualHandle *, uint32_t>> &_visualColors,
-    const filament::math::float4 &_clearColor)
+    const filament::math::float4 &_clearColor,
+    const std::unordered_map<FilamentVisualHandle *,
+                             filament::MaterialInstance *> *_customMats)
 {
   if (!this->renderer_ || !_cv.view || !_cv.flatTarget.target)
     return;
@@ -6472,7 +7084,14 @@ void FilamentSceneEngine::RenderFlatPassView(
   {
     if (!vis || !vis->inScene)
       continue;
-    auto *mi = this->GetFlatMaterialInstance(rgb24);
+    filament::MaterialInstance *mi = nullptr;
+    if (_customMats)
+    {
+      if (auto it = _customMats->find(vis); it != _customMats->end())
+        mi = it->second;
+    }
+    if (!mi)
+      mi = this->GetFlatMaterialInstance(rgb24);
     if (!mi)
       continue;
     for (auto &slot : vis->primSlots)
@@ -6485,8 +7104,16 @@ void FilamentSceneEngine::RenderFlatPassView(
 
   const bool prevShadow = _cv.view->isShadowingEnabled();
   const bool prevPost = _cv.view->isPostProcessingEnabled();
+  const auto prevAa = _cv.view->getAntiAliasing();
+  const auto prevMsaa = _cv.view->getMultiSampleAntiAliasingOptions();
   _cv.view->setShadowingEnabled(false);
   _cv.view->setPostProcessingEnabled(false);
+  _cv.view->setAntiAliasing(filament::View::AntiAliasing::NONE);
+  {
+    filament::View::MultiSampleAntiAliasingOptions noMsaa{};
+    noMsaa.enabled = false;
+    _cv.view->setMultiSampleAntiAliasingOptions(noMsaa);
+  }
   _cv.view->setRenderTarget(_cv.flatTarget.target);
   _cv.view->setViewport({0, 0, _cv.width, _cv.height});
   const uint32_t effMask =
@@ -6499,12 +7126,14 @@ void FilamentSceneEngine::RenderFlatPassView(
   clear.discard = true;
   this->renderer_->setClearOptions(clear);
 
-  // Temporarily hide overlay DynamicGeoms so GUI markers/grids do not
-  // contaminate DepthCamera linear depth maps.
+  // Temporarily hide GUI-only or masked-out DynamicGeoms so overlays never
+  // contaminate Thermal/Segmentation/BoundingBox ID passes.
   std::vector<::utils::Entity> hiddenDyn;
   for (auto *dg : this->activeDynGeoms_)
   {
-    if (dg && dg->inScene && !dg->entity.isNull())
+    if (dg && dg->inScene && !dg->entity.isNull() &&
+        (IsGuiOnlyVisibilityFlags(dg->visibilityFlags) ||
+         (dg->visibilityFlags & effMask) == 0u))
     {
       this->scene_->remove(dg->entity);
       hiddenDyn.push_back(dg->entity);
@@ -6521,6 +7150,8 @@ void FilamentSceneEngine::RenderFlatPassView(
 
   _cv.view->setShadowingEnabled(prevShadow);
   _cv.view->setPostProcessingEnabled(prevPost);
+  _cv.view->setAntiAliasing(prevAa);
+  _cv.view->setMultiSampleAntiAliasingOptions(prevMsaa);
   for (const auto &[vis, rgb24] : _visualColors)
   {
     if (!vis || !vis->inScene)

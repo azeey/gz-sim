@@ -3415,7 +3415,21 @@ void FilamentWebApp::UpsertNode(
   rec.visual->label = _n.label;
   rec.visual->hasTemperature = _n.has_temperature;
   rec.visual->temperature = _n.has_temperature ? _n.temperature : 295.0f;
-  rec.visual->reflectance = 0.5f;
+  rec.visual->laserRetro = 0.0f;
+  for (const auto &kv : _n.properties)
+  {
+    if (kv.key == proto::props::kLaserRetro)
+    {
+      if (kv.type == proto::PropertyValueType::Float32)
+        rec.visual->laserRetro = std::clamp(kv.vec_val[0], 0.0f, 2000.0f);
+      else if (kv.type == proto::PropertyValueType::Float64)
+        rec.visual->laserRetro =
+            std::clamp(static_cast<float>(kv.double_val), 0.0f, 2000.0f);
+      else if (kv.type == proto::PropertyValueType::Int64)
+        rec.visual->laserRetro =
+            std::clamp(static_cast<float>(kv.int_val), 0.0f, 2000.0f);
+    }
+  }
 
   fsrv::MaterialParamsCache attachMat;
   if (rec.hasCustomMaterial)
@@ -4681,7 +4695,7 @@ void FilamentWebApp::EnsureTlasBuilt()
         inst.visibilityFlags = eff.visFlags;
         inst.isGuiOnly = eff.isGuiOnly;
         inst.label = rec.visual->label;
-        inst.reflectance = rec.visual->reflectance;
+        inst.reflectance = rec.visual->laserRetro;
         inst.hasVelocity = rec.hasVelocity;
         inst.linVel = {
             static_cast<float>(rec.linearVel.X()),

@@ -78,6 +78,8 @@ CAP_HDRI_SKY = 1 << 6
 CAP_VIDEO_STREAM = 1 << 7
 CAP_SEGMENTATION = 1 << 8
 CAP_THERMAL = 1 << 9
+CAP_BOUNDING_BOX = 1 << 10
+CAP_WIDE_ANGLE = 1 << 11
 
 # AssetKind
 ASSET_UNKNOWN = 0
@@ -154,6 +156,24 @@ SENSOR_OUT_RETURN_INDEX = 1 << 3
 SENSOR_OUT_SEMANTIC_ID = 1 << 4
 SENSOR_OUT_THERMAL = 1 << 5
 SENSOR_OUT_RGBA = 1 << 6
+SENSOR_OUT_BOUNDING_BOXES = 1 << 7
+
+# Wire BoundingBoxKind (matches RemoteProtocol.hh props::kBboxType)
+BBOX_VISIBLE_2D = 0
+BBOX_FULL_2D = 1
+BBOX_BOX_3D = 2
+
+# WideAngleCamera lens projection enums (matches gz/rendering/CameraLens.hh)
+LENS_GNOMONIC = 0
+LENS_STEREOGRAPHIC = 1
+LENS_EQUIDISTANT = 2
+LENS_EQUISOLID_ANGLE = 3
+LENS_ORTHOGRAPHIC = 4
+LENS_CUSTOM = 5
+
+LENS_FUN_IDENTITY = 0
+LENS_FUN_SIN = 1
+LENS_FUN_TAN = 2
 
 # VisualFlagBits
 VFLAG_VISIBILITY_MASK = 1 << 0
@@ -169,6 +189,13 @@ PF_UNKNOWN = 0
 PF_L8 = 1
 PF_R8G8B8 = 2
 PF_B8G8R8 = 3
+PF_BAYER_RGGB8 = 4
+PF_BAYER_BGGR8 = 5
+PF_BAYER_GBRG8 = 6
+PF_BAYER_GRBG8 = 7
+PF_FLOAT32_R = 8
+PF_FLOAT32_RGBA = 9
+PF_FLOAT32_RGB = 10
 PF_L16 = 11
 PF_R8G8B8A8 = 12
 
@@ -579,6 +606,14 @@ class ExternalBufferDescriptor:
 
 
 @dataclass(slots=True)
+class BoundingBoxResult:
+    label: int = 0
+    center: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    size: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    orientation: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 1.0)
+
+
+@dataclass(slots=True)
 class SensorResultItem:
     sensor_id: int = 0
     kind: int = SENSOR_CAMERA
@@ -598,6 +633,7 @@ class SensorResultItem:
     intensity_buf: ExternalBufferDescriptor = field(default_factory=ExternalBufferDescriptor)
     thermal_buf: ExternalBufferDescriptor = field(default_factory=ExternalBufferDescriptor)
     semantic_buf: ExternalBufferDescriptor = field(default_factory=ExternalBufferDescriptor)
+    bounding_boxes: list[BoundingBoxResult] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -1638,6 +1674,21 @@ def encode_sensor_batch_result(res: SensorBatchResult) -> bytes:
         _write_ext_buf(w, item.intensity_buf)
         _write_ext_buf(w, item.thermal_buf)
         _write_ext_buf(w, item.semantic_buf)
+        if (item.output_mask & SENSOR_OUT_BOUNDING_BOXES) != 0:
+            bbs = item.bounding_boxes[:65536]
+            w.u32(len(bbs))
+            for bb in bbs:
+                w.u32(int(bb.label) & 0xFFFFFFFF)
+                w.f32(bb.center[0])
+                w.f32(bb.center[1])
+                w.f32(bb.center[2])
+                w.f32(bb.size[0])
+                w.f32(bb.size[1])
+                w.f32(bb.size[2])
+                w.f32(bb.orientation[0])
+                w.f32(bb.orientation[1])
+                w.f32(bb.orientation[2])
+                w.f32(bb.orientation[3])
     return w.finish()
 
 

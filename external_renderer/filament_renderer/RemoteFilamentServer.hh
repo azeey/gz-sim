@@ -136,6 +136,14 @@ class RemoteFilamentServer
     bool hasVelocity = false;
     gz::math::Vector3d linearVel{0.0, 0.0, 0.0};
     gz::math::Vector3d angularVel{0.0, 0.0, 0.0};
+    bool hasLaserRetro = false;
+    float laserRetro = 0.0f;
+    std::string temperatureMapPath;
+    bool hasTempMin = false;
+    float tempMin = 0.0f;
+    bool hasTempMax = false;
+    float tempMax = 0.0f;
+    uint64_t topLevelNodeId = 0;
   };
 
   struct EffectiveNodeState
@@ -148,6 +156,17 @@ class RemoteFilamentServer
     bool depthCheck = true;
     float transparency = 0.0f;
     float renderOrder = 0.0f;
+    uint32_t label = 0;
+    uint64_t topLevelNodeId = 0;
+    bool hasTemperature = false;
+    float temperature = 295.0f;
+    std::string temperatureMapPath;
+    bool hasTempMin = false;
+    float tempMin = 0.0f;
+    bool hasTempMax = false;
+    float tempMax = 0.0f;
+    bool hasLaserRetro = false;
+    float laserRetro = 0.0f;
   };
 
   struct DynamicGeomRecord
@@ -162,9 +181,29 @@ class RemoteFilamentServer
     std::unique_ptr<FilamentLightHandle> handle;
   };
 
+  struct SensorExtConfig
+  {
+    int antiAliasing = 0;
+    double aspectRatio = 0.0;
+    bool hasBackgroundColor = false;
+    float backgroundColor[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    bool hasProjectionMatrix = false;
+    double projectionMatrix[16] = {};
+    float thermalAmbientRange = 0.0f;
+    float thermalHeatSourceRange = 0.0f;
+    uint32_t segBackgroundLabel = 0u;
+    bool hasSegBackgroundColor = false;
+    float segBackgroundColor[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    bool segColoredMap = true;
+    gz::rendering::remote::BoundingBoxKind bboxType =
+        gz::rendering::remote::BoundingBoxKind::Visible2D;
+    WideAngleLensParams lens;
+  };
+
   struct SensorRecord
   {
     gz::rendering::remote::SensorUpsert spec;
+    SensorExtConfig ext;
     std::string namespacePrefix;
     std::unique_ptr<FilamentCameraView> camView;
     gz::math::Pose3d lastWorldPose;
@@ -189,6 +228,9 @@ class RemoteFilamentServer
     uint32_t cachedSlopeH = 0;
     double cachedSlopeHfov = 0.0;
     double cachedSlopeFar = 0.0;
+    double cachedSlopeAspect = 0.0;
+    bool cachedSlopeHasProj = false;
+    std::array<double, 4> cachedSlopeProjKey{};
     std::vector<float> maxDepthLut;
   };
 
@@ -315,6 +357,7 @@ class RemoteFilamentServer
     gz::rendering::remote::ExternalBufferDescriptor intensityBuf;
     gz::rendering::remote::ExternalBufferDescriptor thermalBuf;
     gz::rendering::remote::ExternalBufferDescriptor semanticBuf;
+    std::vector<gz::rendering::remote::BoundingBoxResult> boundingBoxes;
   };
 
   // Initialization & teardown
@@ -437,9 +480,21 @@ class RemoteFilamentServer
   void RefreshSubtree(
       NamespaceState &_ns, uint64_t _rootNodeId, bool _forceRebuildMat);
   void ReattachChildrenOf(NamespaceState &_ns, uint64_t _parentId);
+  struct ActiveVisualRef
+  {
+    NamespaceState *ns = nullptr;
+    uint64_t nodeId = 0;
+    NodeRecord *rec = nullptr;
+    FilamentVisualHandle *vis = nullptr;
+  };
+
   uint64_t ResolveEffectiveEntityId(
       const NamespaceState &_ns, uint64_t _nodeId) const;
   void CollectAllActiveVisuals(std::vector<FilamentVisualHandle *> &_out);
+  void CollectAllActiveVisualRefs(std::vector<ActiveVisualRef> &_out);
+  uint16_t GetOrAllocPanopticInstanceId(uint64_t _groupKey);
+  static SensorExtConfig ParseSensorExtConfig(
+      const gz::rendering::remote::SensorUpsert &_s);
   void EnsureTlasBuilt();
 
   SensorRecord *FindSensor(uint64_t _clientId, uint64_t _sensorId);
@@ -517,6 +572,8 @@ class RemoteFilamentServer
       gz::rendering::remote::BufferKind::InlineCpu;
   uint32_t serverInstanceId_ = 1;
   uint32_t nextSensorPoolId_ = 1;
+  std::unordered_map<uint64_t, uint16_t> panopticGroupToInstId_;
+  uint16_t nextPanopticInstId_ = 1u;
   SensorProfileStats prof_;
 };
 

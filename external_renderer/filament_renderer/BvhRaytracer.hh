@@ -294,7 +294,7 @@ struct TlasInstance
   bool isGuiOnly = false;
   uint32_t label = 0;
   float temperature = 295.0f;
-  float reflectance = 0.5f;
+  float reflectance = 0.0f;
   bool hasVelocity = false;
   BvhVec3 linVel;
   BvhVec3 angVel;
@@ -314,7 +314,7 @@ struct RayHit
   uint64_t nodeId = 0;
   uint64_t entityId = 0;
   uint32_t label = 0;
-  float reflectance = 0.5f;
+  float reflectance = 0.0f;
   std::string visualName;
 };
 

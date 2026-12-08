@@ -1804,10 +1804,7 @@ void SceneTlas::TraceSphericalLidar(
       {
         _outRanges[idx] = hit.t;
         if (_outIntensities)
-        {
-          const float ndotl = std::max(0.0f, Dot(-dir, hit.normal));
-          _outIntensities[idx] = ndotl * hit.reflectance;
-        }
+          _outIntensities[idx] = hit.reflectance;
       }
     }
   });
@@ -1889,10 +1886,7 @@ void SceneTlas::TraceRayTable(
       {
         _outRanges[i] = hit.t;
         if (_outIntensities)
-        {
-          const float ndotl = std::max(0.0f, Dot(-dir, hit.normal));
-          _outIntensities[i] = ndotl * hit.reflectance;
-        }
+          _outIntensities[i] = hit.reflectance;
       }
     }
   });
