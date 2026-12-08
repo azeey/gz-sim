@@ -230,6 +230,7 @@ class MeshBlas
   bool Empty() const { return this->nodes_.empty(); }
   const BvhAabb &LocalAabb() const { return this->localAabb_; }
   size_t TriangleCount() const { return this->tris_.size(); }
+  const std::vector<BvhTriangle> &Triangles() const { return this->tris_; }
 
   /// \brief Closest-hit ray intersection in mesh local space.
   bool Intersect(
@@ -290,6 +291,7 @@ struct TlasInstance
   uint64_t nodeId = 0;
   uint64_t entityId = 0;
   uint32_t visibilityFlags = 0xFFFFFFFFu;
+  bool isGuiOnly = false;
   uint32_t label = 0;
   float temperature = 295.0f;
   float reflectance = 0.5f;
@@ -369,7 +371,8 @@ class SceneTlas
       float _tMin,
       float _tMax,
       uint32_t _visibilityMask = 0xFFFFFFFFu,
-      float _timeOffsetSec = 0.0f) const;
+      float _timeOffsetSec = 0.0f,
+      bool _excludeGuiOnly = false) const;
 
   /// \brief Multi-threaded spherical GpuRays scan (Gazebo Z-up sensor frame).
   void TraceSphericalLidar(

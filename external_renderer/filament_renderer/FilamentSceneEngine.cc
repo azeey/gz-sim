@@ -30,8 +30,34 @@
 #include <mutex>
 #include <set>
 
+#ifndef GZ_FILAMENT_HAS_IBLPREFILTER
+#  if defined(__has_include)
+#    if __has_include(<filament-iblprefilter/IBLPrefilterContext.h>)
+#      define GZ_FILAMENT_HAS_IBLPREFILTER 1
+#    else
+#      define GZ_FILAMENT_HAS_IBLPREFILTER 0
+#    endif
+#  else
+#    define GZ_FILAMENT_HAS_IBLPREFILTER 1
+#  endif
+#endif
+
+#ifndef GZ_FILAMENT_HAS_JIT_SHADERS
+#  ifdef __EMSCRIPTEN__
+#    define GZ_FILAMENT_HAS_JIT_SHADERS 0
+#  else
+#    define GZ_FILAMENT_HAS_JIT_SHADERS 1
+#  endif
+#endif
+
+#ifndef GZ_FILAMENT_HAS_STB
+#  define GZ_FILAMENT_HAS_STB 1
+#endif
+
 #include <backend/PixelBufferDescriptor.h>
+#if GZ_FILAMENT_HAS_IBLPREFILTER
 #include <filament-iblprefilter/IBLPrefilterContext.h>
+#endif
 #include <filament/Exposure.h>
 #include <filament/RenderableManager.h>
 #include <filament/TextureSampler.h>
@@ -900,26 +926,16 @@ void FilamentSceneEngine::Shutdown()
   this->activeDynGeoms_.clear();
 
   // Clear unit primitive and Assimp GPU buffers
-  auto destroySubGpu = [this](SharedSubMeshGpu &_g) {
-    if (_g.vb) this->engine_->destroy(_g.vb);
-    if (_g.ib) this->engine_->destroy(_g.ib);
-    if (_g.wireVb) this->engine_->destroy(_g.wireVb);
-    if (_g.wireIb) this->engine_->destroy(_g.wireIb);
-    _g.vb = nullptr;
-    _g.ib = nullptr;
-    _g.wireVb = nullptr;
-    _g.wireIb = nullptr;
-  };
   for (auto &[k, g] : this->unitPrimitives_)
   {
-    if (g) destroySubGpu(*g);
+    if (g) this->DestroySubMeshGpu(*g);
   }
   this->unitPrimitives_.clear();
   for (auto &[k, vec] : this->assimpMeshCache_)
   {
     for (auto &g : vec)
     {
-      if (g) destroySubGpu(*g);
+      if (g) this->DestroySubMeshGpu(*g);
     }
   }
   this->assimpMeshCache_.clear();
@@ -1141,7 +1157,7 @@ public:
 private:
   static bool NeedsJit(const filament::gltfio::MaterialKey *_k) noexcept
   {
-#ifdef __EMSCRIPTEN__
+#if defined(__EMSCRIPTEN__) || !GZ_FILAMENT_HAS_JIT_SHADERS
     (void)_k;
     return false;
 #else
@@ -1161,7 +1177,8 @@ private:
 
   filament::gltfio::MaterialProvider *EnsureJit()
   {
-#ifdef __EMSCRIPTEN__
+#if defined(__EMSCRIPTEN__) || !GZ_FILAMENT_HAS_JIT_SHADERS
+    (void)this->engine_;
     return nullptr;
 #else
     if (!this->jit_ && this->engine_)
@@ -1179,12 +1196,67 @@ private:
   mutable std::vector<const filament::Material *> combined_;
 };
 
+#if GZ_FILAMENT_HAS_STB
 extern "C"
 {
 unsigned char *stbi_load_from_memory(
     const unsigned char *_buffer, int _len, int *_x, int *_y,
     int *_channelsInFile, int _desiredChannels);
 void stbi_image_free(void *_retvalFromStbiLoad);
+}
+#endif
+
+bool DecodeRgba8FromMemory(
+    const uint8_t *_bytes, size_t _len,
+    int &_outW, int &_outH, std::vector<unsigned char> &_outRgba)
+{
+  _outW = 0;
+  _outH = 0;
+  _outRgba.clear();
+  if (!_bytes || _len == 0u)
+    return false;
+#if GZ_FILAMENT_HAS_STB
+  if (_len > static_cast<size_t>(std::numeric_limits<int>::max()))
+    return false;
+  int w = 0, h = 0, comp = 0;
+  unsigned char *px = stbi_load_from_memory(
+      _bytes, static_cast<int>(_len), &w, &h, &comp, 4);
+  if (!px || w <= 0 || h <= 0)
+  {
+    if (px)
+      stbi_image_free(px);
+    return false;
+  }
+  const size_t n = static_cast<size_t>(w) * static_cast<size_t>(h) * 4u;
+  _outRgba.assign(px, px + n);
+  stbi_image_free(px);
+  _outW = w;
+  _outH = h;
+  return true;
+#elif !defined(__EMSCRIPTEN__)
+  if (_len > static_cast<size_t>(std::numeric_limits<unsigned int>::max()))
+    return false;
+  gz::common::Image img;
+  img.SetFromCompressedData(
+      _bytes, static_cast<unsigned int>(_len),
+      gz::common::Image::COMPRESSED_PNG,
+      gz::common::Image::RGBA_INT8);
+  if (!img.Valid() || img.Width() == 0u || img.Height() == 0u)
+    return false;
+  auto data = img.Data();
+  const size_t expected =
+      static_cast<size_t>(img.Width()) * static_cast<size_t>(img.Height()) * 4u;
+  if (data.size() != expected)
+    return false;
+  _outW = static_cast<int>(img.Width());
+  _outH = static_cast<int>(img.Height());
+  _outRgba = std::move(data);
+  return true;
+#else
+  (void)_bytes;
+  (void)_len;
+  return false;
+#endif
 }
 
 uint64_t HashImageBlob(const uint8_t *_data, size_t _size) noexcept
@@ -1384,13 +1456,23 @@ struct MiniJsonParser
   }
 };
 
+struct GltfMatTexHashes
+{
+  uint64_t baseColor = 0u;
+  uint64_t metallicRoughness = 0u;
+  uint64_t normal = 0u;
+};
+
 void CollectGltfNormalOnlyBlobKeys(
     const uint8_t *_gltfBytes,
     size_t _gltfLen,
     const std::unordered_map<std::string, std::vector<uint8_t>> &_externalFiles,
-    std::unordered_set<uint64_t> &_outKeys)
+    std::unordered_set<uint64_t> &_outKeys,
+    std::vector<GltfMatTexHashes> *_outMatTexHashes = nullptr)
 {
   _outKeys.clear();
+  if (_outMatTexHashes)
+    _outMatTexHashes->clear();
   if (!_gltfBytes || _gltfLen < 4u)
     return;
 
@@ -1453,28 +1535,85 @@ void CollectGltfNormalOnlyBlobKeys(
     return src ? src->AsInt(-1) : -1;
   };
 
+  auto imageBlobHash = [&](int _imgIdx) -> uint64_t {
+    if (_imgIdx < 0 || static_cast<size_t>(_imgIdx) >= imgs->arr.size())
+      return 0u;
+    const auto &im = imgs->arr[static_cast<size_t>(_imgIdx)];
+    if (const auto *bvVal = im.Get("bufferView");
+        bvVal && binPtr && bvs && bvs->kind == MiniJson::Kind::Arr)
+    {
+      const int bvIdx = bvVal->AsInt(-1);
+      if (bvIdx >= 0 && static_cast<size_t>(bvIdx) < bvs->arr.size())
+      {
+        const auto &bv = bvs->arr[static_cast<size_t>(bvIdx)];
+        const size_t off =
+            bv.Get("byteOffset")
+                ? static_cast<size_t>(std::max(0, bv.Get("byteOffset")->AsInt(0)))
+                : 0u;
+        const size_t len =
+            bv.Get("byteLength")
+                ? static_cast<size_t>(std::max(0, bv.Get("byteLength")->AsInt(0)))
+                : 0u;
+        if (len > 0u && off + len <= binLen)
+          return HashImageBlob(binPtr + off, len);
+      }
+    }
+    else if (const auto *uriVal = im.Get("uri");
+             uriVal && uriVal->kind == MiniJson::Kind::Str)
+    {
+      auto it = _externalFiles.find(uriVal->str);
+      if (it != _externalFiles.end() && !it->second.empty())
+        return HashImageBlob(it->second.data(), it->second.size());
+    }
+    return 0u;
+  };
+
+  if (_outMatTexHashes)
+    _outMatTexHashes->assign(mats->arr.size(), GltfMatTexHashes{});
+
   std::unordered_set<int> normalImgs;
   std::unordered_set<int> otherLinearImgs;
-  for (const auto &m : mats->arr)
+  for (size_t mIdx = 0; mIdx < mats->arr.size(); ++mIdx)
   {
+    const auto &m = mats->arr[mIdx];
     if (const auto *nt = m.Get("normalTexture"))
     {
       if (const auto *idx = nt->Get("index"))
       {
         const int s = texToImg(idx->AsInt(-1));
         if (s >= 0)
+        {
           normalImgs.insert(s);
+          if (_outMatTexHashes)
+            (*_outMatTexHashes)[mIdx].normal = imageBlobHash(s);
+        }
       }
     }
     if (const auto *pbr = m.Get("pbrMetallicRoughness"))
     {
+      if (_outMatTexHashes)
+      {
+        if (const auto *bct = pbr->Get("baseColorTexture"))
+        {
+          if (const auto *idx = bct->Get("index"))
+          {
+            const int s = texToImg(idx->AsInt(-1));
+            if (s >= 0)
+              (*_outMatTexHashes)[mIdx].baseColor = imageBlobHash(s);
+          }
+        }
+      }
       if (const auto *mr = pbr->Get("metallicRoughnessTexture"))
       {
         if (const auto *idx = mr->Get("index"))
         {
           const int s = texToImg(idx->AsInt(-1));
           if (s >= 0)
+          {
             otherLinearImgs.insert(s);
+            if (_outMatTexHashes)
+              (*_outMatTexHashes)[mIdx].metallicRoughness = imageBlobHash(s);
+          }
         }
       }
     }
@@ -1490,6 +1629,21 @@ void CollectGltfNormalOnlyBlobKeys(
     if (const auto *exts = m.Get("extensions");
         exts && exts->kind == MiniJson::Kind::Obj)
     {
+      if (_outMatTexHashes && (*_outMatTexHashes)[mIdx].baseColor == 0u)
+      {
+        if (const auto *sg = exts->Get("KHR_materials_pbrSpecularGlossiness"))
+        {
+          if (const auto *dt = sg->Get("diffuseTexture"))
+          {
+            if (const auto *idx = dt->Get("index"))
+            {
+              const int s = texToImg(idx->AsInt(-1));
+              if (s >= 0)
+                (*_outMatTexHashes)[mIdx].baseColor = imageBlobHash(s);
+            }
+          }
+        }
+      }
       for (const auto &[ek, ev] : exts->obj)
       {
         if (ev.kind != MiniJson::Kind::Obj)
@@ -1511,42 +1665,17 @@ void CollectGltfNormalOnlyBlobKeys(
   {
     if (otherLinearImgs.count(imgIdx) > 0)
       continue;
-    if (imgIdx < 0 || static_cast<size_t>(imgIdx) >= imgs->arr.size())
-      continue;
-    const auto &im = imgs->arr[static_cast<size_t>(imgIdx)];
-    if (const auto *bvVal = im.Get("bufferView");
-        bvVal && binPtr && bvs && bvs->kind == MiniJson::Kind::Arr)
-    {
-      const int bvIdx = bvVal->AsInt(-1);
-      if (bvIdx >= 0 && static_cast<size_t>(bvIdx) < bvs->arr.size())
-      {
-        const auto &bv = bvs->arr[static_cast<size_t>(bvIdx)];
-        const size_t off =
-            bv.Get("byteOffset")
-                ? static_cast<size_t>(std::max(0, bv.Get("byteOffset")->AsInt(0)))
-                : 0u;
-        const size_t len =
-            bv.Get("byteLength")
-                ? static_cast<size_t>(std::max(0, bv.Get("byteLength")->AsInt(0)))
-                : 0u;
-        if (len > 0u && off + len <= binLen)
-          _outKeys.insert(HashImageBlob(binPtr + off, len));
-      }
-    }
-    else if (const auto *uriVal = im.Get("uri");
-             uriVal && uriVal->kind == MiniJson::Kind::Str)
-    {
-      auto it = _externalFiles.find(uriVal->str);
-      if (it != _externalFiles.end() && !it->second.empty())
-        _outKeys.insert(HashImageBlob(it->second.data(), it->second.size()));
-    }
+    const uint64_t h = imageBlobHash(imgIdx);
+    if (h != 0u)
+      _outKeys.insert(h);
   }
 }
 
 /// \brief Wraps Filament's STB TextureProvider to sanitize malformed glTF
 /// normalTexture images (e.g. grayscale diffuse/bump photos exported directly
 /// as normalTexture by Blender, where blue < 128 flips tangent-space normals
-/// inside-out and causes pure-black patches in Filament's PBR shader).
+/// inside-out and causes pure-black patches in Filament's PBR shader) and
+/// capture decoded sRGB/linear textures for texture-preserving transparency.
 class NormalSanitizingTextureProvider final
     : public filament::gltfio::TextureProvider
 {
@@ -1554,8 +1683,14 @@ public:
   NormalSanitizingTextureProvider(
       filament::Engine *_engine,
       filament::gltfio::TextureProvider *_inner,
-      const std::unordered_set<uint64_t> *_normalKeys)
-    : engine_(_engine), inner_(_inner), normalKeys_(_normalKeys)
+      const std::unordered_set<uint64_t> *_normalKeys,
+      std::unordered_map<uint64_t, filament::Texture *> *_capturedSrgb = nullptr,
+      std::unordered_map<uint64_t, filament::Texture *> *_capturedLinear = nullptr)
+    : engine_(_engine),
+      inner_(_inner),
+      normalKeys_(_normalKeys),
+      capturedSrgb_(_capturedSrgb),
+      capturedLinear_(_capturedLinear)
   {
   }
 
@@ -1575,10 +1710,9 @@ public:
         !this->normalKeys_->empty() &&
         this->normalKeys_->count(HashImageBlob(_data, _byteCount)) > 0u)
     {
-      int w = 0, h = 0, comp = 0;
-      unsigned char *px = stbi_load_from_memory(
-          _data, static_cast<int>(_byteCount), &w, &h, &comp, 4);
-      if (px && w > 0 && h > 0)
+      int w = 0, h = 0;
+      std::vector<unsigned char> px;
+      if (DecodeRgba8FromMemory(_data, _byteCount, w, h, px))
       {
         const size_t total = static_cast<size_t>(w) * static_cast<size_t>(h);
         const size_t stride = std::max<size_t>(1u, total / 2048u);
@@ -1631,7 +1765,8 @@ public:
               normRgba[idx + 3u] = 255u;
             }
           }
-          stbi_image_free(px);
+          px.clear();
+          px.shrink_to_fit();
 
           filament::Texture *tex =
               filament::Texture::Builder()
@@ -1654,18 +1789,23 @@ public:
           ++this->localPushed_;
           ++this->localDecoded_;
           this->lastPushLocal_ = true;
+          if (this->capturedLinear_)
+            (*this->capturedLinear_)[HashImageBlob(_data, _byteCount)] = tex;
           return tex;
         }
-        stbi_image_free(px);
-      }
-      else if (px)
-      {
-        stbi_image_free(px);
       }
     }
 
     this->lastPushLocal_ = false;
-    return this->inner_->pushTexture(_data, _byteCount, _mimeType, _flags);
+    Texture *tex = this->inner_->pushTexture(_data, _byteCount, _mimeType, _flags);
+    if (tex && _data && _byteCount > 0u)
+    {
+      if (!isLinear && this->capturedSrgb_)
+        (*this->capturedSrgb_)[HashImageBlob(_data, _byteCount)] = tex;
+      else if (isLinear && this->capturedLinear_)
+        (*this->capturedLinear_)[HashImageBlob(_data, _byteCount)] = tex;
+    }
+    return tex;
   }
 
   Texture *popTexture() override
@@ -1714,6 +1854,8 @@ private:
   filament::Engine *engine_{nullptr};
   filament::gltfio::TextureProvider *inner_{nullptr};
   const std::unordered_set<uint64_t> *normalKeys_{nullptr};
+  std::unordered_map<uint64_t, filament::Texture *> *capturedSrgb_{nullptr};
+  std::unordered_map<uint64_t, filament::Texture *> *capturedLinear_{nullptr};
   std::deque<Texture *> localReady_;
   size_t localPushed_{0u};
   size_t localPopped_{0u};
@@ -1748,7 +1890,8 @@ void FilamentSceneEngine::InitGltfLoader()
   if (auto *rawStb = filament::gltfio::createStbProvider(this->engine_))
   {
     this->gltfStbProvider_ = new NormalSanitizingTextureProvider(
-        this->engine_, rawStb, &this->gltfNormalBlobKeys_);
+        this->engine_, rawStb, &this->gltfNormalBlobKeys_,
+        &this->gltfCapturedSrgbTex_, &this->gltfCapturedLinearTex_);
   }
   this->gltfKtx2Provider_ = filament::gltfio::createKtx2Provider(this->engine_);
   if (filament::gltfio::isWebpSupported())
@@ -1778,6 +1921,8 @@ void FilamentSceneEngine::DestroyGltfLoader()
   {
     for (auto &[path, entry] : this->gltfCache_)
     {
+      if (entry.wireGpu)
+        this->DestroySubMeshGpu(*entry.wireGpu);
       if (entry.asset)
       {
         if (this->scene_)
@@ -1791,6 +1936,8 @@ void FilamentSceneEngine::DestroyGltfLoader()
     }
   }
   this->gltfCache_.clear();
+  this->gltfCapturedSrgbTex_.clear();
+  this->gltfCapturedLinearTex_.clear();
 
   delete this->gltfResourceLoader_;
   this->gltfResourceLoader_ = nullptr;
@@ -2289,6 +2436,7 @@ bool FilamentSceneEngine::LoadEnvironmentFromEquirect(
   if (levels > 1u)
     this->envCubeTex_->generateMipmaps(*this->engine_);
 
+#if GZ_FILAMENT_HAS_IBLPREFILTER
   const bool canPrefilter =
       filament::Texture::isTextureFormatMipmappable(
           *this->engine_, filament::Texture::InternalFormat::R11F_G11F_B10F);
@@ -2320,6 +2468,7 @@ bool FilamentSceneEngine::LoadEnvironmentFromEquirect(
     irrOpt.generateMipmap = false;
     this->iblIrradianceTex_ = irrFilter(irrOpt, this->envCubeTex_);
   }
+#endif
   this->FlushAndWait();
 
   this->loadedHdrPath_ = _cacheKey;
@@ -2361,10 +2510,9 @@ bool FilamentSceneEngine::LoadEnvironmentHdrFromMemory(
   bool loaded = LoadRadianceHdrFromMemory(_bytes, _len, eqW, eqH, eqRgba);
   if (!loaded)
   {
-    int w = 0, h = 0, comp = 0;
-    unsigned char *px = stbi_load_from_memory(
-        _bytes, static_cast<int>(_len), &w, &h, &comp, 4);
-    if (px && w > 0 && h > 0)
+    int w = 0, h = 0;
+    std::vector<unsigned char> px;
+    if (DecodeRgba8FromMemory(_bytes, _len, w, h, px))
     {
       eqW = static_cast<uint32_t>(w);
       eqH = static_cast<uint32_t>(h);
@@ -2379,8 +2527,6 @@ bool FilamentSceneEngine::LoadEnvironmentHdrFromMemory(
       }
       loaded = true;
     }
-    if (px)
-      stbi_image_free(px);
   }
   if (!loaded)
     return false;
@@ -2550,6 +2696,7 @@ void FilamentSceneEngine::RebuildIblAndSkybox()
     if (levels > 1u)
       this->envCubeTex_->generateMipmaps(*this->engine_);
 
+#if GZ_FILAMENT_HAS_IBLPREFILTER
     const bool canPrefilter =
         filament::Texture::isTextureFormatMipmappable(
             *this->engine_, filament::Texture::InternalFormat::R11F_G11F_B10F);
@@ -2572,6 +2719,7 @@ void FilamentSceneEngine::RebuildIblAndSkybox()
       irrOpt.generateMipmap = false;
       this->iblIrradianceTex_ = irrFilter(irrOpt, this->envCubeTex_);
     }
+#endif
     this->FlushAndWait();
 
     // Scale studio IBL intensity cleanly from ambient unless user set explicit lux
@@ -2622,10 +2770,11 @@ uint8_t FilamentSceneEngine::AllocVisualLayer(uint32_t _gzFlags)
 {
   if (_gzFlags == 0u)
     return 0u;
-  // Reserve kGuiOverlayLayer exclusively for GZ_VISIBILITY_GUI (0x1u) overlays
-  // so GUI-only items (selection wireframe, force arrow, nav_goal beacon, grid)
-  // can never collide with world visibility masks or leak into sensor views.
-  if (_gzFlags == 0x1u)
+  // Reserve kGuiOverlayLayer exclusively for GUI-only overlays (0x1u and
+  // 0x1u|0x2u = GZ_VISIBILITY_GUI | GZ_VISIBILITY_SELECTABLE) so debug visuals
+  // (COM, inertia, joints, collisions, frames, light icons, selection boxes,
+  // grid) can never collide with world visibility masks or leak into sensors.
+  if (IsGuiOnlyVisibilityFlags(_gzFlags))
     return kGuiOverlayLayer;
   for (int i = 0; i < 6; ++i)
   {
@@ -2777,15 +2926,10 @@ filament::Texture *FilamentSceneEngine::LoadTexture2DFromMemory(
   if (auto it = this->textures_.find(key); it != this->textures_.end())
     return it->second;
 
-  int iw = 0, ih = 0, comp = 0;
-  unsigned char *rgba = stbi_load_from_memory(
-      _bytes, static_cast<int>(_len), &iw, &ih, &comp, 4);
-  if (!rgba || iw <= 0 || ih <= 0)
-  {
-    if (rgba)
-      stbi_image_free(rgba);
+  int iw = 0, ih = 0;
+  std::vector<unsigned char> rgba;
+  if (!DecodeRgba8FromMemory(_bytes, _len, iw, ih, rgba))
     return nullptr;
-  }
 
   const uint32_t w = static_cast<uint32_t>(iw);
   const uint32_t h = static_cast<uint32_t>(ih);
@@ -2795,10 +2939,9 @@ filament::Texture *FilamentSceneEngine::LoadTexture2DFromMemory(
   for (uint32_t y = 0; y < h; ++y)
   {
     std::memcpy(buf + static_cast<size_t>(y) * rowBytes,
-                rgba + static_cast<size_t>(h - 1u - y) * rowBytes,
+                rgba.data() + static_cast<size_t>(h - 1u - y) * rowBytes,
                 rowBytes);
   }
-  stbi_image_free(rgba);
 
   const auto fmt = _srgb ? filament::Texture::InternalFormat::SRGB8_A8
                          : filament::Texture::InternalFormat::RGBA8;
@@ -2948,14 +3091,24 @@ filament::MaterialInstance *FilamentSceneEngine::CreatePbrMaterialInstance(
   mi->setParameter("baseColor", filament::math::float4{
                                     _p.baseColor[0], _p.baseColor[1],
                                     _p.baseColor[2], alpha});
-  if (_p.doubleSided)
+  if (wantTransparent)
+  {
+    mi->setDoubleSided(_p.doubleSided);
+    mi->setTransparencyMode(
+        (_p.depthCheckEnabled && _p.doubleSided)
+            ? filament::MaterialInstance::TransparencyMode::TWO_PASSES_TWO_SIDES
+            : filament::MaterialInstance::TransparencyMode::DEFAULT);
+  }
+  else if (_p.doubleSided)
+  {
     mi->setDoubleSided(true);
+  }
   if (!_p.depthCheckEnabled)
   {
     mi->setDepthCulling(false);
     mi->setDepthWrite(false);
   }
-  else if (!_p.depthWriteEnabled)
+  else if (!_p.depthWriteEnabled || wantTransparent)
   {
     mi->setDepthWrite(false);
   }
@@ -3054,6 +3207,165 @@ filament::MaterialInstance *FilamentSceneEngine::GetFlatMaterialInstance(
 // ===========================================================================
 // Shared GPU Meshes & Unit Primitives
 // ===========================================================================
+
+void FilamentSceneEngine::DestroySubMeshGpu(SharedSubMeshGpu &_gpu)
+{
+  if (!this->engine_)
+    return;
+  if (_gpu.vb) { this->engine_->destroy(_gpu.vb); _gpu.vb = nullptr; }
+  if (_gpu.ib) { this->engine_->destroy(_gpu.ib); _gpu.ib = nullptr; }
+  if (_gpu.wireVb) { this->engine_->destroy(_gpu.wireVb); _gpu.wireVb = nullptr; }
+  if (_gpu.wireIb) { this->engine_->destroy(_gpu.wireIb); _gpu.wireIb = nullptr; }
+  _gpu.indexCount = 0u;
+  _gpu.wireIndexCount = 0u;
+}
+
+uint8_t FilamentSceneEngine::RenderOrderToPriority(
+    float _renderOrder, bool _isXray) noexcept
+{
+  if (_isXray)
+    return 7u;
+  if (!std::isfinite(_renderOrder) || std::abs(_renderOrder) < 1e-4f)
+    return 4u;
+  const int p =
+      4 + static_cast<int>(std::lround(std::clamp(_renderOrder, -4.0f, 3.0f)));
+  return static_cast<uint8_t>(std::clamp(p, 0, 7));
+}
+
+bool FilamentSceneEngine::BuildWireBuffersFromBlas(
+    const std::vector<std::shared_ptr<const MeshBlas>> &_blasList,
+    SharedSubMeshGpu &_outGpu)
+{
+  if (!this->engine_ || _blasList.empty())
+    return false;
+  if (_outGpu.wireVb && _outGpu.wireIb && _outGpu.wireIndexCount > 0u)
+    return true;
+
+  struct QuantizedPos
+  {
+    int32_t x = 0;
+    int32_t y = 0;
+    int32_t z = 0;
+    bool operator==(const QuantizedPos &_o) const noexcept
+    {
+      return x == _o.x && y == _o.y && z == _o.z;
+    }
+  };
+  struct QuantizedPosHash
+  {
+    size_t operator()(const QuantizedPos &_p) const noexcept
+    {
+      uint64_t h = static_cast<uint32_t>(_p.x) * 73856093u;
+      h ^= static_cast<uint32_t>(_p.y) * 19349663u;
+      h ^= static_cast<uint32_t>(_p.z) * 83492791u;
+      return static_cast<size_t>(h);
+    }
+  };
+
+  size_t totalTris = 0u;
+  for (const auto &b : _blasList)
+  {
+    if (b)
+      totalTris += b->TriangleCount();
+  }
+  if (totalTris == 0u)
+    return false;
+
+  constexpr size_t kMaxWireEdges = 120000u;
+  std::unordered_map<QuantizedPos, uint32_t, QuantizedPosHash> vertMap;
+  vertMap.reserve(std::min<size_t>(totalTris * 2u, kMaxWireEdges));
+  std::vector<filament::math::float3> verts;
+  verts.reserve(std::min<size_t>(totalTris * 2u, kMaxWireEdges));
+  std::unordered_set<uint64_t> edgeSet;
+  edgeSet.reserve(std::min<size_t>(totalTris * 2u, kMaxWireEdges));
+  std::vector<uint32_t> edges;
+  edges.reserve(std::min<size_t>(totalTris * 4u, kMaxWireEdges * 2u));
+
+  auto internVert = [&](const BvhVec3 &_v) -> uint32_t {
+    const QuantizedPos qp{
+        static_cast<int32_t>(std::lround(_v.x * 1e4f)),
+        static_cast<int32_t>(std::lround(_v.y * 1e4f)),
+        static_cast<int32_t>(std::lround(_v.z * 1e4f))};
+    auto [it, inserted] =
+        vertMap.emplace(qp, static_cast<uint32_t>(verts.size()));
+    if (inserted)
+      verts.push_back({_v.x, _v.y, _v.z});
+    return it->second;
+  };
+
+  auto addEdge = [&](uint32_t _a, uint32_t _b) {
+    if (_a == _b || edgeSet.size() >= kMaxWireEdges)
+      return;
+    const uint32_t lo = std::min(_a, _b);
+    const uint32_t hi = std::max(_a, _b);
+    const uint64_t k = (static_cast<uint64_t>(lo) << 32) | hi;
+    if (edgeSet.insert(k).second)
+    {
+      edges.push_back(lo);
+      edges.push_back(hi);
+    }
+  };
+
+  for (const auto &b : _blasList)
+  {
+    if (!b)
+      continue;
+    for (const auto &tri : b->Triangles())
+    {
+      if (edgeSet.size() >= kMaxWireEdges)
+        break;
+      const uint32_t i0 = internVert(tri.v0);
+      const uint32_t i1 = internVert(tri.v0 + tri.e1);
+      const uint32_t i2 = internVert(tri.v0 + tri.e2);
+      addEdge(i0, i1);
+      addEdge(i1, i2);
+      addEdge(i2, i0);
+    }
+    if (edgeSet.size() >= kMaxWireEdges)
+      break;
+  }
+
+  if (verts.empty() || edges.empty())
+    return false;
+
+  using namespace filament::math;
+  using AT = filament::VertexBuffer::AttributeType;
+  using VA = filament::VertexAttribute;
+  const uint32_t nv = static_cast<uint32_t>(verts.size());
+  const uint32_t ni = static_cast<uint32_t>(edges.size());
+  auto *wpos = new float3[nv];
+  std::memcpy(wpos, verts.data(), sizeof(float3) * nv);
+  auto *wcol = new float4[nv];
+  for (uint32_t i = 0u; i < nv; ++i)
+    wcol[i] = {1.0f, 1.0f, 1.0f, 1.0f};
+  auto *widx = new uint32_t[ni];
+  std::memcpy(widx, edges.data(), sizeof(uint32_t) * ni);
+
+  _outGpu.wireVb = filament::VertexBuffer::Builder()
+                       .vertexCount(nv)
+                       .bufferCount(2)
+                       .attribute(VA::POSITION, 0, AT::FLOAT3)
+                       .attribute(VA::COLOR, 1, AT::FLOAT4)
+                       .build(*this->engine_);
+  _outGpu.wireVb->setBufferAt(
+      *this->engine_, 0,
+      filament::VertexBuffer::BufferDescriptor(
+          wpos, sizeof(float3) * nv, &FreeArrayBuffer<float3>));
+  _outGpu.wireVb->setBufferAt(
+      *this->engine_, 1,
+      filament::VertexBuffer::BufferDescriptor(
+          wcol, sizeof(float4) * nv, &FreeArrayBuffer<float4>));
+  _outGpu.wireIb = filament::IndexBuffer::Builder()
+                       .indexCount(ni)
+                       .bufferType(filament::IndexBuffer::IndexType::UINT)
+                       .build(*this->engine_);
+  _outGpu.wireIb->setBuffer(
+      *this->engine_,
+      filament::IndexBuffer::BufferDescriptor(
+          widx, sizeof(uint32_t) * ni, &FreeArrayBuffer<uint32_t>));
+  _outGpu.wireIndexCount = ni;
+  return true;
+}
 
 std::shared_ptr<SharedSubMeshGpu> FilamentSceneEngine::BuildSharedGpuMesh(
     const CpuMeshData &_cpu, bool _buildWire)
@@ -3256,8 +3568,11 @@ std::unique_ptr<FilamentVisualHandle> FilamentSceneEngine::CreateVisual()
   if (!this->engine_)
     return nullptr;
   auto vis = std::make_unique<FilamentVisualHandle>();
+  auto &tm = this->engine_->getTransformManager();
   vis->rootEntity = ::utils::EntityManager::get().create();
-  this->engine_->getTransformManager().create(vis->rootEntity);
+  tm.create(vis->rootEntity);
+  vis->geomEntity = ::utils::EntityManager::get().create();
+  tm.create(vis->geomEntity, tm.getInstance(vis->rootEntity));
   return vis;
 }
 
@@ -3284,8 +3599,11 @@ void FilamentSceneEngine::DestroyVisual(std::unique_ptr<FilamentVisualHandle> &_
     return;
   }
 
-  if (!_vis->depthCheckEnabled && _vis->visible && _vis->inScene)
+  if (_vis->xrayCounted)
+  {
+    _vis->xrayCounted = false;
     this->UpdateXrayChannelCount(-1);
+  }
 
   auto &tm = this->engine_->getTransformManager();
   auto &rm = this->engine_->getRenderableManager();
@@ -3310,6 +3628,11 @@ void FilamentSceneEngine::DestroyVisual(std::unique_ptr<FilamentVisualHandle> &_
         {
           rm.setMaterialInstanceAt(
               rm.getInstance(slot.entity), slot.primitiveIndex, slot.originalMat);
+          slot.originalMat->setDepthCulling(true);
+          const auto bm = slot.originalMat->getMaterial()->getBlendingMode();
+          slot.originalMat->setDepthWrite(
+              bm == filament::BlendingMode::OPAQUE ||
+              bm == filament::BlendingMode::MASKED);
         }
         else if (slot.overrideMat)
         {
@@ -3359,19 +3682,31 @@ void FilamentSceneEngine::DestroyVisual(std::unique_ptr<FilamentVisualHandle> &_
         tm.destroy(e);
       ::utils::EntityManager::get().destroy(e);
     }
+    std::vector<filament::MaterialInstance *> toDestroy;
     for (auto &slot : _vis->primSlots)
     {
-      if (slot.ownsOriginalMat && slot.originalMat)
-        this->engine_->destroy(slot.originalMat);
-      if (slot.ownsOverrideMat && slot.overrideMat)
-        this->engine_->destroy(slot.overrideMat);
+      if (slot.ownsOriginalMat && slot.originalMat &&
+          std::find(toDestroy.begin(), toDestroy.end(), slot.originalMat) ==
+              toDestroy.end())
+      {
+        toDestroy.push_back(slot.originalMat);
+      }
+      if (slot.ownsOverrideMat && slot.overrideMat &&
+          std::find(toDestroy.begin(), toDestroy.end(), slot.overrideMat) ==
+              toDestroy.end())
+      {
+        toDestroy.push_back(slot.overrideMat);
+      }
     }
+    for (auto *mi : toDestroy)
+      this->engine_->destroy(mi);
   }
 
   if (!_vis->wireEntity.isNull())
   {
-    if (this->scene_)
+    if (_vis->wireInScene && this->scene_)
       this->scene_->remove(_vis->wireEntity);
+    _vis->wireInScene = false;
     if (rm.hasComponent(_vis->wireEntity))
       rm.destroy(_vis->wireEntity);
     if (tm.hasComponent(_vis->wireEntity))
@@ -3384,7 +3719,19 @@ void FilamentSceneEngine::DestroyVisual(std::unique_ptr<FilamentVisualHandle> &_
     this->engine_->destroy(_vis->wireMat);
     _vis->wireMat = nullptr;
   }
+  if (_vis->ownedWireGpu)
+  {
+    this->DestroySubMeshGpu(*_vis->ownedWireGpu);
+    _vis->ownedWireGpu.reset();
+  }
 
+  if (!_vis->geomEntity.isNull())
+  {
+    if (tm.hasComponent(_vis->geomEntity))
+      tm.destroy(_vis->geomEntity);
+    ::utils::EntityManager::get().destroy(_vis->geomEntity);
+    _vis->geomEntity = ::utils::Entity();
+  }
   if (!_vis->rootEntity.isNull())
   {
     if (tm.hasComponent(_vis->rootEntity))
@@ -3431,13 +3778,14 @@ void FilamentSceneEngine::AttachPrimitive(
 
   const ::utils::Entity ent = ::utils::EntityManager::get().create();
   auto &tm = this->engine_->getTransformManager();
-  tm.create(ent, tm.getInstance(_vis.rootEntity));
+  tm.create(ent, tm.getInstance(_vis.geomEntity));
 
   const uint8_t layer = this->AllocVisualLayer(_vis.visibilityFlags);
   const filament::Box fbox = filament::Box().set(
       {gpu->localAabb.bmin.x, gpu->localAabb.bmin.y, gpu->localAabb.bmin.z},
       {gpu->localAabb.bmax.x, gpu->localAabb.bmax.y, gpu->localAabb.bmax.z});
 
+  const bool guiOnly = IsGuiOnlyVisibilityFlags(_vis.visibilityFlags);
   filament::RenderableManager::Builder(1)
       .boundingBox(fbox)
       .geometry(0, filament::RenderableManager::PrimitiveType::TRIANGLES,
@@ -3445,12 +3793,12 @@ void FilamentSceneEngine::AttachPrimitive(
       .material(0, mi)
       .culling(true)
       .receiveShadows(useMat.receiveShadows)
-      .castShadows(_vis.castShadows && useMat.castShadows)
+      .castShadows(!guiOnly && _vis.castShadows && useMat.castShadows)
       .layerMask(0xff, layer)
       .build(*this->engine_, ent);
 
   _vis.renderableEntities.push_back(ent);
-  _vis.primSlots.push_back({ent, 0, mi, nullptr, mi, true, false});
+  _vis.primSlots.push_back({ent, 0, mi, nullptr, mi, true, false, useMat, true, -1});
   _vis.subMeshRefs.push_back(gpu);
   _vis.unscaledLocalAabb.Expand(gpu->localAabb);
   if (gpu->blas)
@@ -3514,13 +3862,14 @@ void FilamentSceneEngine::AttachInlineMesh(
 
   const ::utils::Entity ent = ::utils::EntityManager::get().create();
   auto &tm = this->engine_->getTransformManager();
-  tm.create(ent, tm.getInstance(_vis.rootEntity));
+  tm.create(ent, tm.getInstance(_vis.geomEntity));
 
   const uint8_t layer = this->AllocVisualLayer(_vis.visibilityFlags);
   const filament::Box fbox = filament::Box().set(
       {gpu->localAabb.bmin.x, gpu->localAabb.bmin.y, gpu->localAabb.bmin.z},
       {gpu->localAabb.bmax.x, gpu->localAabb.bmax.y, gpu->localAabb.bmax.z});
 
+  const bool guiOnly = IsGuiOnlyVisibilityFlags(_vis.visibilityFlags);
   filament::RenderableManager::Builder(1)
       .boundingBox(fbox)
       .geometry(0, filament::RenderableManager::PrimitiveType::TRIANGLES,
@@ -3528,12 +3877,12 @@ void FilamentSceneEngine::AttachInlineMesh(
       .material(0, mi)
       .culling(true)
       .receiveShadows(useMat.receiveShadows)
-      .castShadows(_vis.castShadows && useMat.castShadows)
+      .castShadows(!guiOnly && _vis.castShadows && useMat.castShadows)
       .layerMask(0xff, layer)
       .build(*this->engine_, ent);
 
   _vis.renderableEntities.push_back(ent);
-  _vis.primSlots.push_back({ent, 0, mi, nullptr, mi, true, false});
+  _vis.primSlots.push_back({ent, 0, mi, nullptr, mi, true, false, useMat, true, -1});
   _vis.subMeshRefs.push_back(gpu);
   _vis.unscaledLocalAabb.Expand(gpu->localAabb);
   if (gpu->blas)
@@ -3625,10 +3974,17 @@ bool FilamentSceneEngine::AttachGltfFromBytes(
     }
 
     bool loadedOk = false;
+    std::vector<GltfMatTexHashes> matTexHashes;
+    std::vector<filament::Texture *> matBaseColorTex;
+    std::vector<filament::Texture *> matMrTex;
+    std::vector<filament::Texture *> matNormalTex;
     if (extOk)
     {
+      this->gltfCapturedSrgbTex_.clear();
+      this->gltfCapturedLinearTex_.clear();
       CollectGltfNormalOnlyBlobKeys(
-          _bytes, _len, loadedExt, this->gltfNormalBlobKeys_);
+          _bytes, _len, loadedExt, this->gltfNormalBlobKeys_,
+          &matTexHashes);
       filament::gltfio::ResourceConfiguration rcfg{};
       rcfg.engine = this->engine_;
 #if defined(__clang__) || defined(__GNUC__)
@@ -3669,6 +4025,42 @@ bool FilamentSceneEngine::AttachGltfFromBytes(
       loadedOk = this->gltfResourceLoader_->loadResources(asset);
 #endif
       this->gltfNormalBlobKeys_.clear();
+      if (loadedOk && !matTexHashes.empty())
+      {
+        const size_t nM = matTexHashes.size();
+        matBaseColorTex.resize(nM, nullptr);
+        matMrTex.resize(nM, nullptr);
+        matNormalTex.resize(nM, nullptr);
+        for (size_t i = 0; i < nM; ++i)
+        {
+          if (matTexHashes[i].baseColor != 0u)
+          {
+            if (auto tit = this->gltfCapturedSrgbTex_.find(matTexHashes[i].baseColor);
+                tit != this->gltfCapturedSrgbTex_.end())
+            {
+              matBaseColorTex[i] = tit->second;
+            }
+          }
+          if (matTexHashes[i].metallicRoughness != 0u)
+          {
+            if (auto tit = this->gltfCapturedLinearTex_.find(matTexHashes[i].metallicRoughness);
+                tit != this->gltfCapturedLinearTex_.end())
+            {
+              matMrTex[i] = tit->second;
+            }
+          }
+          if (matTexHashes[i].normal != 0u)
+          {
+            if (auto tit = this->gltfCapturedLinearTex_.find(matTexHashes[i].normal);
+                tit != this->gltfCapturedLinearTex_.end())
+            {
+              matNormalTex[i] = tit->second;
+            }
+          }
+        }
+      }
+      this->gltfCapturedSrgbTex_.clear();
+      this->gltfCapturedLinearTex_.clear();
     }
     if (addedExternal)
     {
@@ -3683,6 +4075,9 @@ bool FilamentSceneEngine::AttachGltfFromBytes(
 
     CachedGltfAsset entry;
     entry.asset = asset;
+    entry.matBaseColorTex = std::move(matBaseColorTex);
+    entry.matMrTex = std::move(matMrTex);
+    entry.matNormalTex = std::move(matNormalTex);
     const filament::Aabb ab = asset->getBoundingBox();
     if (!ab.isEmpty())
     {
@@ -3726,14 +4121,21 @@ bool FilamentSceneEngine::AttachGltfFromBytes(
     return false;
 
   // Fix Filament upstream gltfio bug: emissiveStrength gets squared when
-  // KHR_materials_emissive_strength is present.
+  // KHR_materials_emissive_strength is present, and build mat->index map
+  // so texture-preserving transparency overrides can bind each material's
+  // captured baseColorMap texture directly.
+  std::unordered_map<filament::MaterialInstance *, int> matPtrToIdx;
   {
     filament::MaterialInstance *const *mats = inst->getMaterialInstances();
     const size_t mc = inst->getMaterialInstanceCount();
     for (size_t i = 0; i < mc; ++i)
     {
-      if (mats[i] && mats[i]->getMaterial()->hasParameter("emissiveStrength"))
-        mats[i]->setParameter("emissiveStrength", 1.0f);
+      if (mats[i])
+      {
+        matPtrToIdx.emplace(mats[i], static_cast<int>(i));
+        if (mats[i]->getMaterial()->hasParameter("emissiveStrength"))
+          mats[i]->setParameter("emissiveStrength", 1.0f);
+      }
     }
   }
 
@@ -3741,10 +4143,11 @@ bool FilamentSceneEngine::AttachGltfFromBytes(
   auto &rm = this->engine_->getRenderableManager();
 
   const ::utils::Entity instRoot = inst->getRoot();
-  if (tm.hasComponent(instRoot) && tm.hasComponent(_vis.rootEntity))
-    tm.setParent(tm.getInstance(instRoot), tm.getInstance(_vis.rootEntity));
+  if (tm.hasComponent(instRoot) && tm.hasComponent(_vis.geomEntity))
+    tm.setParent(tm.getInstance(instRoot), tm.getInstance(_vis.geomEntity));
 
   const uint8_t layer = this->AllocVisualLayer(_vis.visibilityFlags);
+  const bool guiOnly = IsGuiOnlyVisibilityFlags(_vis.visibilityFlags);
   const ::utils::Entity *ents = inst->getEntities();
   const size_t ecount = inst->getEntityCount();
 
@@ -3758,7 +4161,7 @@ bool FilamentSceneEngine::AttachGltfFromBytes(
     if (!rm.hasComponent(e))
       continue;
     const auto ri = rm.getInstance(e);
-    rm.setCastShadows(ri, _vis.castShadows);
+    rm.setCastShadows(ri, !guiOnly && _vis.castShadows);
     rm.setReceiveShadows(ri, true);
     rm.setLayerMask(ri, 0xff, layer);
     _vis.renderableEntities.push_back(e);
@@ -3773,9 +4176,24 @@ bool FilamentSceneEngine::AttachGltfFromBytes(
         rm.setMaterialInstanceAt(ri, p, customOverride);
         bound = customOverride;
       }
-      _vis.primSlots.push_back(
-          {e, p, orig, customOverride, bound, false,
-           (customOverride && _vis.primSlots.empty())});
+      int gltfMatIdx = -1;
+      if (auto mit = matPtrToIdx.find(orig); mit != matPtrToIdx.end())
+        gltfMatIdx = mit->second;
+      VisualPrimitiveSlot slot;
+      slot.entity = e;
+      slot.primitiveIndex = p;
+      slot.originalMat = orig;
+      slot.overrideMat = customOverride;
+      slot.currentMat = bound;
+      slot.ownsOriginalMat = false;
+      slot.ownsOverrideMat = (customOverride && _vis.primSlots.empty());
+      if (_matOverride)
+      {
+        slot.baseParams = *_matOverride;
+        slot.hasBaseParams = true;
+      }
+      slot.gltfMatIndex = gltfMatIdx;
+      _vis.primSlots.push_back(std::move(slot));
     }
   }
   if (customOverride && _vis.primSlots.empty())
@@ -3963,13 +4381,14 @@ bool FilamentSceneEngine::AttachStlFromMemory(
 
   const ::utils::Entity ent = ::utils::EntityManager::get().create();
   auto &tm = this->engine_->getTransformManager();
-  tm.create(ent, tm.getInstance(_vis.rootEntity));
+  tm.create(ent, tm.getInstance(_vis.geomEntity));
 
   const uint8_t layer = this->AllocVisualLayer(_vis.visibilityFlags);
   const filament::Box fbox = filament::Box().set(
       {gpu->localAabb.bmin.x, gpu->localAabb.bmin.y, gpu->localAabb.bmin.z},
       {gpu->localAabb.bmax.x, gpu->localAabb.bmax.y, gpu->localAabb.bmax.z});
 
+  const bool guiOnly = IsGuiOnlyVisibilityFlags(_vis.visibilityFlags);
   filament::RenderableManager::Builder(1)
       .boundingBox(fbox)
       .geometry(0, filament::RenderableManager::PrimitiveType::TRIANGLES,
@@ -3977,12 +4396,12 @@ bool FilamentSceneEngine::AttachStlFromMemory(
       .material(0, mi)
       .culling(true)
       .receiveShadows(useMat.receiveShadows)
-      .castShadows(_vis.castShadows && useMat.castShadows)
+      .castShadows(!guiOnly && _vis.castShadows && useMat.castShadows)
       .layerMask(0xff, layer)
       .build(*this->engine_, ent);
 
   _vis.renderableEntities.push_back(ent);
-  _vis.primSlots.push_back({ent, 0, mi, nullptr, mi, true, false});
+  _vis.primSlots.push_back({ent, 0, mi, nullptr, mi, true, false, useMat, true, -1});
   _vis.subMeshRefs.push_back(gpu);
   _vis.unscaledLocalAabb.Expand(gpu->localAabb);
   if (gpu->blas)
@@ -4172,6 +4591,7 @@ bool FilamentSceneEngine::AttachMeshFromFile(
 
   auto &tm = this->engine_->getTransformManager();
   const uint8_t layer = this->AllocVisualLayer(_vis.visibilityFlags);
+  const bool guiOnly = IsGuiOnlyVisibilityFlags(_vis.visibilityFlags);
 
   for (size_t i = 0; i < subGpus.size(); ++i)
   {
@@ -4183,7 +4603,7 @@ bool FilamentSceneEngine::AttachMeshFromFile(
       continue;
 
     const ::utils::Entity ent = ::utils::EntityManager::get().create();
-    tm.create(ent, tm.getInstance(_vis.rootEntity));
+    tm.create(ent, tm.getInstance(_vis.geomEntity));
 
     const filament::Box fbox = filament::Box().set(
         {gpu->localAabb.bmin.x, gpu->localAabb.bmin.y, gpu->localAabb.bmin.z},
@@ -4196,12 +4616,12 @@ bool FilamentSceneEngine::AttachMeshFromFile(
         .material(0, mi)
         .culling(true)
         .receiveShadows(mp.receiveShadows)
-        .castShadows(_vis.castShadows && mp.castShadows)
+        .castShadows(!guiOnly && _vis.castShadows && mp.castShadows)
         .layerMask(0xff, layer)
         .build(*this->engine_, ent);
 
     _vis.renderableEntities.push_back(ent);
-    _vis.primSlots.push_back({ent, 0, mi, nullptr, mi, true, false});
+    _vis.primSlots.push_back({ent, 0, mi, nullptr, mi, true, false, mp, true, -1});
     _vis.subMeshRefs.push_back(gpu);
     _vis.unscaledLocalAabb.Expand(gpu->localAabb);
     if (gpu->blas)
@@ -4235,60 +4655,490 @@ void FilamentSceneEngine::SetVisualTransform(
   tm.setTransform(inst, ToFilamentMat4(_localPose, _localScale));
 }
 
+void FilamentSceneEngine::SetVisualGeomScale(
+    FilamentVisualHandle &_vis,
+    const gz::math::Vector3d &_geomScale)
+{
+  _vis.geomScale = _geomScale;
+  if (!this->engine_ || _vis.geomEntity.isNull())
+    return;
+  auto &tm = this->engine_->getTransformManager();
+  if (tm.hasComponent(_vis.geomEntity))
+  {
+    tm.setTransform(tm.getInstance(_vis.geomEntity),
+                    ToFilamentMat4(gz::math::Pose3d::Zero, _geomScale));
+  }
+}
+
 void FilamentSceneEngine::SetVisualMaterialOverride(
     FilamentVisualHandle &_vis, const MaterialParamsCache &_mat)
 {
-  if (!this->engine_)
-    return;
-  auto &rm = this->engine_->getRenderableManager();
-  filament::MaterialInstance *mi = this->CreatePbrMaterialInstance(
-      _mat, _vis.transparency > 0.001f,
-      (_vis.transparency > 0.001f) ? _vis.transparency : -1.0f);
-  if (!mi)
+  this->SetVisualTransparencyAndDepth(
+      _vis, _vis.transparency, _vis.depthCheckEnabled, &_mat);
+}
+
+void FilamentSceneEngine::SetVisualTransparencyAndDepth(
+    FilamentVisualHandle &_vis,
+    float _transparency,
+    bool _depthCheck,
+    const MaterialParamsCache *_explicitMat)
+{
+  if (!this->engine_ || _vis.primSlots.empty())
     return;
 
-  std::vector<filament::MaterialInstance *> toDestroy;
-  for (size_t i = 0; i < _vis.primSlots.size(); ++i)
+  const float transp = std::clamp(_transparency, 0.0f, 1.0f);
+  auto &rm = this->engine_->getRenderableManager();
+
+  std::vector<filament::MaterialInstance *> oldToDestroy;
+  auto queueDestroy = [&](filament::MaterialInstance *_mi) {
+    if (_mi && std::find(oldToDestroy.begin(), oldToDestroy.end(), _mi) ==
+                   oldToDestroy.end())
+    {
+      oldToDestroy.push_back(_mi);
+    }
+  };
+
+  // Branch 1: Explicit SDF/user material override bound on visual
+  if (_explicitMat != nullptr)
   {
-    auto &slot = _vis.primSlots[i];
+    MaterialParamsCache eff = *_explicitMat;
+    const float effTransp =
+        std::max(std::clamp(eff.transparency, 0.0f, 1.0f), transp);
+    const bool wantTransp =
+        (effTransp > 0.001f) || (eff.baseColor[3] < 0.995f) ||
+        (eff.alphaMode == proto::AlphaMode::Blend && eff.baseColor[3] < 0.999f);
+    eff.transparency = effTransp;
+    eff.depthCheckEnabled = eff.depthCheckEnabled && _depthCheck;
+    eff.depthWriteEnabled =
+        eff.depthCheckEnabled && eff.depthWriteEnabled && !wantTransp;
+
+    filament::MaterialInstance *mi = this->CreatePbrMaterialInstance(
+        eff, wantTransp, wantTransp ? effTransp : -1.0f);
+    if (!mi)
+      return;
+
+    // Pass 1: Bind new material on all slots before destroying old overrides
+    for (size_t i = 0; i < _vis.primSlots.size(); ++i)
+    {
+      auto &slot = _vis.primSlots[i];
+      if (slot.ownsOverrideMat && slot.overrideMat)
+        queueDestroy(slot.overrideMat);
+      slot.overrideMat = mi;
+      slot.ownsOverrideMat = (i == 0);
+      slot.currentMat = mi;
+      slot.baseParams = *_explicitMat;
+      slot.hasBaseParams = true;
+      if (rm.hasComponent(slot.entity))
+        rm.setMaterialInstanceAt(rm.getInstance(slot.entity), slot.primitiveIndex, mi);
+    }
+    // Pass 2: Destroy old overrides safely
+    for (auto *oldMi : oldToDestroy)
+      this->engine_->destroy(oldMi);
+    return;
+  }
+
+  // Branch 2: Native glTF visual without custom SDF material override
+  if (_vis.gltfInstance != nullptr)
+  {
+    if (transp <= 0.001f)
+    {
+      // Restore original gltfio materials (keeping all textures/normal/PBR)
+      for (auto &slot : _vis.primSlots)
+      {
+        if (slot.ownsOverrideMat && slot.overrideMat)
+          queueDestroy(slot.overrideMat);
+        slot.overrideMat = nullptr;
+        slot.ownsOverrideMat = false;
+        slot.currentMat = slot.originalMat;
+        if (slot.originalMat)
+        {
+          slot.originalMat->setDepthCulling(_depthCheck);
+          const auto bm = slot.originalMat->getMaterial()->getBlendingMode();
+          slot.originalMat->setDepthWrite(
+              _depthCheck && (bm == filament::BlendingMode::OPAQUE ||
+                              bm == filament::BlendingMode::MASKED));
+          if (rm.hasComponent(slot.entity))
+          {
+            rm.setMaterialInstanceAt(
+                rm.getInstance(slot.entity), slot.primitiveIndex, slot.originalMat);
+          }
+        }
+      }
+      for (auto *oldMi : oldToDestroy)
+        this->engine_->destroy(oldMi);
+      return;
+    }
+
+    // Transparent glTF override via native gltfio lit_fade/unlit_fade ubershader
+    // (flipUV=false matches gltfio textures 1:1 and fades both diffuse & specular!)
+    const CachedGltfAsset *cached = nullptr;
+    if (auto cit = this->gltfCache_.find(_vis.gltfCacheKey);
+        cit != this->gltfCache_.end())
+    {
+      cached = &cit->second;
+    }
+
+    std::unordered_map<filament::MaterialInstance *, filament::MaterialInstance *>
+        origToBlend;
+    std::unordered_set<filament::MaterialInstance *> ownershipClaimed;
+
+    for (auto &slot : _vis.primSlots)
+    {
+      filament::MaterialInstance *blendMi = nullptr;
+      if (auto oit = origToBlend.find(slot.originalMat); oit != origToBlend.end())
+      {
+        blendMi = oit->second;
+      }
+      else
+      {
+        const filament::Material *origMat =
+            slot.originalMat ? slot.originalMat->getMaterial() : nullptr;
+        const bool isUnlit =
+            origMat && (origMat->getShading() == filament::Shading::UNLIT);
+        const bool isDoubleSided =
+            slot.originalMat ? slot.originalMat->isDoubleSided() : false;
+
+        int32_t bcIdx = -1;
+        if (origMat && origMat->hasParameter("baseColorIndex"))
+          bcIdx = slot.originalMat->getParameter<int32_t>("baseColorIndex");
+        int32_t mrIdx = -1;
+        if (origMat && origMat->hasParameter("metallicRoughnessIndex"))
+          mrIdx = slot.originalMat->getParameter<int32_t>("metallicRoughnessIndex");
+        int32_t normIdx = -1;
+        if (origMat && origMat->hasParameter("normalIndex"))
+          normIdx = slot.originalMat->getParameter<int32_t>("normalIndex");
+
+        filament::Texture *bcTex = nullptr;
+        filament::Texture *mrTex = nullptr;
+        filament::Texture *normTex = nullptr;
+        if (cached && slot.gltfMatIndex >= 0)
+        {
+          const size_t miIdx = static_cast<size_t>(slot.gltfMatIndex);
+          if (miIdx < cached->matBaseColorTex.size())
+            bcTex = cached->matBaseColorTex[miIdx];
+          if (miIdx < cached->matMrTex.size())
+            mrTex = cached->matMrTex[miIdx];
+          if (miIdx < cached->matNormalTex.size())
+            normTex = cached->matNormalTex[miIdx];
+        }
+
+        if (this->gltfMaterials_)
+        {
+          filament::gltfio::MaterialKey bk{};
+          bk.doubleSided = isDoubleSided;
+          bk.unlit = isUnlit;
+          bk.alphaMode = filament::gltfio::AlphaMode::BLEND;
+          bk.hasBaseColorTexture = (bcTex != nullptr && bcIdx >= 0);
+          bk.baseColorUV =
+              (bcIdx >= 0) ? static_cast<uint8_t>(std::min<int32_t>(bcIdx, 7)) : 0u;
+          bk.hasMetallicRoughnessTexture = (!isUnlit && mrTex != nullptr && mrIdx >= 0);
+          bk.metallicRoughnessUV =
+              (mrIdx >= 0) ? static_cast<uint8_t>(std::min<int32_t>(mrIdx, 7)) : 0u;
+          bk.hasNormalTexture = (!isUnlit && normTex != nullptr && normIdx >= 0);
+          bk.normalUV =
+              (normIdx >= 0) ? static_cast<uint8_t>(std::min<int32_t>(normIdx, 7)) : 0u;
+          bk.hasTextureTransforms =
+              (origMat && origMat->hasParameter("baseColorUvMatrix"));
+
+          filament::gltfio::UvMap uvmap{};
+          blendMi = this->gltfMaterials_->createMaterialInstance(
+              &bk, &uvmap, "rf_gltf_blend");
+          if (blendMi)
+          {
+            const filament::Material *bm = blendMi->getMaterial();
+            filament::math::float4 bc{1.0f, 1.0f, 1.0f, 1.0f};
+            if (origMat && origMat->hasParameter("baseColorFactor"))
+              bc = slot.originalMat->getParameter<filament::math::float4>("baseColorFactor");
+            bc.w = std::clamp(bc.w * (1.0f - transp), 0.0f, 1.0f);
+            if (bm->hasParameter("baseColorFactor"))
+              blendMi->setParameter("baseColorFactor", bc);
+
+            if (!isUnlit)
+            {
+              // If the original material used a metallicRoughnessMap we could not
+              // capture (e.g. KTX2), avoid copying the glTF default metallicFactor=1.0
+              // which would turn painted dielectrics into dark chrome.
+              const bool hadUnboundMr = (mrIdx >= 0 && mrTex == nullptr);
+              if (bm->hasParameter("roughnessFactor"))
+              {
+                float rf = 0.55f;
+                if (!hadUnboundMr && origMat && origMat->hasParameter("roughnessFactor"))
+                  rf = slot.originalMat->getParameter<float>("roughnessFactor");
+                blendMi->setParameter("roughnessFactor", rf);
+              }
+              if (bm->hasParameter("metallicFactor"))
+              {
+                float mf = 0.0f;
+                if (!hadUnboundMr && origMat && origMat->hasParameter("metallicFactor"))
+                  mf = slot.originalMat->getParameter<float>("metallicFactor");
+                blendMi->setParameter("metallicFactor", mf);
+              }
+              if (mrTex != nullptr && mrIdx >= 0 &&
+                  bm->hasParameter("metallicRoughnessMap") &&
+                  bm->isSampler("metallicRoughnessMap"))
+              {
+                blendMi->setParameter(
+                    "metallicRoughnessMap", mrTex, DefaultColorSampler(true));
+                if (bm->hasParameter("metallicRoughnessIndex"))
+                  blendMi->setParameter("metallicRoughnessIndex", mrIdx);
+              }
+              else if (bm->hasParameter("metallicRoughnessIndex"))
+              {
+                blendMi->setParameter("metallicRoughnessIndex", -1);
+              }
+              if (normTex != nullptr && normIdx >= 0 &&
+                  bm->hasParameter("normalMap") && bm->isSampler("normalMap"))
+              {
+                blendMi->setParameter("normalMap", normTex, DefaultColorSampler(true));
+                if (bm->hasParameter("normalIndex"))
+                  blendMi->setParameter("normalIndex", normIdx);
+                if (origMat && origMat->hasParameter("normalScale") &&
+                    bm->hasParameter("normalScale"))
+                {
+                  blendMi->setParameter(
+                      "normalScale", slot.originalMat->getParameter<float>("normalScale"));
+                }
+              }
+              else if (bm->hasParameter("normalIndex"))
+              {
+                blendMi->setParameter("normalIndex", -1);
+              }
+              if (origMat && origMat->hasParameter("emissiveFactor") &&
+                  bm->hasParameter("emissiveFactor"))
+              {
+                blendMi->setParameter(
+                    "emissiveFactor",
+                    slot.originalMat->getParameter<filament::math::float3>(
+                        "emissiveFactor"));
+              }
+              if (bm->hasParameter("emissiveStrength"))
+                blendMi->setParameter("emissiveStrength", 1.0f);
+            }
+
+            if (bcTex != nullptr && bcIdx >= 0 &&
+                bm->hasParameter("baseColorMap") && bm->isSampler("baseColorMap"))
+            {
+              blendMi->setParameter("baseColorMap", bcTex, DefaultColorSampler(true));
+              if (bm->hasParameter("baseColorIndex"))
+                blendMi->setParameter("baseColorIndex", bcIdx);
+            }
+            else if (bm->hasParameter("baseColorIndex"))
+            {
+              blendMi->setParameter("baseColorIndex", -1);
+            }
+
+            if (origMat && origMat->hasParameter("baseColorUvMatrix") &&
+                bm->hasParameter("baseColorUvMatrix"))
+            {
+              blendMi->setParameter(
+                  "baseColorUvMatrix",
+                  slot.originalMat->getParameter<filament::math::mat3f>(
+                      "baseColorUvMatrix"));
+            }
+
+            blendMi->setDoubleSided(isDoubleSided);
+            blendMi->setCullingMode(
+                isDoubleSided ? filament::MaterialInstance::CullingMode::NONE
+                              : filament::MaterialInstance::CullingMode::BACK);
+            blendMi->setTransparencyMode(
+                filament::MaterialInstance::TransparencyMode::DEFAULT);
+            blendMi->setDepthCulling(_depthCheck);
+            blendMi->setDepthWrite(false);
+          }
+        }
+
+        if (!blendMi)
+        {
+          MaterialParamsCache fallback;
+          if (origMat && origMat->hasParameter("baseColorFactor"))
+          {
+            const auto bc =
+                slot.originalMat->getParameter<filament::math::float4>("baseColorFactor");
+            fallback.baseColor[0] = bc.x;
+            fallback.baseColor[1] = bc.y;
+            fallback.baseColor[2] = bc.z;
+            fallback.baseColor[3] = std::clamp(bc.w * (1.0f - transp), 0.0f, 1.0f);
+          }
+          fallback.lightingEnabled = !isUnlit;
+          fallback.doubleSided = isDoubleSided;
+          fallback.transparency = transp;
+          fallback.depthCheckEnabled = _depthCheck;
+          fallback.depthWriteEnabled = false;
+          blendMi = this->CreatePbrMaterialInstance(fallback, true, transp);
+        }
+
+        origToBlend.emplace(slot.originalMat, blendMi);
+      }
+
+      if (!blendMi)
+        continue;
+      if (slot.ownsOverrideMat && slot.overrideMat)
+        queueDestroy(slot.overrideMat);
+      slot.overrideMat = blendMi;
+      slot.ownsOverrideMat = ownershipClaimed.insert(blendMi).second;
+      slot.currentMat = blendMi;
+      if (rm.hasComponent(slot.entity))
+        rm.setMaterialInstanceAt(rm.getInstance(slot.entity), slot.primitiveIndex, blendMi);
+    }
+
+    for (auto *oldMi : oldToDestroy)
+      this->engine_->destroy(oldMi);
+    return;
+  }
+
+  // Branch 3: Non-glTF visual without explicit material override (primitives,
+  // inline meshes, STL, multi-submesh OBJ/DAE — preserve per-submesh materials!)
+  if (transp <= 0.001f && _depthCheck)
+  {
+    for (auto &slot : _vis.primSlots)
+    {
+      if (slot.ownsOverrideMat && slot.overrideMat)
+        queueDestroy(slot.overrideMat);
+      slot.overrideMat = nullptr;
+      slot.ownsOverrideMat = false;
+      slot.currentMat = slot.originalMat;
+      if (slot.originalMat && rm.hasComponent(slot.entity))
+      {
+        rm.setMaterialInstanceAt(
+            rm.getInstance(slot.entity), slot.primitiveIndex, slot.originalMat);
+      }
+    }
+    for (auto *oldMi : oldToDestroy)
+      this->engine_->destroy(oldMi);
+    return;
+  }
+
+  for (auto &slot : _vis.primSlots)
+  {
+    MaterialParamsCache eff =
+        slot.hasBaseParams ? slot.baseParams : MaterialParamsCache{};
+    const float effTransp =
+        std::max(std::clamp(eff.transparency, 0.0f, 1.0f), transp);
+    const bool wantTransp =
+        (effTransp > 0.001f) || (eff.baseColor[3] < 0.995f) ||
+        (eff.alphaMode == proto::AlphaMode::Blend && eff.baseColor[3] < 0.999f);
+    eff.transparency = effTransp;
+    eff.depthCheckEnabled = eff.depthCheckEnabled && _depthCheck;
+    eff.depthWriteEnabled =
+        eff.depthCheckEnabled && eff.depthWriteEnabled && !wantTransp;
+
+    filament::MaterialInstance *mi = this->CreatePbrMaterialInstance(
+        eff, wantTransp, wantTransp ? effTransp : -1.0f);
+    if (!mi)
+      continue;
     if (slot.ownsOverrideMat && slot.overrideMat)
-      toDestroy.push_back(slot.overrideMat);
+      queueDestroy(slot.overrideMat);
     slot.overrideMat = mi;
-    slot.ownsOverrideMat = (i == 0);
+    slot.ownsOverrideMat = true;
     slot.currentMat = mi;
     if (rm.hasComponent(slot.entity))
       rm.setMaterialInstanceAt(rm.getInstance(slot.entity), slot.primitiveIndex, mi);
   }
-  for (auto *oldMi : toDestroy)
+  for (auto *oldMi : oldToDestroy)
     this->engine_->destroy(oldMi);
-  if (_vis.primSlots.empty())
-    this->engine_->destroy(mi);
 }
 
 void FilamentSceneEngine::EnsureVisualWireframe(FilamentVisualHandle &_vis)
 {
-  if (!this->engine_ || !_vis.wireEntity.isNull())
+  if (!this->engine_)
     return;
 
-  auto *overlayMat = this->GetMaterial("rf_overlay");
+  const bool wantXray = !_vis.depthCheckEnabled;
+  const char *matName = wantXray ? "rf_overlay_xray" : "rf_overlay";
+
+  if (!_vis.wireEntity.isNull())
+  {
+    if (_vis.wireIsXray != wantXray)
+    {
+      if (auto *overlayMat = this->GetMaterial(matName))
+      {
+        filament::MaterialInstance *newMat = overlayMat->createInstance();
+        newMat->setParameter(
+            "tint", filament::math::float4{0.88f, 0.94f, 1.0f, 0.96f});
+        auto &rm = this->engine_->getRenderableManager();
+        if (rm.hasComponent(_vis.wireEntity))
+          rm.setMaterialInstanceAt(rm.getInstance(_vis.wireEntity), 0, newMat);
+        if (_vis.wireMat)
+          this->engine_->destroy(_vis.wireMat);
+        _vis.wireMat = newMat;
+        _vis.wireIsXray = wantXray;
+      }
+    }
+    return;
+  }
+
+  auto *overlayMat = this->GetMaterial(matName);
   if (!overlayMat)
     return;
   _vis.wireMat = overlayMat->createInstance();
-  _vis.wireMat->setParameter("tint", filament::math::float4{1.0f, 1.0f, 1.0f, 1.0f});
+  _vis.wireMat->setParameter(
+      "tint", filament::math::float4{0.88f, 0.94f, 1.0f, 0.96f});
+  _vis.wireIsXray = wantXray;
 
-  // Use submesh's prebuilt wire buffers if available, else build AABB 12-edge box
+  // Prefer true triangle-edge wireframe buffers (unit primitives, cached glTF,
+  // cached STL/OBJ/DAE submeshes, or inline meshes); only fall back to a
+  // 12-edge AABB box when no CPU triangle geometry exists.
   filament::VertexBuffer *vb = nullptr;
   filament::IndexBuffer *ib = nullptr;
   uint32_t idxCount = 0;
 
-  if (!_vis.subMeshRefs.empty() && _vis.subMeshRefs[0] &&
-      _vis.subMeshRefs[0]->wireVb && _vis.subMeshRefs[0]->wireIb)
+  if (_vis.subMeshRefs.size() == 1u && _vis.subMeshRefs[0] &&
+      _vis.subMeshRefs[0]->wireVb && _vis.subMeshRefs[0]->wireIb &&
+      _vis.subMeshRefs[0]->wireIndexCount > 0u)
   {
     vb = _vis.subMeshRefs[0]->wireVb;
     ib = _vis.subMeshRefs[0]->wireIb;
     idxCount = _vis.subMeshRefs[0]->wireIndexCount;
   }
-  else
+  else if (_vis.gltfInstance != nullptr)
+  {
+    auto cit = this->gltfCache_.find(_vis.gltfCacheKey);
+    if (cit != this->gltfCache_.end())
+    {
+      if (!cit->second.wireGpu)
+      {
+        if (_vis.gltfBlasPending)
+          this->EnsureVisualBlas(_vis);
+        if (!_vis.blasList.empty())
+        {
+          auto wireGpu = std::make_shared<SharedSubMeshGpu>();
+          if (this->BuildWireBuffersFromBlas(_vis.blasList, *wireGpu))
+            cit->second.wireGpu = std::move(wireGpu);
+        }
+      }
+      if (cit->second.wireGpu && cit->second.wireGpu->wireVb &&
+          cit->second.wireGpu->wireIb && cit->second.wireGpu->wireIndexCount > 0u)
+      {
+        vb = cit->second.wireGpu->wireVb;
+        ib = cit->second.wireGpu->wireIb;
+        idxCount = cit->second.wireGpu->wireIndexCount;
+      }
+    }
+  }
+  else if (_vis.subMeshRefs.size() == 1u && _vis.subMeshRefs[0] &&
+           _vis.subMeshRefs[0]->blas)
+  {
+    std::vector<std::shared_ptr<const MeshBlas>> single{_vis.subMeshRefs[0]->blas};
+    if (this->BuildWireBuffersFromBlas(single, *_vis.subMeshRefs[0]))
+    {
+      vb = _vis.subMeshRefs[0]->wireVb;
+      ib = _vis.subMeshRefs[0]->wireIb;
+      idxCount = _vis.subMeshRefs[0]->wireIndexCount;
+    }
+  }
+  else if (!_vis.blasList.empty())
+  {
+    auto wireGpu = std::make_shared<SharedSubMeshGpu>();
+    if (this->BuildWireBuffersFromBlas(_vis.blasList, *wireGpu))
+    {
+      vb = wireGpu->wireVb;
+      ib = wireGpu->wireIb;
+      idxCount = wireGpu->wireIndexCount;
+      _vis.ownedWireGpu = std::move(wireGpu);
+    }
+  }
+
+  if (!vb || !ib || idxCount == 0u)
   {
     BvhAabb b = _vis.unscaledLocalAabb;
     if (!b.Valid())
@@ -4338,17 +5188,21 @@ void FilamentSceneEngine::EnsureVisualWireframe(FilamentVisualHandle &_vis)
     vb = wireGpu->wireVb;
     ib = wireGpu->wireIb;
     idxCount = 24;
-    _vis.subMeshRefs.push_back(std::move(wireGpu));
+    _vis.ownedWireGpu = std::move(wireGpu);
   }
 
   _vis.wireEntity = ::utils::EntityManager::get().create();
   auto &tm = this->engine_->getTransformManager();
-  tm.create(_vis.wireEntity, tm.getInstance(_vis.rootEntity));
+  tm.create(_vis.wireEntity, tm.getInstance(_vis.geomEntity));
+  BvhAabb fb = _vis.unscaledLocalAabb;
+  if (!fb.Valid())
+  {
+    fb.bmin = {-0.5f, -0.5f, -0.5f};
+    fb.bmax = {0.5f, 0.5f, 0.5f};
+  }
   const filament::Box fbox = filament::Box().set(
-      {_vis.unscaledLocalAabb.bmin.x, _vis.unscaledLocalAabb.bmin.y,
-       _vis.unscaledLocalAabb.bmin.z},
-      {_vis.unscaledLocalAabb.bmax.x, _vis.unscaledLocalAabb.bmax.y,
-       _vis.unscaledLocalAabb.bmax.z});
+      {fb.bmin.x, fb.bmin.y, fb.bmin.z},
+      {fb.bmax.x, fb.bmax.y, fb.bmax.z});
   filament::RenderableManager::Builder(1)
       .boundingBox(fbox)
       .geometry(0, filament::RenderableManager::PrimitiveType::LINES,
@@ -4358,6 +5212,8 @@ void FilamentSceneEngine::EnsureVisualWireframe(FilamentVisualHandle &_vis)
       .castShadows(false)
       .receiveShadows(false)
       .layerMask(0xff, this->AllocVisualLayer(_vis.visibilityFlags))
+      .channel(wantXray ? 6u : 2u)
+      .priority(RenderOrderToPriority(_vis.renderOrder, wantXray))
       .build(*this->engine_, _vis.wireEntity);
 }
 
@@ -4368,12 +5224,11 @@ void FilamentSceneEngine::ApplyVisualVisualState(
     bool _wireframe,
     bool _castShadows,
     bool _depthCheck,
-    float _transparency)
+    float _transparency,
+    float _renderOrder)
 {
   if (!this->engine_ || !this->scene_)
     return;
-
-  const bool oldXrayActive = (!_vis.depthCheckEnabled && _vis.visible && _vis.inScene);
 
   _vis.visible = _visible;
   _vis.visibilityFlags = _visFlags;
@@ -4381,10 +5236,14 @@ void FilamentSceneEngine::ApplyVisualVisualState(
   _vis.castShadows = _castShadows;
   _vis.depthCheckEnabled = _depthCheck;
   _vis.transparency = std::clamp(_transparency, 0.0f, 1.0f);
+  _vis.renderOrder = _renderOrder;
 
   auto &rm = this->engine_->getRenderableManager();
   const uint8_t layer = this->AllocVisualLayer(_visFlags);
-  const uint8_t channel = _depthCheck ? 2u : 6u;
+  const bool isXray = !_depthCheck;
+  const uint8_t channel = isXray ? 6u : 2u;
+  const uint8_t priority = RenderOrderToPriority(_renderOrder, isXray);
+  const bool guiOnly = IsGuiOnlyVisibilityFlags(_visFlags);
   const bool globalShadows =
       (this->quality_.enabledFeatures & proto::kFeatureShadows) != 0u;
 
@@ -4394,15 +5253,17 @@ void FilamentSceneEngine::ApplyVisualVisualState(
       continue;
     const auto ri = rm.getInstance(e);
     rm.setLayerMask(ri, 0xff, layer);
-    rm.setCastShadows(ri, globalShadows && _castShadows && _vis.transparency < 0.5f);
+    rm.setCastShadows(
+        ri, !guiOnly && globalShadows && _castShadows && _vis.transparency < 0.5f);
     rm.setChannel(ri, channel);
+    rm.setPriority(ri, priority);
   }
 
   // Handle wireframe vs solid visibility in scene
-  if (_wireframe && _visible)
+  if (_wireframe && _visible && !_vis.renderableEntities.empty())
   {
     this->EnsureVisualWireframe(_vis);
-    if (_vis.inScene && !_vis.renderableEntities.empty())
+    if (_vis.inScene)
     {
       this->scene_->removeEntities(
           _vis.renderableEntities.data(), _vis.renderableEntities.size());
@@ -4415,14 +5276,22 @@ void FilamentSceneEngine::ApplyVisualVisualState(
         const auto wi = rm.getInstance(_vis.wireEntity);
         rm.setLayerMask(wi, 0xff, layer);
         rm.setChannel(wi, channel);
+        rm.setPriority(wi, priority);
       }
-      this->scene_->addEntity(_vis.wireEntity);
+      if (!_vis.wireInScene)
+      {
+        this->scene_->addEntity(_vis.wireEntity);
+        _vis.wireInScene = true;
+      }
     }
   }
   else
   {
-    if (!_vis.wireEntity.isNull())
+    if (_vis.wireInScene && !_vis.wireEntity.isNull())
+    {
       this->scene_->remove(_vis.wireEntity);
+      _vis.wireInScene = false;
+    }
     if (_visible && !_vis.inScene && !_vis.renderableEntities.empty())
     {
       this->scene_->addEntities(
@@ -4437,9 +5306,13 @@ void FilamentSceneEngine::ApplyVisualVisualState(
     }
   }
 
-  const bool newXrayActive = (!_vis.depthCheckEnabled && _vis.visible && _vis.inScene);
-  if (newXrayActive != oldXrayActive)
-    this->UpdateXrayChannelCount(newXrayActive ? +1 : -1);
+  const bool hasActiveDraw = _vis.inScene || _vis.wireInScene;
+  const bool wantXray = (isXray && _vis.visible && hasActiveDraw);
+  if (wantXray != _vis.xrayCounted)
+  {
+    _vis.xrayCounted = wantXray;
+    this->UpdateXrayChannelCount(wantXray ? +1 : -1);
+  }
 }
 
 void FilamentSceneEngine::EnsureVisualBlas(FilamentVisualHandle &_vis)
@@ -4510,6 +5383,22 @@ void FilamentSceneEngine::EnsureVisualBlas(FilamentVisualHandle &_vis)
 // Dynamic Overlay Geometry
 // ===========================================================================
 
+void FilamentSceneEngine::SetDynamicGeomParent(
+    FilamentDynamicGeomHandle &_dg,
+    ::utils::Entity _parentEntity)
+{
+  if (!this->engine_ || _dg.entity.isNull())
+    return;
+  auto &tm = this->engine_->getTransformManager();
+  if (!tm.hasComponent(_dg.entity))
+    return;
+  const auto inst = tm.getInstance(_dg.entity);
+  if (!_parentEntity.isNull() && tm.hasComponent(_parentEntity))
+    tm.setParent(inst, tm.getInstance(_parentEntity));
+  else
+    tm.setParent(inst, {});
+}
+
 void FilamentSceneEngine::DestroyDynamicGeom(
     std::unique_ptr<FilamentDynamicGeomHandle> &_dg)
 {
@@ -4557,6 +5446,11 @@ FilamentSceneEngine::CreateOrUpdateDynamicGeom(
   const size_t vcount = _g.positions.size() / 3u;
   const bool hasColors = (_g.colors.size() >= vcount * 4u);
   const bool isXray = !_depthCheckEnabled || (_mat && !_mat->depthCheckEnabled);
+  const float renderOrder = _mat ? _mat->renderOrder : 0.0f;
+  const uint8_t priority =
+      (isXray || std::abs(renderOrder) < 1e-4f)
+          ? 7u
+          : RenderOrderToPriority(renderOrder, false);
 
   float tint[4] = {1.0f, 1.0f, 1.0f, 1.0f};
   if (_mat)
@@ -4570,6 +5464,7 @@ FilamentSceneEngine::CreateOrUpdateDynamicGeom(
   auto dg = std::make_unique<FilamentDynamicGeomHandle>();
   dg->isXray = isXray;
   dg->visible = _visible;
+  dg->renderOrder = renderOrder;
   dg->visibilityFlags = _visFlags;
 
   std::vector<uint32_t> rawIdx;
@@ -4688,7 +5583,7 @@ FilamentSceneEngine::CreateOrUpdateDynamicGeom(
         .receiveShadows(false)
         .layerMask(0xff, layer)
         .channel(isXray ? 6u : 2u)
-        .priority(7u)
+        .priority(priority)
         .build(*this->engine_, dg->entity);
   }
   else
@@ -4802,7 +5697,7 @@ FilamentSceneEngine::CreateOrUpdateDynamicGeom(
         .receiveShadows(false)
         .layerMask(0xff, layer)
         .channel(isXray ? 6u : 2u)
-        .priority(7u)
+        .priority(priority)
         .build(*this->engine_, dg->entity);
 
     if (fpt == filament::RenderableManager::PrimitiveType::TRIANGLES)

@@ -304,7 +304,7 @@ EM_JS(void, js_set_canvas_backing_size, (const char *selectorPtr, uint32_t w, ui
 
 bool IsGuiOnlyNodeSpec(const proto::NodeUpsert &_n)
 {
-  if (_n.visibility_flags == 0x1u)
+  if (fsrv::IsGuiOnlyVisibilityFlags(_n.visibility_flags))
     return true;
   if (_n.name.rfind("nav_goal_", 0) == 0)
     return true;
@@ -1085,7 +1085,7 @@ std::string FilamentWebApp::GetEntityPoseJson(uint64_t _entityId)
   std::unordered_set<uint64_t> matchedRoots;
   for (const auto &[nid, rec] : world->nodes)
   {
-    if (rec.isGuiOverlay || rec.spec.visibility_flags == 0x1u)
+    if (this->ComputeEffectiveNodeState(*world, rec).isGuiOnly)
       continue;
     if (rec.spec.entity_id == _entityId)
       matchedRoots.insert(nid);
@@ -1094,8 +1094,7 @@ std::string FilamentWebApp::GetEntityPoseJson(uint64_t _entityId)
   {
     if (auto nit = world->nodes.find(_entityId);
         nit != world->nodes.end() &&
-        !nit->second.isGuiOverlay &&
-        nit->second.spec.visibility_flags != 0x1u)
+        !this->ComputeEffectiveNodeState(*world, nit->second).isGuiOnly)
     {
       matchedRoots.insert(_entityId);
     }
@@ -1131,7 +1130,7 @@ std::string FilamentWebApp::GetEntityPoseJson(uint64_t _entityId)
   fsrv::BvhAabb agg;
   for (const auto &[nid, rec] : world->nodes)
   {
-    if (rec.isGuiOverlay || rec.spec.visibility_flags == 0x1u)
+    if (this->ComputeEffectiveNodeState(*world, rec).isGuiOnly)
       continue;
     if (!rec.visual || !rec.visual->unscaledLocalAabb.Valid())
       continue;
@@ -1540,6 +1539,8 @@ void FilamentWebApp::UpdateSelectionOverlay()
   }
   for (const auto &[nid, rec] : world->nodes)
   {
+    if (this->ComputeEffectiveNodeState(*world, rec).isGuiOnly)
+      continue;
     if (!rec.visual || !rec.visual->unscaledLocalAabb.Valid())
       continue;
     bool belong = (matchedRoots.count(nid) > 0);
@@ -2231,13 +2232,16 @@ proto::SceneMetaReply FilamentWebApp::BuildSceneMetaReply()
 
   std::unordered_map<uint64_t, gz::math::Matrix4d> worldMats;
   std::unordered_map<uint64_t, gz::math::Pose3d> worldPoses;
+  std::unordered_map<uint64_t, bool> isGuiOnlyMap;
   std::unordered_map<uint64_t, std::vector<uint64_t>> childrenOf;
   worldMats.reserve(world->nodes.size());
   worldPoses.reserve(world->nodes.size());
+  isGuiOnlyMap.reserve(world->nodes.size());
 
   for (const auto &[nid, rec] : world->nodes)
   {
-    worldMats[nid] = this->ComputeNodeWorldMatrix(*world, nid);
+    isGuiOnlyMap[nid] = this->ComputeEffectiveNodeState(*world, rec).isGuiOnly;
+    worldMats[nid] = this->ComputeNodeWorldMatrix(*world, nid, true);
     worldPoses[nid] = this->ComputeNodeWorldPose(*world, nid);
     if (rec.spec.parent_id != 0)
       childrenOf[rec.spec.parent_id].push_back(nid);
@@ -2260,6 +2264,11 @@ proto::SceneMetaReply FilamentWebApp::BuildSceneMetaReply()
       stack.pop_back();
       if (!visited.insert(cur).second)
         continue;
+      if (auto git = isGuiOnlyMap.find(cur);
+          git != isGuiOnlyMap.end() && git->second)
+      {
+        continue;
+      }
       if (auto nit = world->nodes.find(cur);
           nit != world->nodes.end() && nit->second.visual &&
           nit->second.visual->unscaledLocalAabb.Valid())
@@ -2301,7 +2310,7 @@ proto::SceneMetaReply FilamentWebApp::BuildSceneMetaReply()
   rep.entries.reserve(world->nodes.size() + world->lights.size());
   for (const auto &[nodeId, rec] : world->nodes)
   {
-    if (rec.isGuiOverlay || rec.spec.visibility_flags == 0x1u)
+    if (isGuiOnlyMap[nodeId])
       continue;
     proto::SceneMetaEntry entry;
     entry.entity_id = rec.spec.entity_id;
@@ -3083,12 +3092,11 @@ void FilamentWebApp::ApplyDeltaBatch(const proto::SceneDeltaBatch &_batch)
     if (it == ns.nodes.end() || !it->second.visual)
       continue;
     const auto parentEnt = this->ResolveParentEntity(ns, node.parent_id);
-    const gz::math::Vector3d effScale(
-        node.local_scale.x * it->second.geomScale.X(),
-        node.local_scale.y * it->second.geomScale.Y(),
-        node.local_scale.z * it->second.geomScale.Z());
+    const gz::math::Vector3d localScale(
+        node.local_scale.x, node.local_scale.y, node.local_scale.z);
     this->engine_->SetVisualTransform(
-        *it->second.visual, parentEnt, FromWirePose(node.local_pose), effScale);
+        *it->second.visual, parentEnt, FromWirePose(node.local_pose), localScale);
+    this->RefreshNodeVisual(ns, it->second, false);
   }
 
   bool anyNodeTransform = false;
@@ -3249,6 +3257,7 @@ fsrv::MaterialParamsCache FilamentWebApp::BuildMaterialParams(
   p.doubleSided = _m.double_sided;
   p.castShadows = _m.cast_shadows;
   p.receiveShadows = _m.receive_shadows;
+  p.renderOrder = _m.render_order;
 
   auto queueTex = [&](const proto::AssetRef &_ref, bool _srgb) -> std::string {
     if (_ref.uri.empty())
@@ -3309,10 +3318,63 @@ void FilamentWebApp::UpsertMaterial(
 {
   if (_m.material_id == 0)
     return;
+  const bool existed = (_ns.materials.find(_m.material_id) != _ns.materials.end());
   MaterialRecord rec;
   rec.spec = _m;
   rec.params = this->BuildMaterialParams(_m);
+  const fsrv::MaterialParamsCache updatedParams = rec.params;
   _ns.materials[_m.material_id] = std::move(rec);
+
+  if (!this->engine_)
+    return;
+
+  auto refreshInSpace = [&](NamespaceState &_space) {
+    bool anyUpdated = false;
+    for (auto &[nid, nrec] : _space.nodes)
+    {
+      if (nrec.spec.material_id == _m.material_id)
+      {
+        nrec.baseMaterial = updatedParams;
+        nrec.hasCustomMaterial = true;
+        this->RefreshNodeVisual(_space, nrec, true);
+        anyUpdated = true;
+      }
+    }
+    for (auto &[gid, dgRec] : _space.dynamicGeoms)
+    {
+      bool matches = (dgRec.spec.material_id == _m.material_id);
+      if (!matches && dgRec.spec.material_id == 0 &&
+          dgRec.spec.parent_visual_id != 0)
+      {
+        if (const auto *pNode =
+                this->FindNodeInScope(_space, dgRec.spec.parent_visual_id))
+        {
+          matches = (pNode->spec.material_id == _m.material_id);
+        }
+      }
+      if (matches)
+      {
+        this->RefreshDynamicGeom(_space, dgRec);
+        anyUpdated = true;
+      }
+    }
+    if (anyUpdated)
+      this->tlasDirty_ = true;
+  };
+
+  if (existed || !_ns.nodes.empty() || !_ns.dynamicGeoms.empty() ||
+      _ns.prefix == "world")
+  {
+    refreshInSpace(_ns);
+    if (_ns.prefix == "world")
+    {
+      for (auto &[name, space] : this->namespaces_)
+      {
+        if (name != "world")
+          refreshInSpace(space);
+      }
+    }
+  }
 }
 
 void FilamentWebApp::UpsertNode(
@@ -3329,41 +3391,10 @@ void FilamentWebApp::UpsertNode(
   if (!rec.visual)
     return;
 
-  bool guiOverlay = IsGuiOnlyNodeSpec(_n);
-  if (!guiOverlay && _n.parent_id != 0)
-  {
-    uint64_t cur = _n.parent_id;
-    int guard = 0;
-    while (cur != 0 && guard++ < 64)
-    {
-      const auto *parent = this->FindNodeInScope(_ns, cur);
-      if (!parent)
-        break;
-      if (parent->isGuiOverlay)
-      {
-        guiOverlay = true;
-        break;
-      }
-      cur = parent->spec.parent_id;
-    }
-  }
-  rec.isGuiOverlay = guiOverlay;
-  rec.visual->visible = _n.visible;
-  rec.visual->wireframe = _n.wireframe;
-  rec.visual->castShadows = guiOverlay ? false : _n.cast_shadows;
-  rec.visual->depthCheckEnabled = _n.depth_check_enabled;
-  rec.visual->transparency = std::clamp(_n.transparency, 0.0f, 1.0f);
-  rec.visual->visibilityFlags =
-      guiOverlay ? 0x1u
-                 : ((_n.visibility_flags != 0u) ? _n.visibility_flags : 0xFFFFFFFFu);
-  rec.visual->label = _n.label;
-  rec.visual->hasTemperature = _n.has_temperature;
-  rec.visual->temperature = _n.has_temperature ? _n.temperature : 295.0f;
-  rec.visual->reflectance = 0.5f;
+  rec.isGuiOverlay = IsGuiOnlyNodeSpec(_n);
 
   const MaterialRecord *matRec =
       (_n.material_id != 0) ? this->ResolveMaterial(_ns, _n.material_id) : nullptr;
-  const fsrv::MaterialParamsCache *matPtr = matRec ? &matRec->params : nullptr;
   if (matRec)
   {
     rec.baseMaterial = matRec->params;
@@ -3371,6 +3402,42 @@ void FilamentWebApp::UpsertNode(
   }
 
   rec.geomScale = ComputeGeomScale(_n.geom_kind, _n.geom_params);
+
+  const EffectiveNodeState eff = this->ComputeEffectiveNodeState(_ns, rec);
+  rec.isGuiOverlay = rec.isGuiOverlay || eff.isGuiOnly;
+  rec.visual->visible = eff.visible;
+  rec.visual->wireframe = eff.wireframe;
+  rec.visual->castShadows = eff.castShadows;
+  rec.visual->depthCheckEnabled = eff.depthCheck;
+  rec.visual->transparency = eff.transparency;
+  rec.visual->renderOrder = eff.renderOrder;
+  rec.visual->visibilityFlags = eff.visFlags;
+  rec.visual->label = _n.label;
+  rec.visual->hasTemperature = _n.has_temperature;
+  rec.visual->temperature = _n.has_temperature ? _n.temperature : 295.0f;
+  rec.visual->reflectance = 0.5f;
+
+  fsrv::MaterialParamsCache attachMat;
+  if (rec.hasCustomMaterial)
+  {
+    attachMat = rec.baseMaterial;
+  }
+  else
+  {
+    attachMat.baseColor[0] = attachMat.baseColor[1] = attachMat.baseColor[2] = 0.72f;
+    attachMat.baseColor[3] = 1.0f;
+    attachMat.roughness = 0.5f;
+    attachMat.metallic = 0.0f;
+  }
+  if (eff.transparency > 0.001f)
+    attachMat.transparency = std::max(attachMat.transparency, eff.transparency);
+  if (!eff.depthCheck)
+  {
+    attachMat.depthCheckEnabled = false;
+    attachMat.depthWriteEnabled = false;
+  }
+  const fsrv::MaterialParamsCache *customPtr =
+      rec.hasCustomMaterial ? &attachMat : nullptr;
 
   switch (_n.geom_kind)
   {
@@ -3381,13 +3448,13 @@ void FilamentWebApp::UpsertNode(
     case proto::GeometryKind::Cone:
     case proto::GeometryKind::Plane:
       this->engine_->AttachPrimitive(
-          *rec.visual, _n.geom_kind, _n.geom_params, matPtr);
+          *rec.visual, _n.geom_kind, _n.geom_params, &attachMat);
       break;
     case proto::GeometryKind::MeshInline:
       if (_n.has_inline_mesh && !_n.inline_mesh.positions.empty())
       {
         this->engine_->AttachInlineMesh(
-            *rec.visual, _n.inline_mesh.mesh_id, _n.inline_mesh, matPtr);
+            *rec.visual, _n.inline_mesh.mesh_id, _n.inline_mesh, &attachMat);
       }
       break;
     case proto::GeometryKind::MeshUri:
@@ -3402,7 +3469,8 @@ void FilamentWebApp::UpsertNode(
         {
           if (this->engine_->HasCachedCpuMesh(uri))
           {
-            this->engine_->AttachStlFromMemory(*rec.visual, uri, nullptr, 0, matPtr);
+            this->engine_->AttachStlFromMemory(
+                *rec.visual, uri, nullptr, 0, &attachMat);
           }
           else
           {
@@ -3414,7 +3482,7 @@ void FilamentWebApp::UpsertNode(
         {
           const std::unordered_map<std::string, std::vector<uint8_t>> noExt;
           this->engine_->AttachMeshFromMemory(
-              *rec.visual, uri, nullptr, 0, noExt, matPtr);
+              *rec.visual, uri, nullptr, 0, noExt, customPtr);
         }
         else
         {
@@ -3427,17 +3495,27 @@ void FilamentWebApp::UpsertNode(
       break;
   }
 
-  this->engine_->ApplyVisualVisualState(
-      *rec.visual, _n.visible, rec.visual->visibilityFlags, _n.wireframe,
-      rec.visual->castShadows, _n.depth_check_enabled, rec.visual->transparency);
-
+  // Keep primitive geomScale on geomEntity so child visuals/DynamicGeoms
+  // parented to rootEntity are never distorted!
+  this->engine_->SetVisualGeomScale(*rec.visual, rec.geomScale);
   const auto parentEnt = this->ResolveParentEntity(_ns, _n.parent_id);
-  const gz::math::Vector3d effScale(
-      _n.local_scale.x * rec.geomScale.X(),
-      _n.local_scale.y * rec.geomScale.Y(),
-      _n.local_scale.z * rec.geomScale.Z());
+  const gz::math::Vector3d localScale(
+      _n.local_scale.x, _n.local_scale.y, _n.local_scale.z);
   this->engine_->SetVisualTransform(
-      *rec.visual, parentEnt, FromWirePose(_n.local_pose), effScale);
+      *rec.visual, parentEnt, FromWirePose(_n.local_pose), localScale);
+
+  if (!rec.visual->primSlots.empty() && !rec.hasCustomMaterial &&
+      (eff.transparency > 0.001f || !eff.depthCheck))
+  {
+    this->engine_->SetVisualTransparencyAndDepth(
+        *rec.visual, eff.transparency, eff.depthCheck, nullptr);
+  }
+  rec.appliedDepthCheck = eff.depthCheck;
+  rec.appliedTransparency = eff.transparency;
+
+  this->engine_->ApplyVisualVisualState(
+      *rec.visual, eff.visible, eff.visFlags, eff.wireframe,
+      eff.castShadows, eff.depthCheck, eff.transparency, eff.renderOrder);
 
   if (_n.entity_id != 0)
   {
@@ -3446,6 +3524,8 @@ void FilamentWebApp::UpsertNode(
       vec.push_back(_n.node_id);
   }
   _ns.nodes[_n.node_id] = std::move(rec);
+
+  this->ReattachChildrenOf(_ns, _n.node_id);
 }
 
 bool FilamentWebApp::ApplyTransform(
@@ -3489,12 +3569,10 @@ bool FilamentWebApp::ApplyTransform(
     if (rec.visual)
     {
       const auto parentEnt = this->ResolveParentEntity(_ns, rec.spec.parent_id);
-      const gz::math::Vector3d effScale(
-          scale.X() * rec.geomScale.X(),
-          scale.Y() * rec.geomScale.Y(),
-          scale.Z() * rec.geomScale.Z());
-      this->engine_->SetVisualTransform(*rec.visual, parentEnt, pose, effScale);
+      this->engine_->SetVisualTransform(*rec.visual, parentEnt, pose, scale);
     }
+    if (reparentChanged)
+      this->RefreshSubtree(_ns, _t.node_id, false);
 
     // Only recompute poses for sensors whose ancestor chain contains _t.node_id.
     for (auto &[sid, srec] : _ns.sensors)
@@ -3623,89 +3701,130 @@ void FilamentWebApp::UpsertDynamicGeom(
 {
   if (_g.geom_id == 0 || !this->engine_)
     return;
-  const auto parentEnt = this->ResolveParentEntity(_ns, _g.parent_visual_id);
-  const MaterialRecord *matRec =
-      (_g.material_id != 0) ? this->ResolveMaterial(_ns, _g.material_id) : nullptr;
-  bool depthCheck = true;
-  bool visible = true;
-  uint32_t visFlags = 0xFFFFFFFFu;
-  if (_g.parent_visual_id != 0)
-  {
-    if (const auto *pNode = this->FindNodeInScope(_ns, _g.parent_visual_id))
-    {
-      depthCheck = pNode->spec.depth_check_enabled;
-      visible = pNode->spec.visible;
-      visFlags = pNode->spec.visibility_flags;
-    }
-  }
-  std::unique_ptr<fsrv::FilamentDynamicGeomHandle> existing;
-  if (auto it = _ns.dynamicGeoms.find(_g.geom_id); it != _ns.dynamicGeoms.end())
-    existing = std::move(it->second.handle);
-  auto handle = this->engine_->CreateOrUpdateDynamicGeom(
-      std::move(existing), parentEnt, _g, matRec ? &matRec->params : nullptr,
-      depthCheck, visible, visFlags);
-  DynamicGeomRecord rec;
+  auto &rec = _ns.dynamicGeoms[_g.geom_id];
   rec.spec = _g;
-  rec.handle = std::move(handle);
-  _ns.dynamicGeoms[_g.geom_id] = std::move(rec);
+  this->RefreshDynamicGeom(_ns, rec);
 }
 
 void FilamentWebApp::ApplyVisualFlags(
     NamespaceState &_ns, const proto::VisualFlagsUpdate &_f)
 {
-  if (!this->engine_)
+  if (_f.mask_bits == 0 || !this->engine_)
     return;
-  std::vector<NodeRecord *> targets;
-  std::unordered_set<NodeRecord *> seen;
-  auto add = [&](NodeRecord *r) {
-    if (r && seen.insert(r).second)
-      targets.push_back(r);
-  };
-  if (_f.entity_id != 0)
+
+  struct TargetRef
   {
-    if (auto eit = _ns.entityToNodes.find(_f.entity_id); eit != _ns.entityToNodes.end())
+    NamespaceState *space = nullptr;
+    NodeRecord *rec = nullptr;
+  };
+  std::vector<TargetRef> targets;
+  std::unordered_set<NodeRecord *> seen;
+  auto addTarget = [&](NamespaceState &_space, NodeRecord *_rec) {
+    if (_rec && seen.insert(_rec).second)
+      targets.push_back({&_space, _rec});
+  };
+
+  // Prefer visual_id over entity_id so per-visual flag updates do not collide
+  // with sibling visuals sharing an entity_id.
+  if (_f.visual_id != 0)
+  {
+    if (auto nit = _ns.nodes.find(_f.visual_id); nit != _ns.nodes.end())
     {
-      for (uint64_t nid : eit->second)
+      addTarget(_ns, &nit->second);
+    }
+    else if (_ns.prefix != "world")
+    {
+      if (auto *world = this->FindNamespace("world"))
       {
-        if (auto nit = _ns.nodes.find(nid); nit != _ns.nodes.end())
-          add(&nit->second);
+        if (auto wit = world->nodes.find(_f.visual_id); wit != world->nodes.end())
+          addTarget(*world, &wit->second);
       }
     }
   }
-  if (targets.empty() && _f.visual_id != 0)
+
+  if (targets.empty() && _f.entity_id != 0)
   {
-    if (auto nit = _ns.nodes.find(_f.visual_id); nit != _ns.nodes.end())
-      add(&nit->second);
+    auto collectByEntity = [&](NamespaceState &_space) {
+      if (auto eit = _space.entityToNodes.find(_f.entity_id);
+          eit != _space.entityToNodes.end())
+      {
+        for (uint64_t nid : eit->second)
+        {
+          if (auto nit = _space.nodes.find(nid); nit != _space.nodes.end())
+            addTarget(_space, &nit->second);
+        }
+      }
+    };
+    collectByEntity(_ns);
+    if (targets.empty() && _ns.prefix != "world")
+    {
+      if (auto *world = this->FindNamespace("world"))
+        collectByEntity(*world);
+    }
   }
-  for (auto *rec : targets)
+
+  for (auto &[sp, rec] : targets)
   {
-    if (!rec || !rec->visual)
+    if (!sp || !rec || !rec->visual)
       continue;
     if (_f.mask_bits & proto::kVisualFlagVisibilityMask)
     {
       rec->spec.visibility_flags = _f.visibility_mask;
-      if (_f.visibility_mask == 0x1u)
+      if (fsrv::IsGuiOnlyVisibilityFlags(_f.visibility_mask))
         rec->isGuiOverlay = true;
     }
     if (_f.mask_bits & proto::kVisualFlagVisible)
       rec->spec.visible = _f.visible;
     if (_f.mask_bits & proto::kVisualFlagWireframe)
       rec->spec.wireframe = _f.wireframe;
+
+    bool forceMatRebuild = false;
+    if ((_f.mask_bits & proto::kVisualFlagMaterial) && _f.material_id != 0)
+    {
+      const MaterialRecord *matRec = this->ResolveMaterial(_ns, _f.material_id);
+      if (!matRec && sp != &_ns)
+        matRec = this->ResolveMaterial(*sp, _f.material_id);
+      if (matRec)
+      {
+        rec->baseMaterial = matRec->params;
+        rec->hasCustomMaterial = true;
+        rec->spec.material_id = _f.material_id;
+        forceMatRebuild = true;
+
+        if (rec->visual->renderableEntities.empty())
+        {
+          std::vector<uint64_t> stack{rec->spec.node_id};
+          std::unordered_set<uint64_t> visited{rec->spec.node_id};
+          while (!stack.empty())
+          {
+            const uint64_t pid = stack.back();
+            stack.pop_back();
+            for (auto &[cid, crec] : sp->nodes)
+            {
+              if (crec.spec.parent_id != pid || !visited.insert(cid).second)
+                continue;
+              if (!crec.isGuiOverlay &&
+                  !fsrv::IsGuiOnlyVisibilityFlags(crec.spec.visibility_flags))
+              {
+                crec.baseMaterial = matRec->params;
+                crec.hasCustomMaterial = true;
+                crec.spec.material_id = _f.material_id;
+                stack.push_back(cid);
+              }
+            }
+          }
+        }
+      }
+    }
+
     if (_f.mask_bits & proto::kVisualFlagDepthCheck)
       rec->spec.depth_check_enabled = _f.depth_check_enabled;
     if (_f.mask_bits & proto::kVisualFlagTransparency)
       rec->spec.transparency = std::clamp(_f.transparency_override, 0.0f, 1.0f);
     if (_f.mask_bits & proto::kVisualFlagCastShadows)
       rec->spec.cast_shadows = _f.cast_shadows;
-    const uint32_t effVisFlags =
-        rec->isGuiOverlay
-            ? 0x1u
-            : (rec->spec.visibility_flags ? rec->spec.visibility_flags : 0xFFFFFFFFu);
-    const bool effCastShadows = rec->isGuiOverlay ? false : rec->spec.cast_shadows;
-    this->engine_->ApplyVisualVisualState(
-        *rec->visual, rec->spec.visible, effVisFlags,
-        rec->spec.wireframe, effCastShadows,
-        rec->spec.depth_check_enabled, rec->spec.transparency);
+
+    this->RefreshSubtree(*sp, rec->spec.node_id, forceMatRebuild);
   }
 }
 
@@ -3963,7 +4082,7 @@ void FilamentWebApp::DrainCompletedFetches()
               m.emissivePath == cf.cacheKey || m.lightMapPath == cf.cacheKey ||
               m.aoPath == cf.cacheKey)
           {
-            this->engine_->SetVisualMaterialOverride(*rec.visual, m);
+            this->RefreshNodeVisual(ns, rec, true);
           }
         }
       }
@@ -3984,17 +4103,15 @@ void FilamentWebApp::DrainCompletedFetches()
                   cf.mainBytes.size(), matPtr))
           {
             rec.pendingMeshUri.clear();
-            this->engine_->ApplyVisualVisualState(
-                *rec.visual, rec.spec.visible, rec.visual->visibilityFlags,
-                rec.spec.wireframe, rec.visual->castShadows,
-                rec.spec.depth_check_enabled, rec.visual->transparency);
+            this->engine_->SetVisualGeomScale(*rec.visual, rec.geomScale);
             const auto parentEnt = this->ResolveParentEntity(ns, rec.spec.parent_id);
-            const gz::math::Vector3d effScale(
-                rec.spec.local_scale.x * rec.geomScale.X(),
-                rec.spec.local_scale.y * rec.geomScale.Y(),
-                rec.spec.local_scale.z * rec.geomScale.Z());
+            const gz::math::Vector3d localScale(
+                rec.spec.local_scale.x, rec.spec.local_scale.y,
+                rec.spec.local_scale.z);
             this->engine_->SetVisualTransform(
-                *rec.visual, parentEnt, FromWirePose(rec.spec.local_pose), effScale);
+                *rec.visual, parentEnt, FromWirePose(rec.spec.local_pose),
+                localScale);
+            this->RefreshNodeVisual(ns, rec, true);
             attachedAny = true;
           }
         }
@@ -4024,17 +4141,18 @@ void FilamentWebApp::DrainCompletedFetches()
                   cf.mainBytes.size(), cf.extFiles, matPtr))
           {
             rec.pendingMeshUri.clear();
-            this->engine_->ApplyVisualVisualState(
-                *rec.visual, rec.spec.visible, rec.visual->visibilityFlags,
-                rec.spec.wireframe, rec.visual->castShadows,
-                rec.spec.depth_check_enabled, rec.visual->transparency);
+            this->engine_->SetVisualGeomScale(*rec.visual, rec.geomScale);
             const auto parentEnt = this->ResolveParentEntity(ns, rec.spec.parent_id);
-            const gz::math::Vector3d effScale(
-                rec.spec.local_scale.x * rec.geomScale.X(),
-                rec.spec.local_scale.y * rec.geomScale.Y(),
-                rec.spec.local_scale.z * rec.geomScale.Z());
+            const gz::math::Vector3d localScale(
+                rec.spec.local_scale.x, rec.spec.local_scale.y,
+                rec.spec.local_scale.z);
             this->engine_->SetVisualTransform(
-                *rec.visual, parentEnt, FromWirePose(rec.spec.local_pose), effScale);
+                *rec.visual, parentEnt, FromWirePose(rec.spec.local_pose),
+                localScale);
+            const auto eff = this->ComputeEffectiveNodeState(ns, rec);
+            const bool needMat =
+                rec.hasCustomMaterial || (eff.transparency > 0.001f) || !eff.depthCheck;
+            this->RefreshNodeVisual(ns, rec, needMat);
             attachedAny = true;
           }
         }
@@ -4127,7 +4245,9 @@ const FilamentWebApp::MaterialRecord *FilamentWebApp::ResolveMaterial(
 }
 
 gz::math::Matrix4d FilamentWebApp::ComputeNodeWorldMatrix(
-    const NamespaceState &_ns, uint64_t _nodeId) const
+    const NamespaceState &_ns,
+    uint64_t _nodeId,
+    bool _includeLeafGeomScale) const
 {
   std::vector<const NodeRecord *> chain;
   uint64_t cur = _nodeId;
@@ -4141,16 +4261,306 @@ gz::math::Matrix4d FilamentWebApp::ComputeNodeWorldMatrix(
     cur = rec->spec.parent_id;
   }
   gz::math::Matrix4d m = gz::math::Matrix4d::Identity;
-  for (auto it = chain.rbegin(); it != chain.rend(); ++it)
+  for (size_t i = chain.size(); i-- > 0;)
   {
-    const auto &rec = **it;
-    const gz::math::Vector3d s(
-        rec.spec.local_scale.x * rec.geomScale.X(),
-        rec.spec.local_scale.y * rec.geomScale.Y(),
-        rec.spec.local_scale.z * rec.geomScale.Z());
+    const auto &rec = *chain[i];
+    gz::math::Vector3d s(
+        rec.spec.local_scale.x, rec.spec.local_scale.y, rec.spec.local_scale.z);
+    if (_includeLeafGeomScale && i == 0u)
+    {
+      s.X() *= rec.geomScale.X();
+      s.Y() *= rec.geomScale.Y();
+      s.Z() *= rec.geomScale.Z();
+    }
     m = m * MakeTrsMatrix(FromWirePose(rec.spec.local_pose), s);
   }
   return m;
+}
+
+FilamentWebApp::EffectiveNodeState
+FilamentWebApp::ComputeEffectiveNodeState(
+    const NamespaceState &_ns, const NodeRecord &_rec) const
+{
+  std::vector<const NodeRecord *> chain;
+  chain.push_back(&_rec);
+  uint64_t cur = _rec.spec.parent_id;
+  for (int depth = 0; depth < 64 && cur != 0; ++depth)
+  {
+    const NodeRecord *parent = this->FindNodeInScope(_ns, cur);
+    if (!parent || parent == &_rec)
+      break;
+    chain.push_back(parent);
+    cur = parent->spec.parent_id;
+  }
+
+  EffectiveNodeState eff;
+  for (size_t i = chain.size(); i-- > 0;)
+  {
+    const NodeRecord *node = chain[i];
+    const uint32_t rawVf = node->spec.visibility_flags;
+    const uint32_t vf =
+        (node->isGuiOverlay && !fsrv::IsGuiOnlyVisibilityFlags(rawVf))
+            ? 0x1u
+            : ((rawVf != 0u) ? rawVf : 0xFFFFFFFFu);
+    if (fsrv::IsGuiOnlyVisibilityFlags(eff.visFlags))
+    {
+      if (fsrv::IsGuiOnlyVisibilityFlags(vf))
+        eff.visFlags = ((eff.visFlags & vf) != 0u) ? (eff.visFlags & vf) : vf;
+    }
+    else if (fsrv::IsGuiOnlyVisibilityFlags(vf))
+    {
+      eff.visFlags = vf;
+    }
+    else
+    {
+      const uint32_t next = eff.visFlags & vf;
+      eff.visFlags = (next != 0u) ? next : vf;
+    }
+  }
+  const bool leafGuiOnly = fsrv::IsGuiOnlyVisibilityFlags(eff.visFlags);
+  eff.isGuiOnly = leafGuiOnly;
+
+  bool ancestorGuiOnly = false;
+  for (size_t i = chain.size(); i-- > 0;)
+  {
+    const NodeRecord *node = chain[i];
+    const bool isLeaf = (i == 0u);
+    if (node->isGuiOverlay ||
+        fsrv::IsGuiOnlyVisibilityFlags(node->spec.visibility_flags))
+    {
+      ancestorGuiOnly = true;
+    }
+
+    eff.visible = eff.visible && node->spec.visible;
+
+    const bool bleedProtected = (!isLeaf && leafGuiOnly && !ancestorGuiOnly);
+    if (!bleedProtected)
+    {
+      eff.wireframe = eff.wireframe || node->spec.wireframe;
+      eff.transparency = std::max(
+          eff.transparency, std::clamp(node->spec.transparency, 0.0f, 1.0f));
+      eff.depthCheck = eff.depthCheck && node->spec.depth_check_enabled;
+      eff.castShadows = eff.castShadows && node->spec.cast_shadows;
+    }
+  }
+
+  const MaterialRecord *matRec =
+      (_rec.spec.material_id != 0)
+          ? this->ResolveMaterial(_ns, _rec.spec.material_id)
+          : nullptr;
+  const fsrv::MaterialParamsCache *effMat =
+      matRec ? &matRec->params
+             : (_rec.hasCustomMaterial ? &_rec.baseMaterial : nullptr);
+  if (effMat)
+  {
+    eff.depthCheck = eff.depthCheck && effMat->depthCheckEnabled;
+    eff.castShadows = eff.castShadows && effMat->castShadows;
+    eff.transparency =
+        std::max(eff.transparency, std::clamp(effMat->transparency, 0.0f, 1.0f));
+    eff.renderOrder = effMat->renderOrder;
+  }
+  if (eff.isGuiOnly)
+    eff.castShadows = false;
+  return eff;
+}
+
+void FilamentWebApp::RefreshNodeVisual(
+    NamespaceState &_ns, NodeRecord &_rec, bool _forceRebuildMat)
+{
+  if (!this->engine_ || !_rec.visual)
+    return;
+
+  const EffectiveNodeState eff = this->ComputeEffectiveNodeState(_ns, _rec);
+  const bool matChanged =
+      _forceRebuildMat ||
+      (eff.depthCheck != _rec.appliedDepthCheck) ||
+      (std::abs(eff.transparency - _rec.appliedTransparency) > 1e-4f);
+
+  if (matChanged && !_rec.visual->primSlots.empty())
+  {
+    const MaterialRecord *matRec =
+        (_rec.spec.material_id != 0)
+            ? this->ResolveMaterial(_ns, _rec.spec.material_id)
+            : nullptr;
+    const fsrv::MaterialParamsCache *explicitMat =
+        matRec ? &matRec->params
+               : (_rec.hasCustomMaterial ? &_rec.baseMaterial : nullptr);
+    this->engine_->SetVisualTransparencyAndDepth(
+        *_rec.visual, eff.transparency, eff.depthCheck, explicitMat);
+  }
+  _rec.appliedDepthCheck = eff.depthCheck;
+  _rec.appliedTransparency = eff.transparency;
+
+  this->engine_->ApplyVisualVisualState(
+      *_rec.visual, eff.visible, eff.visFlags, eff.wireframe, eff.castShadows,
+      eff.depthCheck, eff.transparency, eff.renderOrder);
+}
+
+void FilamentWebApp::RefreshDynamicGeom(
+    NamespaceState &_ns, DynamicGeomRecord &_dgRec)
+{
+  if (!this->engine_ || _dgRec.spec.geom_id == 0)
+    return;
+
+  const auto &g = _dgRec.spec;
+  const auto parentEnt = this->ResolveParentEntity(_ns, g.parent_visual_id);
+  const MaterialRecord *matRec =
+      (g.material_id != 0) ? this->ResolveMaterial(_ns, g.material_id)
+                           : nullptr;
+  bool depthCheck = true;
+  bool visible = true;
+  uint32_t visFlags = 0xFFFFFFFFu;
+  if (g.parent_visual_id != 0)
+  {
+    if (const auto *pNode = this->FindNodeInScope(_ns, g.parent_visual_id))
+    {
+      const EffectiveNodeState peff =
+          this->ComputeEffectiveNodeState(_ns, *pNode);
+      depthCheck = peff.depthCheck;
+      visible = peff.visible;
+      visFlags = peff.visFlags;
+      if (!matRec && pNode->spec.material_id != 0)
+        matRec = this->ResolveMaterial(_ns, pNode->spec.material_id);
+    }
+  }
+
+  _dgRec.handle = this->engine_->CreateOrUpdateDynamicGeom(
+      std::move(_dgRec.handle), parentEnt, g,
+      matRec ? &matRec->params : nullptr, depthCheck, visible, visFlags);
+}
+
+void FilamentWebApp::RefreshSubtree(
+    NamespaceState &_ns, uint64_t _rootNodeId, bool _forceRebuildMat)
+{
+  if (!this->engine_ || _rootNodeId == 0)
+    return;
+
+  auto refreshInSpace = [&](NamespaceState &_space,
+                            const std::vector<uint64_t> &_seeds,
+                            bool _includeSelf) {
+    std::vector<uint64_t> stack;
+    std::unordered_set<uint64_t> visited;
+    for (uint64_t s : _seeds)
+    {
+      if (visited.insert(s).second)
+        stack.push_back(s);
+    }
+
+    while (!stack.empty())
+    {
+      const uint64_t nid = stack.back();
+      stack.pop_back();
+
+      if (_includeSelf || nid != _rootNodeId)
+      {
+        if (auto nit = _space.nodes.find(nid); nit != _space.nodes.end())
+          this->RefreshNodeVisual(_space, nit->second, _forceRebuildMat);
+      }
+
+      for (auto &[gid, dgRec] : _space.dynamicGeoms)
+      {
+        if (dgRec.spec.parent_visual_id == nid)
+          this->RefreshDynamicGeom(_space, dgRec);
+      }
+
+      for (auto &[cid, crec] : _space.nodes)
+      {
+        if (crec.spec.parent_id == nid && visited.insert(cid).second)
+          stack.push_back(cid);
+      }
+    }
+  };
+
+  refreshInSpace(_ns, {_rootNodeId}, true);
+
+  if (_ns.prefix == "world")
+  {
+    std::vector<uint64_t> worldIds{_rootNodeId};
+    std::unordered_set<uint64_t> wSeen{_rootNodeId};
+    for (size_t idx = 0; idx < worldIds.size(); ++idx)
+    {
+      const uint64_t pid = worldIds[idx];
+      for (const auto &[cid, crec] : _ns.nodes)
+      {
+        if (crec.spec.parent_id == pid && wSeen.insert(cid).second)
+          worldIds.push_back(cid);
+      }
+    }
+    for (auto &[name, space] : this->namespaces_)
+    {
+      if (name != "world")
+        refreshInSpace(space, worldIds, false);
+    }
+  }
+}
+
+void FilamentWebApp::ReattachChildrenOf(
+    NamespaceState &_ns, uint64_t _parentId)
+{
+  if (!this->engine_ || _parentId == 0)
+    return;
+
+  auto reattachInSpace = [&](NamespaceState &_space) {
+    const auto parentEnt = this->ResolveParentEntity(_space, _parentId);
+    if (parentEnt.isNull())
+      return;
+
+    for (auto &[cid, crec] : _space.nodes)
+    {
+      if (crec.spec.parent_id == _parentId && crec.visual)
+      {
+        const gz::math::Vector3d localScale(
+            crec.spec.local_scale.x, crec.spec.local_scale.y,
+            crec.spec.local_scale.z);
+        this->engine_->SetVisualTransform(
+            *crec.visual, parentEnt, FromWirePose(crec.spec.local_pose),
+            localScale);
+        this->RefreshSubtree(_space, cid, false);
+      }
+    }
+
+    for (auto &[lid, lrec] : _space.lights)
+    {
+      if (lrec.spec.parent_id == _parentId && lrec.handle)
+      {
+        this->engine_->SetLightPose(
+            *lrec.handle, parentEnt, FromWirePose(lrec.spec.local_pose));
+      }
+    }
+
+    for (auto &[gid, dgRec] : _space.dynamicGeoms)
+    {
+      if (dgRec.spec.parent_visual_id == _parentId)
+      {
+        if (dgRec.handle)
+          this->engine_->SetDynamicGeomParent(*dgRec.handle, parentEnt);
+        this->RefreshDynamicGeom(_space, dgRec);
+      }
+    }
+
+    for (auto &[sid, srec] : _space.sensors)
+    {
+      if (srec && srec->spec.parent_id == _parentId)
+      {
+        const gz::math::Pose3d swp =
+            this->ComputeNodeWorldPose(_space, _parentId) *
+            FromWirePose(srec->spec.local_pose);
+        srec->lastWorldPose = swp;
+        if (srec->camView)
+          this->engine_->SetCameraWorldPose(*srec->camView, swp);
+      }
+    }
+  };
+
+  reattachInSpace(_ns);
+  if (_ns.prefix == "world")
+  {
+    for (auto &[name, space] : this->namespaces_)
+    {
+      if (name != "world")
+        reattachInSpace(space);
+    }
+  }
 }
 
 gz::math::Pose3d FilamentWebApp::ComputeNodeWorldPose(
@@ -4222,13 +4632,14 @@ void FilamentWebApp::CollectAllActiveVisuals(
   {
     for (auto &[nid, rec] : ns.nodes)
     {
+      if (!rec.visual || !rec.visual->inScene || rec.visual->primSlots.empty())
+        continue;
       if (rec.isGuiOverlay ||
-          (rec.visual && rec.visual->visibilityFlags == 0x1u))
+          fsrv::IsGuiOnlyVisibilityFlags(rec.visual->visibilityFlags))
       {
         continue;
       }
-      if (rec.visual && rec.visual->inScene && !rec.visual->primSlots.empty())
-        _out.push_back(rec.visual.get());
+      _out.push_back(rec.visual.get());
     }
   }
 }
@@ -4243,14 +4654,17 @@ void FilamentWebApp::EnsureTlasBuilt()
   {
     for (auto &[nid, rec] : ns.nodes)
     {
-      if (!rec.visual || !rec.visual->visible)
+      if (!rec.visual)
         continue;
-      if (rec.isGuiOverlay || rec.visual->visibilityFlags == 0x1u)
+      const EffectiveNodeState eff = this->ComputeEffectiveNodeState(ns, rec);
+      if (!eff.visible)
+        continue;
+      if (eff.isGuiOnly && (eff.visFlags & 0x2u) == 0u)
         continue;
       if (rec.visual->blasList.empty())
         continue;
 
-      const gz::math::Matrix4d wm = this->ComputeNodeWorldMatrix(ns, nid);
+      const gz::math::Matrix4d wm = this->ComputeNodeWorldMatrix(ns, nid, true);
       const fsrv::BvhMat4 bvhWm = fsrv::BvhMat4::FromGz(wm);
       const fsrv::BvhMat4 bvhInv = fsrv::BvhMat4::FromGz(wm.Inverse());
       const uint64_t effEntityId = this->ResolveEffectiveEntityId(ns, nid);
@@ -4264,7 +4678,8 @@ void FilamentWebApp::EnsureTlasBuilt()
         inst.worldFromLocal = bvhWm;
         inst.entityId = effEntityId;
         inst.nodeId = nid;
-        inst.visibilityFlags = rec.visual->visibilityFlags;
+        inst.visibilityFlags = eff.visFlags;
+        inst.isGuiOnly = eff.isGuiOnly;
         inst.label = rec.visual->label;
         inst.reflectance = rec.visual->reflectance;
         inst.hasVelocity = rec.hasVelocity;
@@ -4290,6 +4705,50 @@ void FilamentWebApp::EnsureTlasBuilt()
 
         instances.push_back(std::move(inst));
       }
+    }
+
+    for (auto &[gid, dgRec] : ns.dynamicGeoms)
+    {
+      if (!dgRec.handle || !dgRec.handle->visible || !dgRec.handle->triBlas ||
+          dgRec.handle->triBlas->Empty())
+      {
+        continue;
+      }
+      const bool dgGuiOnly =
+          fsrv::IsGuiOnlyVisibilityFlags(dgRec.handle->visibilityFlags);
+      if (dgGuiOnly && (dgRec.handle->visibilityFlags & 0x2u) == 0u)
+        continue;
+      const gz::math::Matrix4d wm =
+          (dgRec.spec.parent_visual_id != 0)
+              ? this->ComputeNodeWorldMatrix(ns, dgRec.spec.parent_visual_id, false)
+              : gz::math::Matrix4d::Identity;
+      const fsrv::BvhMat4 bvhWm = fsrv::BvhMat4::FromGz(wm);
+      const fsrv::BvhMat4 bvhInv = fsrv::BvhMat4::FromGz(wm.Inverse());
+
+      fsrv::TlasInstance inst;
+      inst.nodeId = dgRec.spec.parent_visual_id != 0
+                        ? dgRec.spec.parent_visual_id : gid;
+      inst.entityId = (dgRec.spec.parent_visual_id != 0)
+                          ? this->ResolveEffectiveEntityId(
+                                ns, dgRec.spec.parent_visual_id)
+                          : 0u;
+      inst.visibilityFlags = dgRec.handle->visibilityFlags;
+      inst.isGuiOnly = dgGuiOnly;
+      inst.worldFromLocal = bvhWm;
+      inst.localFromWorld = bvhInv;
+      inst.blas = dgRec.handle->triBlas;
+      inst.name = "dynamic_geom_" + std::to_string(gid);
+
+      const fsrv::BvhAabb &lb = inst.blas->LocalAabb();
+      const float xs[2] = {lb.bmin.x, lb.bmax.x};
+      const float ys[2] = {lb.bmin.y, lb.bmax.y};
+      const float zs[2] = {lb.bmin.z, lb.bmax.z};
+      for (int ix = 0; ix < 2; ++ix)
+        for (int iy = 0; iy < 2; ++iy)
+          for (int iz = 0; iz < 2; ++iz)
+            inst.worldAabb.Expand(bvhWm.TransformPoint({xs[ix], ys[iy], zs[iz]}));
+
+      instances.push_back(std::move(inst));
     }
   }
 

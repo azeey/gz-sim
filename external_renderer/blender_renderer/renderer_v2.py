@@ -221,6 +221,55 @@ _BLENDER_SUPPORTED_FEATURES = (
 _DEFAULT_EXPOSURE_EV100 = 9.7
 _DEFAULT_IBL_LUX = 1000.0
 
+# Gazebo visibility bitmask constants (gz/rendering/RenderTypes.hh)
+GZ_VISIBILITY_GUI = 0x00000001
+GZ_VISIBILITY_SELECTABLE = 0x00000002
+GZ_VISIBILITY_ALL = 0x0FFFFFFF
+GZ_VISIBILITY_SELECTION = 0x10000000
+_GZ_VISIBILITY_GUI_ONLY_BITS = GZ_VISIBILITY_GUI | GZ_VISIBILITY_SELECTABLE
+
+
+def _is_gui_only_flags(flags: int) -> bool:
+    """True when flags only have GUI (0x1) or GUI|SELECTABLE (0x3) bits set."""
+    f = int(flags) & 0xFFFFFFFF
+    return (f & GZ_VISIBILITY_GUI) != 0 and (f & ~_GZ_VISIBILITY_GUI_ONLY_BITS) == 0
+
+
+def _is_non_selectable_gui_only(flags: int) -> bool:
+    """True when flags only have GZ_VISIBILITY_GUI (0x1) and NOT GZ_VISIBILITY_SELECTABLE."""
+    f = int(flags) & 0xFFFFFFFF
+    return (f & GZ_VISIBILITY_GUI) != 0 and (f & ~GZ_VISIBILITY_GUI) == 0
+
+
+def _effective_world_scale(obj: Optional[bpy.types.Object]) -> tuple[float, float, float]:
+    """Compute cumulative absolute scale along the Blender parent chain without forcing a depsgraph rebuild."""
+    sx = sy = sz = 1.0
+    cur = obj
+    for _ in range(64):
+        if cur is None:
+            break
+        try:
+            sc = cur.scale
+            sx *= abs(float(sc[0]))
+            sy *= abs(float(sc[1]))
+            sz *= abs(float(sc[2]))
+            cur = cur.parent
+        except ReferenceError:
+            break
+    return (sx, sy, sz)
+
+
+def _cleanup_materials(mats: list[bpy.types.Material]) -> None:
+    """Remove unreferenced Blender material datablocks safely."""
+    for m in mats:
+        if m is None:
+            continue
+        try:
+            if m.users == 0 and not m.use_fake_user:
+                bpy.data.materials.remove(m)
+        except ReferenceError:
+            pass
+
 
 @contextlib.contextmanager
 def _suppress_stdout(enabled: bool):
@@ -615,6 +664,7 @@ def _build_dynamic_geom_mesh(
     dg: DynamicGeometryUpsert,
     name: str,
     fallback_rgba: tuple[float, float, float, float] = (1.0, 1.0, 1.0, 1.0),
+    scale_hint: float = 1.0,
 ) -> tuple[Optional[bpy.types.Mesh], bool]:
     """Convert DynamicGeometryUpsert into a renderable Blender mesh with vertex Color attribute.
     Returns (mesh, has_alpha_blend).
@@ -631,6 +681,15 @@ def _build_dynamic_geom_mesh(
         cols = np.clip(
             np.nan_to_num(dg.colors[: vcount * 4].reshape((vcount, 4)), nan=1.0), 0.0, 1.0
         ).astype(np.float32)
+        if dg.material_id != 0:
+            fb = np.asarray(fallback_rgba, dtype=np.float32)
+            # If vertex colors are all default white (1,1,1,1) while a non-white
+            # material is bound (e.g. Marker::AddPoint(pt) + SetMaterial), use material RGBA.
+            if bool(np.all(cols > 0.995)) and bool(np.any(fb < 0.995)):
+                cols = np.broadcast_to(fb, (vcount, 4)).copy()
+            elif fb[3] < 0.995 and bool(np.all(cols[:, 3] > 0.995)):
+                # Preserve material transparency when AddPoint passed Diffuse() with alpha=1.0
+                cols[:, 3] = fb[3]
     else:
         cols = np.broadcast_to(np.asarray(fallback_rgba, dtype=np.float32), (vcount, 4)).copy()
 
@@ -651,6 +710,7 @@ def _build_dynamic_geom_mesh(
     cols_lin[:, :3] = np.where(rgb <= 0.04045, rgb / 12.92, np.power((rgb + 0.055) / 1.055, 2.4))
 
     pt = dg.prim_type
+    eff_scale = max(1e-3, float(scale_hint))
 
     if pt in (DYN_LINES, DYN_LINE_STRIP):
         if pt == DYN_LINES:
@@ -690,9 +750,14 @@ def _build_dynamic_geom_mesh(
         u = u / np.maximum(u_len, 1e-6)
         v = np.cross(d_unit, u)
 
-        # Thin 3D prism radius proportional to line_width (clearly visible in EEVEE & Cycles)
+        # Crisp adaptive 3D prism radius: scales down cleanly for small crosshairs
+        # (e.g. COMVisual) and compensates for non-unit parent scale, while keeping
+        # grids, wireboxes, and light rays clearly visible in EEVEE & Cycles.
         lw = max(1.0, float(dg.line_width))
-        rad = min(0.025, max(0.004, lw * 0.003))
+        base_world_rad = min(0.018, max(0.003, lw * 0.0025))
+        world_med_len = float(np.median(lengths)) * eff_scale
+        world_rad = min(base_world_rad, max(0.0008, world_med_len * 0.018))
+        rad = world_rad / eff_scale
         u_r = u * rad
         v_r = v * rad
 
@@ -737,7 +802,7 @@ def _build_dynamic_geom_mesh(
     if pt == DYN_POINTS:
         # Small octahedra (6 verts, 8 tris per point)
         lw = max(1.0, float(dg.line_width))
-        rad = min(0.04, max(0.008, lw * 0.006))
+        rad = min(0.035, max(0.005, lw * 0.005)) / eff_scale
         oct_offs = np.array(
             [
                 [rad, 0.0, 0.0],
@@ -1209,6 +1274,8 @@ class BlenderV2Server:
             m.use_nodes = True
             m.use_backface_culling = False
             m.surface_render_method = "BLENDED" if blended else "DITHERED"
+            if blended and hasattr(m, "use_transparency_overlap"):
+                m.use_transparency_overlap = False
             nt = m.node_tree
             nt.nodes.clear()
             out = nt.nodes.new("ShaderNodeOutputMaterial")
@@ -2161,7 +2228,8 @@ class BlenderV2Server:
         l_max = [-math.inf, -math.inf, -math.inf]
         found = False
 
-        # Walk Blender object subtree starting at root_obj
+        # Walk Blender object subtree starting at root_obj (staying within ns.prefix
+        # so gui/* overlays and DynamicGeometries never bloat world SceneMeta AABBs).
         stack = [rec.root_obj]
         while stack:
             cur = stack.pop()
@@ -2183,7 +2251,9 @@ class BlenderV2Server:
                             l_max[i] = float(pl[i])
                 found = True
             for ch in cur.children:
-                stack.append(ch)
+                info = self._obj_to_node.get(ch.name)
+                if info is not None and info[0] == ns.prefix:
+                    stack.append(ch)
 
         if not found:
             return None, None
@@ -2248,40 +2318,106 @@ class BlenderV2Server:
         return encode_scene_meta_reply(rep, include_local_aabb=True)
 
     @contextlib.contextmanager
-    def _apply_visibility_mask(self, mask: int, for_raycast: bool):
-        """Temporarily hide objects whose visibility_flags do not match `mask`."""
+    def _apply_visibility_mask(
+        self, mask: int, for_raycast: bool, for_sensor: bool = False
+    ):
+        """Temporarily hide objects whose effective visibility_flags do not match `mask`.
+
+        - When `for_sensor=True` (Camera, Depth/RGBD, Thermal, Segmentation, GpuRays):
+          ALWAYS excludes non-world (`gui/*`) overlay namespaces and GUI-only flags
+          (`0x1` / `0x3`), even when `mask == 0xFFFFFFFF` or `0`.
+        - When `for_raycast=True` (RayPick, GpuRays):
+          ALWAYS excludes non-triangle DynamicGeoms (`POINTS`/`LINES`/`LINE_STRIP` 3D
+          prisms) and `gui/*` DynamicGeoms, and hides non-selectable GUI-only (`0x1`)
+          overlays unless the caller exclusively requested `GZ_VISIBILITY_GUI`.
+        """
         hidden: list[tuple[bpy.types.Object, bool]] = []
-        if mask != 0xFFFFFFFF:
-            for ns in self.namespaces.values():
-                for rec in ns.nodes.values():
-                    if (rec.spec.visibility_flags & mask) == 0:
-                        for obj in rec.mesh_objs:
-                            if for_raycast:
-                                prev = bool(obj.hide_viewport)
-                                if not prev:
-                                    obj.hide_viewport = True
-                                    hidden.append((obj, prev))
-                            else:
-                                prev = bool(obj.hide_render)
-                                if not prev:
-                                    obj.hide_render = True
-                                    hidden.append((obj, prev))
-                for drec in ns.dynamic_geoms.values():
-                    if (drec.visibility_flags & mask) == 0 and drec.bl_obj is not None:
-                        obj = drec.bl_obj
-                        if for_raycast:
-                            prev = bool(obj.hide_viewport)
-                            if not prev:
-                                obj.hide_viewport = True
-                                hidden.append((obj, prev))
-                        else:
-                            prev = bool(obj.hide_render)
-                            if not prev:
-                                obj.hide_render = True
-                                hidden.append((obj, prev))
+        disabled_wf: list[tuple[bpy.types.Modifier, bool]] = []
+        raw_mask = (int(mask) & 0xFFFFFFFF) if mask != 0 else 0xFFFFFFFF
+        eff_mask = (raw_mask & ~GZ_VISIBILITY_GUI) if for_sensor else raw_mask
+        want_gui_only_ray = for_raycast and (not for_sensor) and _is_non_selectable_gui_only(eff_mask)
+
+        def _hide_obj(obj: bpy.types.Object) -> None:
+            try:
+                if for_raycast:
+                    prev = bool(obj.hide_viewport)
+                    if not prev:
+                        obj.hide_viewport = True
+                        hidden.append((obj, prev))
+                else:
+                    prev = bool(obj.hide_render)
+                    if not prev:
+                        obj.hide_render = True
+                        hidden.append((obj, prev))
+            except ReferenceError:
+                pass
+
+        for ns in self.namespaces.values():
+            is_overlay_ns = ns.prefix != "world"
+            for rec in ns.nodes.values():
+                if not rec.mesh_objs:
+                    continue
+                eff_flags = self._effective_visibility_flags(ns, rec.spec.node_id)
+                should_hide = False
+                if for_sensor:
+                    if is_overlay_ns or _is_gui_only_flags(eff_flags) or (eff_flags & eff_mask) == 0:
+                        should_hide = True
+                elif for_raycast:
+                    if (eff_flags & eff_mask) == 0:
+                        should_hide = True
+                    elif (not want_gui_only_ray) and _is_non_selectable_gui_only(eff_flags):
+                        should_hide = True
+                else:
+                    if eff_mask != 0xFFFFFFFF and (eff_flags & eff_mask) == 0:
+                        should_hide = True
+                if should_hide:
+                    for obj in rec.mesh_objs:
+                        _hide_obj(obj)
+                elif for_raycast and rec.spec.wireframe:
+                    # Keep wireframe visuals solidly pickable / lidar-hittable instead of
+                    # letting rays pass through hollow WIREFRAME modifier openings!
+                    for obj in rec.mesh_objs:
+                        try:
+                            wf_mod = obj.modifiers.get("_GzWireframe")
+                            if wf_mod is not None and wf_mod.show_viewport:
+                                wf_mod.show_viewport = False
+                                disabled_wf.append((wf_mod, True))
+                        except ReferenceError:
+                            pass
+
+            for drec in ns.dynamic_geoms.values():
+                obj = drec.bl_obj
+                if obj is None:
+                    continue
+                eff_flags = self._effective_dynamic_geom_visibility_flags(ns, drec)
+                is_non_tri = drec.spec.prim_type in (DYN_POINTS, DYN_LINES, DYN_LINE_STRIP)
+                should_hide = False
+                if for_sensor:
+                    if (
+                        is_overlay_ns
+                        or _is_gui_only_flags(eff_flags)
+                        or (eff_flags & eff_mask) == 0
+                        or (for_raycast and is_non_tri)
+                    ):
+                        should_hide = True
+                elif for_raycast:
+                    if is_non_tri or is_overlay_ns or (eff_flags & eff_mask) == 0:
+                        should_hide = True
+                    elif (not want_gui_only_ray) and _is_gui_only_flags(eff_flags):
+                        should_hide = True
+                else:
+                    if eff_mask != 0xFFFFFFFF and (eff_flags & eff_mask) == 0:
+                        should_hide = True
+                if should_hide:
+                    _hide_obj(obj)
         try:
             yield
         finally:
+            for wf_mod, prev_vp in disabled_wf:
+                try:
+                    wf_mod.show_viewport = prev_vp
+                except ReferenceError:
+                    pass
             for obj, prev in hidden:
                 try:
                     if for_raycast:
@@ -2595,9 +2731,15 @@ class BlenderV2Server:
             if rec is None:
                 continue
             self._attach_node_parent_and_pose(ns, rec, node.parent_id, node.local_pose, node.local_scale)
+            self._attach_deferred_dynamic_geoms(ns, node.node_id)
         for node in upserted_nodes:
-            if node.node_id in ns.nodes:
-                self._sync_node_and_descendant_visibility(ns, node.node_id)
+            rec = ns.nodes.get(node.node_id)
+            if rec is None:
+                continue
+            self._sync_node_and_descendant_visibility(ns, node.node_id)
+            self._sync_node_shadows(ns, rec)
+            if rec.spec.wireframe:
+                self._set_node_wireframe(rec, True)
 
         # 4. Transforms (suppress no-op updates so static scenes reach STAGE_DONE!)
         for tf in batch.transforms:
@@ -2702,9 +2844,22 @@ class BlenderV2Server:
     ) -> None:
         if spec.material_id == 0:
             return
-        self._destroy_material(ns, spec.material_id)
 
-        mat = bpy.data.materials.new(name=f"gz_{ns.prefix}_mat_{spec.material_id}")
+        # Reuse existing bpy.types.Material datablock in place on re-upsert so every
+        # already-bound NodeRecord & DynamicGeometry sees mutations immediately!
+        old_rec = ns.materials.get(spec.material_id)
+        reused = False
+        mat: Optional[bpy.types.Material] = None
+        if old_rec is not None and old_rec.bl_mat is not None:
+            try:
+                _ = old_rec.bl_mat.name
+                mat = old_rec.bl_mat
+                reused = True
+            except ReferenceError:
+                mat = None
+        if mat is None:
+            mat = bpy.data.materials.new(name=f"gz_{ns.prefix}_mat_{spec.material_id}")
+
         mat.use_nodes = True
         mat.use_backface_culling = not spec.double_sided
         nt = mat.node_tree
@@ -2717,27 +2872,75 @@ class BlenderV2Server:
         em_lin = _srgb_to_linear_rgb(spec.emissive)
         transp = max(0.0, min(1.0, float(spec.transparency)))
         alpha_val = 1.0 - transp
-        if spec.alpha_mode == ALPHA_BLEND and spec.diffuse[3] < 0.995:
-            alpha_val = min(alpha_val, max(0.0, min(1.0, float(spec.diffuse[3]))))
-        if alpha_val < 0.995 or spec.alpha_mode == ALPHA_BLEND:
-            mat.surface_render_method = "BLENDED"
-        else:
-            mat.surface_render_method = "DITHERED"
+        # Honor diffuse[3] alpha even when transparency == 0 or alpha_mode != ALPHA_BLEND
+        # (e.g. Default/TransPurple used by InertiaVisual, Default/TransRed/Green/Blue).
+        diff_a = max(0.0, min(1.0, float(spec.diffuse[3])))
+        if diff_a < 0.995:
+            alpha_val = min(alpha_val, diff_a)
+        is_blended = (alpha_val < 0.995) or (spec.alpha_mode == ALPHA_BLEND)
+        mat.surface_render_method = "BLENDED" if is_blended else "DITHERED"
+        if hasattr(mat, "use_transparency_overlap"):
+            mat.use_transparency_overlap = bool(spec.depth_write_enabled)
 
         if not spec.lighting_enabled:
+            # Unlit emission shader: fall back to emissive when diffuse is black,
+            # and support albedo_map + texture/scalar alpha cleanly.
+            unlit_lin = diff_lin
+            if max(diff_lin) < 1e-4 and max(em_lin) >= 1e-4:
+                unlit_lin = em_lin
+
             em = nt.nodes.new("ShaderNodeEmission")
-            em.inputs["Color"].default_value = (*diff_lin, 1.0)
+            em.inputs["Color"].default_value = (*unlit_lin, 1.0)
             em.inputs["Strength"].default_value = 1.0
-            if alpha_val < 0.995:
+
+            albedo_img = self._load_texture(spec.albedo_map, asset_roots, "sRGB")
+            alpha_sock = None
+            if albedo_img is not None:
+                tex_bc = nt.nodes.new("ShaderNodeTexImage")
+                tex_bc.location = (-380, 200)
+                tex_bc.image = albedo_img
+                if (
+                    abs(unlit_lin[0] - 1.0) > 0.01
+                    or abs(unlit_lin[1] - 1.0) > 0.01
+                    or abs(unlit_lin[2] - 1.0) > 0.01
+                ):
+                    mix_tint = nt.nodes.new("ShaderNodeMix")
+                    mix_tint.data_type = "RGBA"
+                    mix_tint.blend_type = "MULTIPLY"
+                    mix_tint.inputs[0].default_value = 1.0
+                    mix_tint.inputs[7].default_value = (*unlit_lin, 1.0)
+                    nt.links.new(tex_bc.outputs["Color"], mix_tint.inputs[6])
+                    nt.links.new(mix_tint.outputs[2], em.inputs["Color"])
+                else:
+                    nt.links.new(tex_bc.outputs["Color"], em.inputs["Color"])
+
+                if spec.alpha_mode in (ALPHA_MASK, ALPHA_BLEND):
+                    if alpha_val < 0.995:
+                        amul = nt.nodes.new("ShaderNodeMath")
+                        amul.operation = "MULTIPLY"
+                        amul.use_clamp = True
+                        amul.inputs[1].default_value = alpha_val
+                        nt.links.new(tex_bc.outputs["Alpha"], amul.inputs[0])
+                        alpha_sock = amul.outputs["Value"]
+                    else:
+                        alpha_sock = tex_bc.outputs["Alpha"]
+
+            if alpha_sock is not None or alpha_val < 0.995:
                 tr = nt.nodes.new("ShaderNodeBsdfTransparent")
                 mix = nt.nodes.new("ShaderNodeMixShader")
-                mix.inputs["Fac"].default_value = alpha_val
+                if alpha_sock is not None:
+                    nt.links.new(alpha_sock, mix.inputs["Fac"])
+                else:
+                    mix.inputs["Fac"].default_value = alpha_val
                 nt.links.new(tr.outputs["BSDF"], mix.inputs[1])
                 nt.links.new(em.outputs["Emission"], mix.inputs[2])
                 nt.links.new(mix.outputs["Shader"], out.inputs["Surface"])
             else:
                 nt.links.new(em.outputs["Emission"], out.inputs["Surface"])
+
             ns.materials[spec.material_id] = _MaterialRecord(spec=spec, bl_mat=mat)
+            if reused:
+                self._refresh_material_dependents(ns, spec.material_id)
             return
 
         bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
@@ -2866,6 +3069,23 @@ class BlenderV2Server:
                 bsdf.inputs[bsocket].default_value = max(lo, min(hi, val))
 
         ns.materials[spec.material_id] = _MaterialRecord(spec=spec, bl_mat=mat)
+        if reused:
+            self._refresh_material_dependents(ns, spec.material_id)
+
+    def _refresh_material_dependents(self, ns: _NamespaceState, mat_id: int) -> None:
+        """Propagate live MaterialUpsert re-upserts to bound nodes (shadows/overrides) and DynamicGeoms."""
+        spaces = list(self.namespaces.values()) if ns.prefix == "world" else [ns]
+        for sp in spaces:
+            for rec in sp.nodes.values():
+                if rec.spec.material_id == mat_id:
+                    self._sync_node_shadows(sp, rec)
+                    if rec.override_materials and rec.spec.transparency > 0.001:
+                        self._set_node_transparency(rec, rec.spec.transparency)
+            for gid, drec in list(sp.dynamic_geoms.items()):
+                if drec.spec.material_id == mat_id and (
+                    drec.spec.colors is None or drec.spec.colors.size == 0
+                ):
+                    self._upsert_dynamic_geom(sp, drec.spec)
 
     def _destroy_material(self, ns: _NamespaceState, mat_id: int) -> None:
         rec = ns.materials.pop(mat_id, None)
@@ -3113,6 +3333,9 @@ class BlenderV2Server:
             # World nodes can have children in world or in gui/* overlay namespaces
             spaces = list(self.namespaces.values()) if cur_ns.prefix == "world" else [cur_ns]
             for sp in spaces:
+                if sp is not cur_ns and cur_id in sp.nodes:
+                    # sp defines its own local node with this ID, shadowing world
+                    continue
                 for drec in sp.dynamic_geoms.values():
                     if drec.spec.parent_visual_id == cur_id and drec.bl_obj is not None:
                         try:
@@ -3123,6 +3346,128 @@ class BlenderV2Server:
                 for cid, crec in sp.nodes.items():
                     if crec.spec.parent_id == cur_id:
                         queue.append((sp, cid))
+
+    def _effective_visibility_flags(self, ns: _NamespaceState, node_id: int) -> int:
+        """Bitwise AND of visibility_flags along node_id and all ancestor nodes."""
+        cur_ns = ns
+        cur_id = node_id
+        eff = 0xFFFFFFFF
+        seen: set[tuple[str, int]] = set()
+        for _ in range(64):
+            if cur_id == 0:
+                break
+            resolved = self._resolve_node_record(cur_ns, cur_id)
+            if resolved is None:
+                break
+            cur_ns, rec = resolved
+            key = (cur_ns.prefix, cur_id)
+            if key in seen:
+                break
+            seen.add(key)
+            eff &= int(rec.spec.visibility_flags) & 0xFFFFFFFF
+            cur_id = rec.spec.parent_id
+        return eff
+
+    def _effective_dynamic_geom_visibility_flags(
+        self, ns: _NamespaceState, drec: _DynamicGeomRecord
+    ) -> int:
+        """Effective visibility_flags for a DynamicGeometry, inheriting its parent chain."""
+        eff = int(drec.visibility_flags) & 0xFFFFFFFF
+        if drec.spec.parent_visual_id != 0:
+            resolved = self._resolve_node_record(ns, drec.spec.parent_visual_id)
+            if resolved is not None:
+                eff &= self._effective_visibility_flags(resolved[0], drec.spec.parent_visual_id)
+        return eff
+
+    def _should_cast_shadows(self, ns: _NamespaceState, rec: _NodeRecord) -> bool:
+        """True iff this node should cast shadows into the scene."""
+        if rec.spec.geom_kind == GEOM_TEXT:
+            return False
+        if ns.prefix != "world":
+            return False
+        if _is_gui_only_flags(self._effective_visibility_flags(ns, rec.spec.node_id)):
+            return False
+        if not rec.spec.cast_shadows:
+            return False
+        if self._is_node_depth_check_disabled(ns, rec):
+            return False
+        if rec.spec.transparency > 0.001:
+            return False
+        if rec.spec.material_id != 0:
+            mat_rec = self._resolve_material_record(ns, rec.spec.material_id)
+            if mat_rec is not None:
+                if not mat_rec.spec.cast_shadows:
+                    return False
+                if mat_rec.spec.transparency > 0.001 or mat_rec.spec.diffuse[3] < 0.995:
+                    return False
+        return True
+
+    def _sync_node_shadows(self, ns: _NamespaceState, rec: _NodeRecord) -> None:
+        cast = self._should_cast_shadows(ns, rec)
+        for mobj in rec.mesh_objs:
+            try:
+                mobj.visible_shadow = cast and (mobj.type == "MESH")
+            except ReferenceError:
+                pass
+
+    def _collect_descendant_nodes(
+        self, ns: _NamespaceState, root_node_id: int
+    ) -> list[_NodeRecord]:
+        """Collect root_node_id and all descendant NodeRecords within the SAME namespace."""
+        out: list[_NodeRecord] = []
+        queue: list[int] = [root_node_id]
+        visited: set[int] = set()
+        while queue:
+            cur_id = queue.pop(0)
+            if cur_id in visited:
+                continue
+            visited.add(cur_id)
+            rec = ns.nodes.get(cur_id)
+            if rec is None:
+                continue
+            out.append(rec)
+            for cid, crec in ns.nodes.items():
+                if crec.spec.parent_id == cur_id and cid not in visited:
+                    queue.append(cid)
+        return out
+
+    def _attach_deferred_dynamic_geoms(self, ns: _NamespaceState, node_id: int) -> None:
+        """Attach any child NodeRecords or DynamicGeometries waiting on parent node_id."""
+        rec = ns.nodes.get(node_id)
+        if rec is None or rec.root_obj is None:
+            return
+        eff_vis = self._effective_node_visible(ns, node_id)
+        spaces = list(self.namespaces.values()) if ns.prefix == "world" else [ns]
+        for sp in spaces:
+            if sp is not ns and node_id in sp.nodes:
+                continue
+            for cid, crec in sp.nodes.items():
+                if crec.spec.parent_id == node_id and crec.root_obj is not None and crec.root_obj.parent is None:
+                    try:
+                        crec.root_obj.parent = rec.root_obj
+                        crec.root_obj.matrix_parent_inverse = Matrix.Identity(4)
+                        self._sync_node_shadows(sp, crec)
+                        if crec.spec.wireframe:
+                            self._set_node_wireframe(crec, True)
+                    except ReferenceError:
+                        pass
+            for gid, drec in list(sp.dynamic_geoms.items()):
+                if drec.spec.parent_visual_id != node_id or drec.bl_obj is None:
+                    continue
+                try:
+                    was_unattached = drec.bl_obj.parent is None
+                    if drec.bl_obj.parent != rec.root_obj:
+                        drec.bl_obj.parent = rec.root_obj
+                        drec.bl_obj.matrix_parent_inverse = Matrix.Identity(4)
+                    if was_unattached and drec.spec.prim_type in (DYN_LINES, DYN_LINE_STRIP, DYN_POINTS):
+                        sx, sy, sz = _effective_world_scale(rec.root_obj)
+                        if abs(max(sx, sy, sz) - 1.0) > 0.05 or abs(min(sx, sy, sz) - 1.0) > 0.05:
+                            self._upsert_dynamic_geom(sp, drec.spec)
+                            continue
+                    drec.bl_obj.hide_render = not eff_vis
+                    drec.bl_obj.hide_viewport = not eff_vis
+                except ReferenceError:
+                    pass
 
     def _resolve_parent_obj(self, ns: _NamespaceState, parent_id: int) -> Optional[bpy.types.Object]:
         resolved = self._resolve_node_record(ns, parent_id)
@@ -3149,12 +3494,9 @@ class BlenderV2Server:
         obj.location = (local_pose.px, local_pose.py, local_pose.pz)
         obj.rotation_mode = "QUATERNION"
         obj.rotation_quaternion = _pose_to_quat(local_pose)
-        gs = _geom_scale_for_node(rec.spec)
-        obj.scale = (
-            local_scale[0] * gs[0],
-            local_scale[1] * gs[1],
-            local_scale[2] * gs[2],
-        )
+        # Keep geom_scale strictly on the child mesh object (never root_obj) so
+        # attached child visuals and DynamicGeoms are never distorted!
+        obj.scale = (local_scale[0], local_scale[1], local_scale[2])
 
     def _tag_sensor_metadata_on_obj(self, obj: bpy.types.Object, spec: NodeUpsert) -> None:
         """Store temperature, has_temperature, semantic label, and instance_id on Object.color & pass_index."""
@@ -3181,7 +3523,7 @@ class BlenderV2Server:
                     if ch not in owned_meshes:
                         ch.parent = None
                         detached_children.append(ch)
-            self._destroy_node(ns, spec.node_id)
+            self._destroy_node(ns, spec.node_id, preserve_children=True)
 
         uid = self._uid
         self._uid += 1
@@ -3196,15 +3538,35 @@ class BlenderV2Server:
         gk = spec.geom_kind
         if gk in (GEOM_BOX, GEOM_SPHERE, GEOM_CYLINDER, GEOM_CONE, GEOM_PLANE):
             mesh = self._unit_meshes[gk]
-            root_obj = bpy.data.objects.new(base_name, mesh)
-            ns.collection.objects.link(root_obj)
+            gs = _geom_scale_for_node(spec)
+            has_geom_scale = (
+                abs(gs[0] - 1.0) > 1e-6
+                or abs(gs[1] - 1.0) > 1e-6
+                or abs(gs[2] - 1.0) > 1e-6
+            )
+            if has_geom_scale:
+                # Separate primitive geom_scale onto a child mesh object so root_obj
+                # carries ONLY local_pose & local_scale (preventing distortion of
+                # attached child visuals & DynamicGeoms!).
+                root_obj = bpy.data.objects.new(base_name, None)
+                root_obj.empty_display_size = 0.02
+                ns.collection.objects.link(root_obj)
+                mobj = bpy.data.objects.new(f"{base_name}_geom", mesh)
+                ns.collection.objects.link(mobj)
+                mobj.parent = root_obj
+                mobj.matrix_parent_inverse = Matrix.Identity(4)
+                mobj.scale = gs
+            else:
+                root_obj = bpy.data.objects.new(base_name, mesh)
+                ns.collection.objects.link(root_obj)
+                mobj = root_obj
             mat_to_use = explicit_mat or self._default_pbr_mat
             # Use object-level material slot so shared unit mesh supports unique materials per object!
-            if len(root_obj.data.materials) == 0:
-                root_obj.data.materials.append(self._default_pbr_mat)
-            root_obj.material_slots[0].link = "OBJECT"
-            root_obj.material_slots[0].material = mat_to_use
-            mesh_objs.append(root_obj)
+            if len(mobj.data.materials) == 0:
+                mobj.data.materials.append(self._default_pbr_mat)
+            mobj.material_slots[0].link = "OBJECT"
+            mobj.material_slots[0].material = mat_to_use
+            mesh_objs.append(mobj)
 
         elif gk == GEOM_CAPSULE:
             mesh = self._get_capsule_mesh(spec.geom_params[0], spec.geom_params[1])
@@ -3284,8 +3646,12 @@ class BlenderV2Server:
                 curve.size = spec.geom_params[0]
             root_obj = bpy.data.objects.new(base_name, curve)
             ns.collection.objects.link(root_obj)
-            if explicit_mat is not None:
-                curve.materials.append(explicit_mat)
+            mat_to_use = explicit_mat or self._default_pbr_mat
+            if len(curve.materials) == 0:
+                curve.materials.append(mat_to_use)
+            root_obj.material_slots[0].link = "OBJECT"
+            root_obj.material_slots[0].material = mat_to_use
+            mesh_objs.append(root_obj)
 
         else:
             root_obj = bpy.data.objects.new(base_name, None)
@@ -3305,25 +3671,11 @@ class BlenderV2Server:
             self._obj_to_node[mobj.name] = (ns.prefix, spec.node_id)
             self._tag_sensor_metadata_on_obj(mobj, spec)
             rec.orig_materials[mobj.name] = [slot.material for slot in mobj.material_slots]
-            mobj.visible_shadow = bool(spec.cast_shadows) and bool(spec.depth_check_enabled)
             mobj.hide_render = not spec.visible
             mobj.hide_viewport = not spec.visible
 
         root_obj.hide_render = not spec.visible
         root_obj.hide_viewport = not spec.visible
-        if spec.wireframe:
-            self._set_node_wireframe(rec, True)
-        # explicit_mat already encodes its MaterialUpsert.transparency; only
-        # apply a per-node transparency override when there is no explicit
-        # material (e.g. embedded glTF materials) or when spec.transparency
-        # explicitly differs from the assigned material's transparency.
-        mat_transp = (
-            float(explicit_mat_rec.spec.transparency) if explicit_mat_rec is not None else 0.0
-        )
-        if spec.transparency > 0.001 and (
-            explicit_mat_rec is None or abs(float(spec.transparency) - mat_transp) > 0.001
-        ):
-            self._set_node_transparency(rec, spec.transparency)
 
         # Reattach preserved children
         for ch in detached_children:
@@ -3333,13 +3685,35 @@ class BlenderV2Server:
         self._attach_node_parent_and_pose(ns, rec, spec.parent_id, spec.local_pose, spec.local_scale)
 
         ns.nodes[spec.node_id] = rec
-        self._sync_node_and_descendant_visibility(ns, spec.node_id)
         if spec.entity_id != 0:
             vec = ns.entity_to_nodes.setdefault(spec.entity_id, [])
             if spec.node_id not in vec:
                 vec.append(spec.node_id)
 
-    def _destroy_node(self, ns: _NamespaceState, node_id: int) -> None:
+        if spec.wireframe:
+            self._set_node_wireframe(rec, True)
+        # explicit_mat already encodes its MaterialUpsert.transparency & diffuse[3];
+        # only apply a per-node transparency override when there is no explicit
+        # material (e.g. embedded glTF materials) or when spec.transparency
+        # explicitly differs from the assigned material's effective transparency.
+        mat_transp = 0.0
+        if explicit_mat_rec is not None:
+            mat_transp = max(
+                float(explicit_mat_rec.spec.transparency),
+                1.0 - max(0.0, min(1.0, float(explicit_mat_rec.spec.diffuse[3]))),
+            )
+        if spec.transparency > 0.001 and (
+            explicit_mat_rec is None or abs(float(spec.transparency) - mat_transp) > 0.001
+        ):
+            self._set_node_transparency(rec, spec.transparency)
+
+        self._attach_deferred_dynamic_geoms(ns, spec.node_id)
+        self._sync_node_shadows(ns, rec)
+        self._sync_node_and_descendant_visibility(ns, spec.node_id)
+
+    def _destroy_node(
+        self, ns: _NamespaceState, node_id: int, *, preserve_children: bool = False
+    ) -> None:
         rec = ns.nodes.pop(node_id, None)
         if rec is None:
             return
@@ -3350,6 +3724,25 @@ class BlenderV2Server:
                     vec.remove(node_id)
                 if not vec:
                     ns.entity_to_nodes.pop(rec.spec.entity_id, None)
+
+        if not preserve_children:
+            # Clean up same-namespace child DynamicGeoms, and hide cross-namespace
+            # overlays attached to this node so they never float orphaned at (0,0,0).
+            for gid, drec in list(ns.dynamic_geoms.items()):
+                if drec.spec.parent_visual_id == node_id:
+                    self._destroy_dynamic_geom(ns, gid)
+            if ns.prefix == "world":
+                for sp in self.namespaces.values():
+                    if sp.prefix == "world" or node_id in sp.nodes:
+                        continue
+                    for drec in sp.dynamic_geoms.values():
+                        if drec.spec.parent_visual_id == node_id and drec.bl_obj is not None:
+                            try:
+                                drec.bl_obj.parent = None
+                                drec.bl_obj.hide_render = True
+                                drec.bl_obj.hide_viewport = True
+                            except ReferenceError:
+                                pass
 
         owned_meshes = set(rec.mesh_objs)
         if rec.root_obj is not None:
@@ -3364,12 +3757,7 @@ class BlenderV2Server:
             if mobj != rec.root_obj:
                 self._remove_blender_object(mobj)
         self._remove_blender_object(rec.root_obj)
-        for om in rec.override_materials:
-            try:
-                if om.users == 0:
-                    bpy.data.materials.remove(om)
-            except ReferenceError:
-                pass
+        _cleanup_materials(rec.override_materials)
         rec.override_materials.clear()
 
     def _apply_transform(self, ns: _NamespaceState, tf: TransformUpdate) -> bool:
@@ -3377,10 +3765,11 @@ class BlenderV2Server:
         rec = ns.nodes.get(tf.node_id)
         if rec is not None:
             parent_changed = tf.reparent and (rec.spec.parent_id != tf.parent_id)
+            scale_changed = _vec3_changed(rec.spec.local_scale, tf.local_scale)
             changed = (
                 parent_changed
                 or _pose_changed(rec.spec.local_pose, tf.local_pose)
-                or _vec3_changed(rec.spec.local_scale, tf.local_scale)
+                or scale_changed
             )
             rec.linear_velocity = tf.linear_velocity
             rec.angular_velocity = tf.angular_velocity
@@ -3393,8 +3782,14 @@ class BlenderV2Server:
             self._attach_node_parent_and_pose(
                 ns, rec, rec.spec.parent_id, tf.local_pose, tf.local_scale
             )
+            if scale_changed or parent_changed:
+                for drec in self._collect_descendant_nodes(ns, tf.node_id):
+                    if drec.spec.wireframe:
+                        self._set_node_wireframe(drec, True)
             if tf.reparent:
                 self._sync_node_and_descendant_visibility(ns, tf.node_id)
+                for drec in self._collect_descendant_nodes(ns, tf.node_id):
+                    self._sync_node_shadows(ns, drec)
             return True
 
         lrec = ns.lights.get(tf.node_id)
@@ -3654,17 +4049,35 @@ class BlenderV2Server:
         self._destroy_dynamic_geom(ns, dg.geom_id)
 
         fallback_rgba = (1.0, 1.0, 1.0, 1.0)
-        mat_rec = ns.materials.get(dg.material_id) if dg.material_id != 0 else None
-        if mat_rec is None and dg.material_id != 0 and ns.prefix != "world":
-            wns = self.namespaces.get("world")
-            if wns is not None:
-                mat_rec = wns.materials.get(dg.material_id)
+        mat_rec = self._resolve_material_record(ns, dg.material_id) if dg.material_id != 0 else None
         if mat_rec is not None:
             d = mat_rec.spec.diffuse
-            fallback_rgba = (d[0], d[1], d[2], max(0.0, min(1.0, 1.0 - mat_rec.spec.transparency)))
+            e = mat_rec.spec.emissive
+            if max(d[0], d[1], d[2]) < 1e-4 and max(e[0], e[1], e[2]) >= 1e-4:
+                rgb = (e[0], e[1], e[2])
+            else:
+                rgb = (d[0], d[1], d[2])
+            alpha = max(0.0, min(1.0, 1.0 - float(mat_rec.spec.transparency)))
+            diff_a = max(0.0, min(1.0, float(d[3])))
+            if diff_a < 0.995:
+                alpha = min(alpha, diff_a)
+            fallback_rgba = (rgb[0], rgb[1], rgb[2], alpha)
+
+        resolved_parent = (
+            self._resolve_node_record(ns, dg.parent_visual_id)
+            if dg.parent_visual_id != 0
+            else None
+        )
+        scale_hint = 1.0
+        if resolved_parent is not None and resolved_parent[1].root_obj is not None:
+            sx, sy, sz = _effective_world_scale(resolved_parent[1].root_obj)
+            scale_hint = max(1e-3, (sx * sy * sz) ** (1.0 / 3.0))
 
         mesh, has_alpha = _build_dynamic_geom_mesh(
-            dg, f"gz_{ns.prefix}_dyn_{dg.geom_id}_{self._uid}", fallback_rgba
+            dg,
+            f"gz_{ns.prefix}_dyn_{dg.geom_id}_{self._uid}",
+            fallback_rgba,
+            scale_hint=scale_hint,
         )
         self._uid += 1
         if mesh is None:
@@ -3673,6 +4086,9 @@ class BlenderV2Server:
         obj = bpy.data.objects.new(f"gz_{ns.prefix}_dyn_{dg.geom_id}", mesh)
         ns.collection.objects.link(obj)
         obj.visible_shadow = False
+        # Clear sensor metadata so DynamicGeoms never emit fake Thermal (1.0K) or Seg (label=1) values!
+        obj.color = (0.0, 0.0, 0.0, 0.0)
+        obj.pass_index = 0
 
         if dg.prim_type in (DYN_TRIANGLES, DYN_TRIANGLE_STRIP, DYN_TRIANGLE_FAN) and (
             dg.colors is None or dg.colors.size == 0
@@ -3684,14 +4100,16 @@ class BlenderV2Server:
         vis_flags = 0xFFFFFFFF
         eff_vis = True
         if dg.parent_visual_id != 0:
-            resolved_parent = self._resolve_node_record(ns, dg.parent_visual_id)
             if resolved_parent is not None:
                 p_ns, parent_rec = resolved_parent
                 if parent_rec.root_obj is not None:
                     obj.parent = parent_rec.root_obj
                     obj.matrix_parent_inverse = Matrix.Identity(4)
-                vis_flags = parent_rec.spec.visibility_flags
+                vis_flags = self._effective_visibility_flags(p_ns, dg.parent_visual_id)
                 eff_vis = self._effective_node_visible(p_ns, dg.parent_visual_id)
+            else:
+                # Parent visual hasn't arrived yet; keep hidden until deferred attachment!
+                eff_vis = False
 
         obj.hide_render = not eff_vis
         obj.hide_viewport = not eff_vis
@@ -3709,15 +4127,49 @@ class BlenderV2Server:
     # VisualFlagsUpdate (Preserves Existing Materials & Textures!)
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _compute_wireframe_thickness(obj: bpy.types.Object) -> float:
+        """Compute scale- and density-normalized local wireframe modifier thickness."""
+        sx, sy, sz = _effective_world_scale(obj)
+        try:
+            bb = obj.bound_box
+            xs = [float(c[0]) for c in bb]
+            ys = [float(c[1]) for c in bb]
+            zs = [float(c[2]) for c in bb]
+            lx = max(xs) - min(xs)
+            ly = max(ys) - min(ys)
+            lz = max(zs) - min(zs)
+        except Exception:
+            lx = ly = lz = 1.0
+
+        w_dims = (lx * sx, ly * sy, lz * sz)
+        pos_w_dims = [d for d in w_dims if d > 1e-4]
+        min_w_dim = min(pos_w_dims) if pos_w_dims else 1.0
+        max_w_dim = max(pos_w_dims) if pos_w_dims else 1.0
+        n_polys = len(obj.data.polygons) if (obj.data is not None and hasattr(obj.data, "polygons")) else 0
+
+        if n_polys > 2000:
+            target_world = min(0.004, max(0.0005, max_w_dim * 0.0025))
+        elif n_polys > 200:
+            target_world = min(0.008, max(0.001, min_w_dim * 0.012))
+        else:
+            target_world = min(0.025, max(0.002, min(min_w_dim * 0.03, max_w_dim * 0.012)))
+
+        active_scales = [s for s, ld in zip((sx, sy, sz), (lx, ly, lz)) if ld > 1e-4]
+        ref_scale = max(active_scales) if active_scales else max(sx, sy, sz, 1e-4)
+        return max(1e-5, target_world / max(1e-4, ref_scale))
+
     def _set_node_wireframe(self, rec: _NodeRecord, enabled: bool) -> None:
         for obj in rec.mesh_objs:
+            if obj.type != "MESH":
+                continue
             existing = obj.modifiers.get("_GzWireframe")
             if enabled:
-                if existing is None:
-                    mod = obj.modifiers.new(name="_GzWireframe", type="WIREFRAME")
-                    mod.thickness = 0.015
-                    mod.use_replace = True
-                    mod.use_even_offset = True
+                mod = existing if existing is not None else obj.modifiers.new(name="_GzWireframe", type="WIREFRAME")
+                mod.thickness = self._compute_wireframe_thickness(obj)
+                mod.use_replace = True
+                mod.use_even_offset = False
+                mod.use_boundary = True
             else:
                 if existing is not None:
                     obj.modifiers.remove(existing)
@@ -3732,6 +4184,8 @@ class BlenderV2Server:
             cloned = self._default_pbr_mat.copy()
         cloned.use_nodes = True
         cloned.surface_render_method = "BLENDED" if alpha_val < 0.995 else "DITHERED"
+        if hasattr(cloned, "use_transparency_overlap") and alpha_val < 0.995:
+            cloned.use_transparency_overlap = False
         nt = cloned.node_tree
         bsdf = None
         out_node = None
@@ -3777,13 +4231,9 @@ class BlenderV2Server:
         return cloned
 
     def _set_node_transparency(self, rec: _NodeRecord, transparency: float) -> None:
-        # Clean previous override clones
-        for om in rec.override_materials:
-            try:
-                if om.users == 0:
-                    bpy.data.materials.remove(om)
-            except ReferenceError:
-                pass
+        # Defer cleanup of previous override clones until AFTER slots are reassigned,
+        # otherwise om.users is still > 0 and bpy.data.materials.remove() never frees them!
+        prev_overrides = list(rec.override_materials)
         rec.override_materials.clear()
 
         if transparency <= 0.001:
@@ -3794,6 +4244,7 @@ class BlenderV2Server:
                     if idx < len(origs):
                         slot.link = "OBJECT"
                         slot.material = origs[idx]
+            _cleanup_materials(prev_overrides)
             return
 
         for obj in rec.mesh_objs:
@@ -3809,13 +4260,25 @@ class BlenderV2Server:
                 slot.link = "OBJECT"
                 slot.material = cloned
                 rec.override_materials.append(cloned)
+        _cleanup_materials(prev_overrides)
 
     def _apply_visual_flags(self, ns: _NamespaceState, vf: VisualFlagsUpdate) -> None:
         if vf.mask_bits == 0:
             return
 
+        # Prefer visual_id first (exact visual target from RemoteVisual::SetWireframe /
+        # SetVisible / SetMaterial / SetVisibilityFlags); fall back to entity_id when
+        # visual_id == 0 (or not found, e.g. entity-wide RenderUtil::SetRemoteVisualFlags).
         targets: list[_NodeRecord] = []
-        if vf.entity_id != 0:
+        if vf.visual_id != 0:
+            if vf.visual_id in ns.nodes:
+                targets.append(ns.nodes[vf.visual_id])
+            elif ns.prefix != "world":
+                wns = self.namespaces.get("world")
+                if wns is not None and vf.visual_id in wns.nodes:
+                    targets.append(wns.nodes[vf.visual_id])
+
+        if not targets and vf.entity_id != 0:
             def collect(space: _NamespaceState):
                 for nid in space.entity_to_nodes.get(vf.entity_id, ()):
                     if nid in space.nodes:
@@ -3827,66 +4290,81 @@ class BlenderV2Server:
                 if wns is not None:
                     collect(wns)
 
-        if not targets and vf.visual_id != 0:
-            if vf.visual_id in ns.nodes:
-                targets.append(ns.nodes[vf.visual_id])
-            elif ns.prefix != "world":
-                wns = self.namespaces.get("world")
-                if wns is not None and vf.visual_id in wns.nodes:
-                    targets.append(wns.nodes[vf.visual_id])
-
         for rec in targets:
             rec_ns = self.namespaces.get(rec.namespace_prefix, ns)
+            subtree = self._collect_descendant_nodes(rec_ns, rec.spec.node_id)
+            target_is_gui = _is_gui_only_flags(
+                self._effective_visibility_flags(rec_ns, rec.spec.node_id)
+            )
+            # When cascading visual style overrides (wireframe/transparency/material/
+            # shadows/depth_check) from a non-GUI world node, never clobber GUI-only
+            # debug children (e.g. COMVisual/InertiaVisual in Standalone mode).
+            eff_subtree = [
+                nrec
+                for nrec in subtree
+                if nrec is rec
+                or target_is_gui
+                or not _is_gui_only_flags(nrec.spec.visibility_flags)
+            ]
+
             if vf.mask_bits & VFLAG_VISIBILITY_MASK:
-                rec.spec.visibility_flags = vf.visibility_mask
-                spaces = list(self.namespaces.values()) if rec_ns.prefix == "world" else [rec_ns]
-                for sp in spaces:
-                    for drec in sp.dynamic_geoms.values():
-                        if drec.spec.parent_visual_id == rec.spec.node_id:
+                for nrec in subtree:
+                    nrec.spec.visibility_flags = vf.visibility_mask
+                    for drec in rec_ns.dynamic_geoms.values():
+                        if drec.spec.parent_visual_id == nrec.spec.node_id:
                             drec.visibility_flags = vf.visibility_mask
+                    self._sync_node_shadows(rec_ns, nrec)
             if vf.mask_bits & VFLAG_VISIBLE:
                 rec.spec.visible = vf.visible
                 self._sync_node_and_descendant_visibility(rec_ns, rec.spec.node_id)
             if vf.mask_bits & VFLAG_WIREFRAME:
-                rec.spec.wireframe = vf.wireframe
-                self._set_node_wireframe(rec, vf.wireframe)
+                for nrec in eff_subtree:
+                    nrec.spec.wireframe = vf.wireframe
+                    self._set_node_wireframe(nrec, vf.wireframe)
             if vf.mask_bits & VFLAG_CAST_SHADOWS:
-                rec.spec.cast_shadows = vf.cast_shadows
-                for mobj in rec.mesh_objs:
-                    mobj.visible_shadow = bool(vf.cast_shadows) and bool(rec.spec.depth_check_enabled)
+                for nrec in eff_subtree:
+                    nrec.spec.cast_shadows = vf.cast_shadows
+                    self._sync_node_shadows(rec_ns, nrec)
             if vf.mask_bits & VFLAG_DEPTH_CHECK:
-                rec.spec.depth_check_enabled = vf.depth_check_enabled
-                for mobj in rec.mesh_objs:
-                    mobj.visible_shadow = bool(rec.spec.cast_shadows) and bool(vf.depth_check_enabled)
+                for nrec in eff_subtree:
+                    nrec.spec.depth_check_enabled = vf.depth_check_enabled
+                    self._sync_node_shadows(rec_ns, nrec)
             assigned_mat_rec: Optional[_MaterialRecord] = None
             if (vf.mask_bits & VFLAG_MATERIAL) and vf.material_id != 0:
                 assigned_mat_rec = self._resolve_material_record(ns, vf.material_id)
                 if assigned_mat_rec is not None:
                     mat = assigned_mat_rec.bl_mat
-                    rec.spec.material_id = vf.material_id
-                    for mobj in rec.mesh_objs:
-                        if len(mobj.data.materials) == 0:
-                            mobj.data.materials.append(self._default_pbr_mat)
-                        for slot in mobj.material_slots:
-                            slot.link = "OBJECT"
-                            slot.material = mat
-                        rec.orig_materials[mobj.name] = [mat] * len(mobj.material_slots)
+                    for nrec in eff_subtree:
+                        prev_ov = list(nrec.override_materials)
+                        nrec.override_materials.clear()
+                        nrec.spec.material_id = vf.material_id
+                        for mobj in nrec.mesh_objs:
+                            if len(mobj.data.materials) == 0:
+                                mobj.data.materials.append(self._default_pbr_mat)
+                            for slot in mobj.material_slots:
+                                slot.link = "OBJECT"
+                                slot.material = mat
+                            nrec.orig_materials[mobj.name] = [mat] * len(mobj.material_slots)
+                        _cleanup_materials(prev_ov)
+                        self._sync_node_shadows(rec_ns, nrec)
             if vf.mask_bits & VFLAG_TRANSPARENCY:
-                rec.spec.transparency = vf.transparency_override
-                if assigned_mat_rec is not None and (
-                    abs(float(assigned_mat_rec.spec.transparency) - float(vf.transparency_override))
-                    <= 0.001
-                ):
-                    # Newly assigned material already carries the exact requested transparency
-                    for om in rec.override_materials:
-                        try:
-                            if om.users == 0:
-                                bpy.data.materials.remove(om)
-                        except ReferenceError:
-                            pass
-                    rec.override_materials.clear()
-                else:
-                    self._set_node_transparency(rec, vf.transparency_override)
+                eff_mat_transp = 0.0
+                if assigned_mat_rec is not None:
+                    eff_mat_transp = max(
+                        float(assigned_mat_rec.spec.transparency),
+                        1.0 - max(0.0, min(1.0, float(assigned_mat_rec.spec.diffuse[3]))),
+                    )
+                for nrec in eff_subtree:
+                    nrec.spec.transparency = vf.transparency_override
+                    if assigned_mat_rec is not None and (
+                        abs(eff_mat_transp - float(vf.transparency_override)) <= 0.001
+                    ):
+                        prev_ov = list(nrec.override_materials)
+                        nrec.override_materials.clear()
+                        _cleanup_materials(prev_ov)
+                    else:
+                        self._set_node_transparency(nrec, vf.transparency_override)
+                    self._sync_node_shadows(rec_ns, nrec)
 
     # ------------------------------------------------------------------
     # Viewport Configuration & Tier 1 SHM Producer
@@ -4115,12 +4593,29 @@ class BlenderV2Server:
     def _is_node_depth_check_disabled(
         self, ns: _NamespaceState, rec: _NodeRecord
     ) -> bool:
-        if not rec.spec.depth_check_enabled:
-            return True
-        if rec.spec.material_id != 0:
-            mat_rec = self._resolve_material_record(ns, rec.spec.material_id)
-            if mat_rec is not None and not mat_rec.spec.depth_check_enabled:
+        """True iff rec or any ancestor node (or its bound material) has depth_check_enabled=False."""
+        cur_ns = ns
+        cur_rec: Optional[_NodeRecord] = rec
+        seen: set[tuple[str, int]] = set()
+        for _ in range(64):
+            if cur_rec is None:
+                return False
+            key = (cur_ns.prefix, cur_rec.spec.node_id)
+            if key in seen:
+                return False
+            seen.add(key)
+            if not cur_rec.spec.depth_check_enabled:
                 return True
+            if cur_rec.spec.material_id != 0:
+                mat_rec = self._resolve_material_record(cur_ns, cur_rec.spec.material_id)
+                if mat_rec is not None and not mat_rec.spec.depth_check_enabled:
+                    return True
+            if cur_rec.spec.parent_id == 0:
+                return False
+            resolved = self._resolve_node_record(cur_ns, cur_rec.spec.parent_id)
+            if resolved is None:
+                return False
+            cur_ns, cur_rec = resolved
         return False
 
     def _collect_visible_xray_objects(self) -> list[bpy.types.Object]:
@@ -4389,6 +4884,7 @@ class BlenderV2Server:
                         old_engine = r.engine
                         old_eevee_samples = scene.eevee.taa_render_samples
                         old_eevee_rt = getattr(scene.eevee, "use_raytracing", False)
+                        old_eevee_shadows = getattr(scene.eevee, "use_shadows", True)
                         old_film_transp = r.film_transparent
                         try:
                             # Pass 1: main scene without X-ray overlays
@@ -4411,6 +4907,8 @@ class BlenderV2Server:
                             scene.eevee.taa_render_samples = 1
                             if hasattr(scene.eevee, "use_raytracing"):
                                 scene.eevee.use_raytracing = False
+                            if hasattr(scene.eevee, "use_shadows"):
+                                scene.eevee.use_shadows = False
                             r.film_transparent = True
                             with _suppress_stdout(not self.verbose):
                                 bpy.ops.render.render(write_still=False)
@@ -4430,6 +4928,8 @@ class BlenderV2Server:
                             scene.eevee.taa_render_samples = old_eevee_samples
                             if hasattr(scene.eevee, "use_raytracing"):
                                 scene.eevee.use_raytracing = old_eevee_rt
+                            if hasattr(scene.eevee, "use_shadows"):
+                                scene.eevee.use_shadows = old_eevee_shadows
                             r.film_transparent = old_film_transp
 
                         bg_res = self.bridge.read_tga_rgb(self._tga_path, want_rgba=True)
@@ -4680,7 +5180,7 @@ class BlenderV2Server:
             else:
                 scene.eevee.taa_render_samples = self.sensor_samples
 
-            with self._apply_visibility_mask(spec.visibility_mask, for_raycast=False):
+            with self._apply_visibility_mask(spec.visibility_mask, for_raycast=False, for_sensor=True):
                 with _suppress_stdout(not self.verbose):
                     bpy.ops.render.render(write_still=False)
                     bpy.data.images["Render Result"].save_render(self._tga_path)
@@ -4730,7 +5230,7 @@ class BlenderV2Server:
             else:
                 scene.eevee.taa_render_samples = 1 if not (want_rgb or want_rgba) else self.sensor_samples
 
-            with self._apply_visibility_mask(spec.visibility_mask, for_raycast=False):
+            with self._apply_visibility_mask(spec.visibility_mask, for_raycast=False, for_sensor=True):
                 with _suppress_stdout(not self.verbose):
                     bpy.ops.render.render(write_still=True)
 
@@ -4788,7 +5288,7 @@ class BlenderV2Server:
             r.image_settings.color_depth = "32"
             r.image_settings.exr_codec = "NONE"
 
-            with self._apply_visibility_mask(spec.visibility_mask, for_raycast=False):
+            with self._apply_visibility_mask(spec.visibility_mask, for_raycast=False, for_sensor=True):
                 with _suppress_stdout(not self.verbose):
                     bpy.ops.render.render(write_still=True)
 
@@ -4827,7 +5327,7 @@ class BlenderV2Server:
             r.image_settings.color_depth = "32"
             r.image_settings.exr_codec = "NONE"
 
-            with self._apply_visibility_mask(spec.visibility_mask, for_raycast=False):
+            with self._apply_visibility_mask(spec.visibility_mask, for_raycast=False, for_sensor=True):
                 with _suppress_stdout(not self.verbose):
                     bpy.ops.render.render(write_still=True)
 
@@ -4945,7 +5445,7 @@ class BlenderV2Server:
         max_dist = r_max * 1.001 + 0.01
         ray_cast = scene.ray_cast
 
-        with self._apply_visibility_mask(spec.visibility_mask, for_raycast=True):
+        with self._apply_visibility_mask(spec.visibility_mask, for_raycast=True, for_sensor=True):
             bpy.context.view_layer.update()
             dg = bpy.context.evaluated_depsgraph_get()
             ox, oy, oz = sensor_orig.x, sensor_orig.y, sensor_orig.z

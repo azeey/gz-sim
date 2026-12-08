@@ -1225,13 +1225,17 @@ std::vector<uint8_t> RemoteFilamentServer::HandleSceneMeta(
     // descendant visuals (required for SelectEntities wireframes).
     std::unordered_map<uint64_t, gz::math::Matrix4d> worldMats;
     std::unordered_map<uint64_t, gz::math::Pose3d> worldPoses;
+    std::unordered_map<uint64_t, bool> isGuiOnlyMap;
     std::unordered_map<uint64_t, std::vector<uint64_t>> childrenOf;
     worldMats.reserve(world->nodes.size());
     worldPoses.reserve(world->nodes.size());
+    isGuiOnlyMap.reserve(world->nodes.size());
 
     for (const auto &[nid, rec] : world->nodes)
     {
-      worldMats[nid] = this->ComputeNodeWorldMatrix(*world, nid);
+      const auto eff = this->ComputeEffectiveNodeState(*world, rec);
+      isGuiOnlyMap[nid] = eff.isGuiOnly;
+      worldMats[nid] = this->ComputeNodeWorldMatrix(*world, nid, true);
       worldPoses[nid] = this->ComputeNodeWorldPose(*world, nid);
       if (rec.spec.parent_id != 0)
         childrenOf[rec.spec.parent_id].push_back(nid);
@@ -1254,6 +1258,11 @@ std::vector<uint8_t> RemoteFilamentServer::HandleSceneMeta(
         stack.pop_back();
         if (!visited.insert(cur).second)
           continue;
+        if (auto git = isGuiOnlyMap.find(cur);
+            git != isGuiOnlyMap.end() && git->second)
+        {
+          continue;
+        }
 
         if (auto nit = world->nodes.find(cur);
             nit != world->nodes.end() && nit->second.visual &&
@@ -1302,6 +1311,8 @@ std::vector<uint8_t> RemoteFilamentServer::HandleSceneMeta(
     rep.entries.reserve(world->nodes.size() + world->lights.size());
     for (const auto &[nodeId, rec] : world->nodes)
     {
+      if (isGuiOnlyMap[nodeId])
+        continue;
       proto::SceneMetaEntry entry;
       entry.entity_id = rec.spec.entity_id;
       entry.visual_id = rec.spec.node_id;
@@ -2013,6 +2024,10 @@ size_t RemoteFilamentServer::HandleSensorBatchDirect(
                         ? reinterpret_cast<float *>(bp.slotBase + bp.intenOff)
                         : bp.rec->intensityBuf.data();
 
+      const uint32_t lidarMask =
+          (spec.visibility_mask != 0u ? spec.visibility_mask : 0xFFFFFFFFu) &
+          ~0x1u;
+
       if (spec.has_ray_table && spec.ray_table.ray_count > 0 &&
           spec.ray_table.ray_dirs.size() >=
               static_cast<size_t>(spec.ray_table.ray_count) * 3u)
@@ -2029,14 +2044,14 @@ size_t RemoteFilamentServer::HandleSensorBatchDirect(
                 : nullptr;
         this->tlas_.TraceRayTable(
             bp.pose, spec.ray_table.ray_count, spec.ray_table.ray_dirs.data(),
-            origPtr, timePtr, rMin, rMax, spec.visibility_mask, dDst, iDst);
+            origPtr, timePtr, rMin, rMax, lidarMask, dDst, iDst);
       }
       else
       {
         this->tlas_.TraceSphericalLidar(
             bp.pose, bp.w, bp.h, spec.h_angle_min, spec.h_angle_max,
             spec.v_angle_min, spec.v_angle_max, rMin, rMax,
-            spec.visibility_mask, dDst, iDst);
+            lidarMask, dDst, iDst);
       }
       bp.itemRenderMs =
           std::chrono::duration<float, std::milli>(Clock::now() - tl0).count();
@@ -2741,12 +2756,11 @@ void RemoteFilamentServer::ApplyDeltaBatch(const proto::SceneDeltaBatch &_batch)
     if (it == ns.nodes.end() || !it->second.visual)
       continue;
     const auto parentEnt = this->ResolveParentEntity(ns, node.parent_id);
-    const gz::math::Vector3d effScale(
-        node.local_scale.x * it->second.geomScale.X(),
-        node.local_scale.y * it->second.geomScale.Y(),
-        node.local_scale.z * it->second.geomScale.Z());
+    const gz::math::Vector3d localScale(
+        node.local_scale.x, node.local_scale.y, node.local_scale.z);
     this->engine_->SetVisualTransform(
-        *it->second.visual, parentEnt, FromWirePose(node.local_pose), effScale);
+        *it->second.visual, parentEnt, FromWirePose(node.local_pose), localScale);
+    this->RefreshNodeVisual(ns, it->second, false);
   }
 
   // 4. Transforms (track whether any geometry node actually moved so 60 Hz
@@ -2893,6 +2907,7 @@ MaterialParamsCache RemoteFilamentServer::BuildMaterialParams(
   p.doubleSided = _m.double_sided;
   p.castShadows = _m.cast_shadows;
   p.receiveShadows = _m.receive_shadows;
+  p.renderOrder = _m.render_order;
 
   if (!_m.albedo_map.Empty())
     p.albedoPath = this->ResolveAssetUri(_m.albedo_map, _assetRoots);
@@ -2932,10 +2947,65 @@ void RemoteFilamentServer::UpsertMaterial(
 {
   if (_m.material_id == 0)
     return;
+  const bool existed = (_ns.materials.find(_m.material_id) != _ns.materials.end());
   MaterialRecord rec;
   rec.spec = _m;
   rec.params = this->BuildMaterialParams(_m, _assetRoots);
+  const MaterialParamsCache updatedParams = rec.params;
   _ns.materials[_m.material_id] = std::move(rec);
+
+  if (!this->engine_)
+    return;
+
+  // Refresh any existing nodes & DynamicGeoms bound to this material_id
+  // (also covers materials arriving after nodes or edited live).
+  auto refreshInSpace = [&](NamespaceState &_space) {
+    bool anyUpdated = false;
+    for (auto &[nid, nrec] : _space.nodes)
+    {
+      if (nrec.spec.material_id == _m.material_id)
+      {
+        nrec.baseMaterial = updatedParams;
+        nrec.hasCustomMaterial = true;
+        this->RefreshNodeVisual(_space, nrec, true);
+        anyUpdated = true;
+      }
+    }
+    for (auto &[gid, dgRec] : _space.dynamicGeoms)
+    {
+      bool matches = (dgRec.spec.material_id == _m.material_id);
+      if (!matches && dgRec.spec.material_id == 0 &&
+          dgRec.spec.parent_visual_id != 0)
+      {
+        if (const auto *pNode =
+                this->FindNodeInScope(_space, dgRec.spec.parent_visual_id))
+        {
+          matches = (pNode->spec.material_id == _m.material_id);
+        }
+      }
+      if (matches)
+      {
+        this->RefreshDynamicGeom(_space, dgRec);
+        anyUpdated = true;
+      }
+    }
+    if (anyUpdated)
+      this->tlasDirty_ = true;
+  };
+
+  if (existed || !_ns.nodes.empty() || !_ns.dynamicGeoms.empty() ||
+      _ns.prefix == "world")
+  {
+    refreshInSpace(_ns);
+    if (_ns.prefix == "world")
+    {
+      for (auto &[name, space] : this->namespaces_)
+      {
+        if (name != "world")
+          refreshInSpace(space);
+      }
+    }
+  }
 }
 
 void RemoteFilamentServer::UpsertNode(
@@ -2979,17 +3049,34 @@ void RemoteFilamentServer::UpsertNode(
     hasCustomMat = true;
   }
 
+  const gz::math::Vector3d geomScale =
+      ComputeGeomScale(_n.geom_kind, _n.geom_params);
+
+  NodeRecord rec;
+  rec.spec = _n;
+  rec.namespacePrefix = _ns.prefix;
+  rec.visual = std::move(vis);
+  rec.geomScale = geomScale;
+  rec.baseMaterial = effMat;
+  rec.hasCustomMaterial = hasCustomMat;
+
+  const EffectiveNodeState eff = this->ComputeEffectiveNodeState(_ns, rec);
+  rec.visual->visible = eff.visible;
+  rec.visual->visibilityFlags = eff.visFlags;
+  rec.visual->wireframe = eff.wireframe;
+  rec.visual->castShadows = eff.castShadows;
+  rec.visual->depthCheckEnabled = eff.depthCheck;
+  rec.visual->transparency = eff.transparency;
+  rec.visual->renderOrder = eff.renderOrder;
+
   MaterialParamsCache attachMat = effMat;
-  if (_n.transparency > 0.001f)
-    attachMat.transparency = std::max(attachMat.transparency, _n.transparency);
-  if (!_n.depth_check_enabled)
+  if (eff.transparency > 0.001f)
+    attachMat.transparency = std::max(attachMat.transparency, eff.transparency);
+  if (!eff.depthCheck)
   {
     attachMat.depthCheckEnabled = false;
     attachMat.depthWriteEnabled = false;
   }
-
-  const gz::math::Vector3d geomScale =
-      ComputeGeomScale(_n.geom_kind, _n.geom_params);
 
   switch (_n.geom_kind)
   {
@@ -3002,7 +3089,7 @@ void RemoteFilamentServer::UpsertNode(
     case proto::GeometryKind::Cone:
     case proto::GeometryKind::Plane:
       this->engine_->AttachPrimitive(
-          *vis, _n.geom_kind, _n.geom_params, &attachMat);
+          *rec.visual, _n.geom_kind, _n.geom_params, &attachMat);
       break;
     case proto::GeometryKind::MeshUri:
     {
@@ -3013,7 +3100,7 @@ void RemoteFilamentServer::UpsertNode(
         const MaterialParamsCache *overridePtr =
             hasCustomMat ? &attachMat : nullptr;
         if (!this->engine_->AttachMeshFromFile(
-                *vis, resolved, _n.mesh_asset.submesh_name,
+                *rec.visual, resolved, _n.mesh_asset.submesh_name,
                 _n.mesh_asset.center_submesh, overridePtr) &&
             this->opts_.verbose)
         {
@@ -3032,7 +3119,7 @@ void RemoteFilamentServer::UpsertNode(
       if (_n.has_inline_mesh && !_n.inline_mesh.positions.empty())
       {
         this->engine_->AttachInlineMesh(
-            *vis, _n.inline_mesh.mesh_id, _n.inline_mesh, &attachMat);
+            *rec.visual, _n.inline_mesh.mesh_id, _n.inline_mesh, &attachMat);
       }
       break;
     case proto::GeometryKind::Text:
@@ -3041,25 +3128,29 @@ void RemoteFilamentServer::UpsertNode(
       break;
   }
 
+  // Keep primitive geomScale isolated on geomEntity so child visuals/DynamicGeoms
+  // parented to rootEntity are never distorted!
+  this->engine_->SetVisualGeomScale(*rec.visual, geomScale);
   const auto parentEnt = this->ResolveParentEntity(_ns, _n.parent_id);
-  const gz::math::Vector3d effScale(
-      _n.local_scale.x * geomScale.X(),
-      _n.local_scale.y * geomScale.Y(),
-      _n.local_scale.z * geomScale.Z());
+  const gz::math::Vector3d localScale(
+      _n.local_scale.x, _n.local_scale.y, _n.local_scale.z);
   this->engine_->SetVisualTransform(
-      *vis, parentEnt, FromWirePose(_n.local_pose), effScale);
+      *rec.visual, parentEnt, FromWirePose(_n.local_pose), localScale);
+
+  // Apply transparency / depth-check overrides on meshes without custom material
+  // (e.g., glTF or Assimp models created with node-level transparency or X-ray).
+  if (!rec.visual->primSlots.empty() && !hasCustomMat &&
+      (eff.transparency > 0.001f || !eff.depthCheck))
+  {
+    this->engine_->SetVisualTransparencyAndDepth(
+        *rec.visual, eff.transparency, eff.depthCheck, nullptr);
+  }
+  rec.appliedDepthCheck = eff.depthCheck;
+  rec.appliedTransparency = eff.transparency;
 
   this->engine_->ApplyVisualVisualState(
-      *vis, _n.visible, _n.visibility_flags, _n.wireframe, _n.cast_shadows,
-      _n.depth_check_enabled, _n.transparency);
-
-  NodeRecord rec;
-  rec.spec = _n;
-  rec.namespacePrefix = _ns.prefix;
-  rec.visual = std::move(vis);
-  rec.geomScale = geomScale;
-  rec.baseMaterial = effMat;
-  rec.hasCustomMaterial = hasCustomMat;
+      *rec.visual, eff.visible, eff.visFlags, eff.wireframe, eff.castShadows,
+      eff.depthCheck, eff.transparency, eff.renderOrder);
 
   if (_n.entity_id != 0)
   {
@@ -3068,6 +3159,10 @@ void RemoteFilamentServer::UpsertNode(
       vec.push_back(_n.node_id);
   }
   _ns.nodes[_n.node_id] = std::move(rec);
+
+  // Re-parent any existing child visuals, lights, DynamicGeoms, or sensors
+  // (covers parent re-upsert AND child-before-parent arrival across batches).
+  this->ReattachChildrenOf(_ns, _n.node_id);
 }
 
 void RemoteFilamentServer::SyncViewportsForCamera(
@@ -3157,12 +3252,10 @@ bool RemoteFilamentServer::ApplyTransform(
     if (rec.visual)
     {
       const auto parentEnt = this->ResolveParentEntity(_ns, rec.spec.parent_id);
-      const gz::math::Vector3d effScale(
-          scale.X() * rec.geomScale.X(),
-          scale.Y() * rec.geomScale.Y(),
-          scale.Z() * rec.geomScale.Z());
-      this->engine_->SetVisualTransform(*rec.visual, parentEnt, pose, effScale);
+      this->engine_->SetVisualTransform(*rec.visual, parentEnt, pose, scale);
     }
+    if (_t.reparent)
+      this->RefreshSubtree(_ns, _t.node_id, false);
 
     // Refresh any camera/sensor parented under a moving node in this namespace
     for (auto &[sid, srec] : _ns.sensors)
@@ -3330,35 +3423,9 @@ void RemoteFilamentServer::UpsertDynamicGeom(
   if (_g.geom_id == 0 || !this->engine_)
     return;
 
-  const auto parentEnt = this->ResolveParentEntity(_ns, _g.parent_visual_id);
-  const MaterialRecord *matRec =
-      (_g.material_id != 0) ? this->ResolveMaterial(_ns, _g.material_id)
-                            : nullptr;
-  bool depthCheck = true;
-  bool visible = true;
-  uint32_t visFlags = 0xFFFFFFFFu;
-  if (_g.parent_visual_id != 0)
-  {
-    if (const auto *pNode = this->FindNodeInScope(_ns, _g.parent_visual_id))
-    {
-      depthCheck = pNode->spec.depth_check_enabled;
-      visible = pNode->spec.visible;
-      visFlags = pNode->spec.visibility_flags;
-    }
-  }
-
-  std::unique_ptr<FilamentDynamicGeomHandle> existing;
-  if (auto it = _ns.dynamicGeoms.find(_g.geom_id); it != _ns.dynamicGeoms.end())
-    existing = std::move(it->second.handle);
-
-  auto handle = this->engine_->CreateOrUpdateDynamicGeom(
-      std::move(existing), parentEnt, _g,
-      matRec ? &matRec->params : nullptr, depthCheck, visible, visFlags);
-
-  DynamicGeomRecord rec;
+  auto &rec = _ns.dynamicGeoms[_g.geom_id];
   rec.spec = _g;
-  rec.handle = std::move(handle);
-  _ns.dynamicGeoms[_g.geom_id] = std::move(rec);
+  this->RefreshDynamicGeom(_ns, rec);
 }
 
 void RemoteFilamentServer::ApplyVisualFlags(
@@ -3380,7 +3447,30 @@ void RemoteFilamentServer::ApplyVisualFlags(
       targets.push_back({&_space, _rec});
   };
 
-  if (_f.entity_id != 0)
+  // Prefer explicit visual_id over entity_id so per-visual flag updates
+  // (e.g., hiding a collision child or re-coloring one sub-visual) target
+  // that exact visual instead of colliding with sibling visuals sharing an
+  // entity_id.
+  if (_f.visual_id != 0)
+  {
+    if (auto nit = _ns.nodes.find(_f.visual_id); nit != _ns.nodes.end())
+    {
+      addTarget(_ns, &nit->second);
+    }
+    else if (_ns.prefix != "world")
+    {
+      if (auto *world = this->FindNamespace("world"))
+      {
+        if (auto wit = world->nodes.find(_f.visual_id);
+            wit != world->nodes.end())
+        {
+          addTarget(*world, &wit->second);
+        }
+      }
+    }
+  }
+
+  if (targets.empty() && _f.entity_id != 0)
   {
     auto collectByEntity = [&](NamespaceState &_space) {
       if (auto eit = _space.entityToNodes.find(_f.entity_id);
@@ -3401,56 +3491,9 @@ void RemoteFilamentServer::ApplyVisualFlags(
     }
   }
 
-  if (targets.empty() && _f.visual_id != 0)
-  {
-    if (auto nit = _ns.nodes.find(_f.visual_id); nit != _ns.nodes.end())
-    {
-      addTarget(_ns, &nit->second);
-    }
-    else if (_ns.prefix != "world")
-    {
-      if (auto *world = this->FindNamespace("world"))
-      {
-        if (auto wit = world->nodes.find(_f.visual_id);
-            wit != world->nodes.end())
-        {
-          addTarget(*world, &wit->second);
-        }
-      }
-    }
-  }
-
-  // If a target node is a parent model/link container with no renderables of
-  // its own, propagate visual flags down to its descendant visuals as well.
-  const size_t initialCount = targets.size();
-  for (size_t idx = 0; idx < initialCount; ++idx)
-  {
-    NamespaceState *sp = targets[idx].space;
-    NodeRecord *root = targets[idx].rec;
-    if (!sp || !root ||
-        (root->visual && !root->visual->renderableEntities.empty()))
-    {
-      continue;
-    }
-    std::vector<uint64_t> q{root->spec.node_id};
-    while (!q.empty())
-    {
-      const uint64_t pid = q.back();
-      q.pop_back();
-      for (auto &[cid, crec] : sp->nodes)
-      {
-        if (crec.spec.parent_id == pid && seen.insert(&crec).second)
-        {
-          targets.push_back({sp, &crec});
-          q.push_back(cid);
-        }
-      }
-    }
-  }
-
   for (auto &[sp, rec] : targets)
   {
-    if (!rec || !rec->visual)
+    if (!sp || !rec || !rec->visual)
       continue;
 
     if (_f.mask_bits & proto::kVisualFlagVisibilityMask)
@@ -3460,90 +3503,56 @@ void RemoteFilamentServer::ApplyVisualFlags(
     if (_f.mask_bits & proto::kVisualFlagWireframe)
       rec->spec.wireframe = _f.wireframe;
 
-    bool materialNeedsRebuild = false;
+    bool forceMatRebuild = false;
     if ((_f.mask_bits & proto::kVisualFlagMaterial) && _f.material_id != 0)
     {
-      if (const auto *matRec = this->ResolveMaterial(_ns, _f.material_id))
+      const MaterialRecord *matRec = this->ResolveMaterial(_ns, _f.material_id);
+      if (!matRec && sp != &_ns)
+        matRec = this->ResolveMaterial(*sp, _f.material_id);
+      if (matRec)
       {
         rec->baseMaterial = matRec->params;
         rec->hasCustomMaterial = true;
         rec->spec.material_id = _f.material_id;
-        materialNeedsRebuild = true;
-      }
-    }
+        forceMatRebuild = true;
 
-    if (_f.mask_bits & proto::kVisualFlagDepthCheck)
-    {
-      rec->spec.depth_check_enabled = _f.depth_check_enabled;
-      materialNeedsRebuild = true;
-    }
-    if (_f.mask_bits & proto::kVisualFlagTransparency)
-    {
-      rec->spec.transparency = std::clamp(_f.transparency_override, 0.0f, 1.0f);
-      materialNeedsRebuild = true;
-    }
-    if (_f.mask_bits & proto::kVisualFlagCastShadows)
-    {
-      rec->spec.cast_shadows = _f.cast_shadows;
-    }
-
-    if (materialNeedsRebuild && !rec->visual->primSlots.empty())
-    {
-      // Preserve original material color & textures when toggling transparency
-      // or depth-check overrides!
-      if (!rec->visual->gltfInstance || rec->hasCustomMaterial)
-      {
-        MaterialParamsCache eff = rec->baseMaterial;
-        eff.transparency = (rec->spec.transparency > 0.001f)
-                               ? rec->spec.transparency
-                               : rec->baseMaterial.transparency;
-        eff.depthCheckEnabled =
-            rec->spec.depth_check_enabled && rec->baseMaterial.depthCheckEnabled;
-        eff.depthWriteEnabled =
-            eff.depthCheckEnabled && rec->baseMaterial.depthWriteEnabled;
-        this->engine_->SetVisualMaterialOverride(*rec->visual, eff);
-      }
-      else if (rec->visual->gltfInstance)
-      {
-        // For glTF models without a custom material override, update depth
-        // culling in-place on gltfio material instances so textures stay intact.
-        for (auto &slot : rec->visual->primSlots)
+        // If a container node (no own renderables) receives a material flag
+        // override, also bind that material to its non-GUI descendant visuals.
+        if (rec->visual->renderableEntities.empty())
         {
-          if (slot.currentMat)
+          std::vector<uint64_t> stack{rec->spec.node_id};
+          std::unordered_set<uint64_t> visited{rec->spec.node_id};
+          while (!stack.empty())
           {
-            slot.currentMat->setDepthCulling(rec->spec.depth_check_enabled);
-            slot.currentMat->setDepthWrite(rec->spec.depth_check_enabled);
+            const uint64_t pid = stack.back();
+            stack.pop_back();
+            for (auto &[cid, crec] : sp->nodes)
+            {
+              if (crec.spec.parent_id != pid || !visited.insert(cid).second)
+                continue;
+              if (!IsGuiOnlyVisibilityFlags(crec.spec.visibility_flags))
+              {
+                crec.baseMaterial = matRec->params;
+                crec.hasCustomMaterial = true;
+                crec.spec.material_id = _f.material_id;
+                stack.push_back(cid);
+              }
+            }
           }
         }
       }
     }
 
-    this->engine_->ApplyVisualVisualState(
-        *rec->visual, rec->spec.visible, rec->spec.visibility_flags,
-        rec->spec.wireframe, rec->spec.cast_shadows,
-        rec->spec.depth_check_enabled, rec->spec.transparency);
+    if (_f.mask_bits & proto::kVisualFlagDepthCheck)
+      rec->spec.depth_check_enabled = _f.depth_check_enabled;
+    if (_f.mask_bits & proto::kVisualFlagTransparency)
+      rec->spec.transparency = std::clamp(_f.transparency_override, 0.0f, 1.0f);
+    if (_f.mask_bits & proto::kVisualFlagCastShadows)
+      rec->spec.cast_shadows = _f.cast_shadows;
 
-    // Refresh any DynamicGeoms attached directly to this visual node
-    if (sp && ((_f.mask_bits & (proto::kVisualFlagVisible |
-                                proto::kVisualFlagDepthCheck |
-                                proto::kVisualFlagVisibilityMask)) != 0u))
-    {
-      for (auto &[gid, dgRec] : sp->dynamicGeoms)
-      {
-        if (dgRec.spec.parent_visual_id == rec->spec.node_id)
-        {
-          const auto pEnt = rec->visual->rootEntity;
-          const MaterialRecord *mRec =
-              (dgRec.spec.material_id != 0)
-                  ? this->ResolveMaterial(*sp, dgRec.spec.material_id)
-                  : nullptr;
-          dgRec.handle = this->engine_->CreateOrUpdateDynamicGeom(
-              std::move(dgRec.handle), pEnt, dgRec.spec,
-              mRec ? &mRec->params : nullptr, rec->spec.depth_check_enabled,
-              rec->spec.visible, rec->spec.visibility_flags);
-        }
-      }
-    }
+    // Cascade effective state through the entire descendant subtree & attached
+    // DynamicGeoms (including across gui/* overlays attached to world parents).
+    this->RefreshSubtree(*sp, rec->spec.node_id, forceMatRebuild);
   }
 }
 
@@ -4027,7 +4036,9 @@ RemoteFilamentServer::ResolveMaterial(
 }
 
 gz::math::Matrix4d RemoteFilamentServer::ComputeNodeWorldMatrix(
-    const NamespaceState &_ns, uint64_t _nodeId) const
+    const NamespaceState &_ns,
+    uint64_t _nodeId,
+    bool _includeLeafGeomScale) const
 {
   std::vector<const NodeRecord *> chain;
   uint64_t cur = _nodeId;
@@ -4041,16 +4052,317 @@ gz::math::Matrix4d RemoteFilamentServer::ComputeNodeWorldMatrix(
   }
 
   gz::math::Matrix4d mat = gz::math::Matrix4d::Identity;
-  for (auto it = chain.rbegin(); it != chain.rend(); ++it)
+  for (size_t i = chain.size(); i-- > 0;)
   {
-    const NodeRecord *rec = *it;
-    const gz::math::Vector3d effScale(
-        rec->spec.local_scale.x * rec->geomScale.X(),
-        rec->spec.local_scale.y * rec->geomScale.Y(),
-        rec->spec.local_scale.z * rec->geomScale.Z());
+    const NodeRecord *rec = chain[i];
+    gz::math::Vector3d effScale(
+        rec->spec.local_scale.x,
+        rec->spec.local_scale.y,
+        rec->spec.local_scale.z);
+    if (_includeLeafGeomScale && i == 0u)
+    {
+      effScale.X() *= rec->geomScale.X();
+      effScale.Y() *= rec->geomScale.Y();
+      effScale.Z() *= rec->geomScale.Z();
+    }
     mat = mat * MakeTrsMatrix(FromWirePose(rec->spec.local_pose), effScale);
   }
   return mat;
+}
+
+RemoteFilamentServer::EffectiveNodeState
+RemoteFilamentServer::ComputeEffectiveNodeState(
+    const NamespaceState &_ns, const NodeRecord &_rec) const
+{
+  std::vector<const NodeRecord *> chain;
+  chain.push_back(&_rec);
+  uint64_t cur = _rec.spec.parent_id;
+  for (int depth = 0; depth < 64 && cur != 0; ++depth)
+  {
+    const NodeRecord *parent = this->FindNodeInScope(_ns, cur);
+    if (!parent || parent == &_rec)
+      break;
+    chain.push_back(parent);
+    cur = parent->spec.parent_id;
+  }
+
+  EffectiveNodeState eff;
+  // Determine first whether the leaf (or any ancestor) is GUI-only.
+  bool leafGuiOnly = false;
+  for (size_t i = chain.size(); i-- > 0;)
+  {
+    const uint32_t vf = chain[i]->spec.visibility_flags;
+    if (vf == 0u)
+    {
+      eff.visFlags = 0u;
+    }
+    else if (IsGuiOnlyVisibilityFlags(eff.visFlags))
+    {
+      // Once an ancestor is GUI-only, keep the entire subtree GUI-only
+      // (narrowing 0x3 -> 0x1 if a child is strictly non-selectable GUI).
+      if (IsGuiOnlyVisibilityFlags(vf))
+        eff.visFlags = ((eff.visFlags & vf) != 0u) ? (eff.visFlags & vf) : vf;
+    }
+    else if (IsGuiOnlyVisibilityFlags(vf))
+    {
+      eff.visFlags = vf;
+    }
+    else
+    {
+      const uint32_t next = eff.visFlags & vf;
+      eff.visFlags = (next != 0u) ? next : vf;
+    }
+  }
+  leafGuiOnly = IsGuiOnlyVisibilityFlags(eff.visFlags);
+  eff.isGuiOnly = leafGuiOnly;
+
+  // Walk root -> leaf for visible / wireframe / transparency / depthCheck / shadows.
+  // World-ancestor wireframe/transparency does NOT bleed into GUI-only debug
+  // overlays (COM, inertia, joints, axes) attached to that link, whereas a
+  // GUI-only parent (e.g. COMVisual) DOES cascade to its GUI-only children!
+  bool ancestorGuiOnly = false;
+  for (size_t i = chain.size(); i-- > 0;)
+  {
+    const NodeRecord *node = chain[i];
+    const bool isLeaf = (i == 0u);
+    if (IsGuiOnlyVisibilityFlags(node->spec.visibility_flags))
+      ancestorGuiOnly = true;
+
+    eff.visible = eff.visible && node->spec.visible;
+
+    const bool bleedProtected = (!isLeaf && leafGuiOnly && !ancestorGuiOnly);
+    if (!bleedProtected)
+    {
+      eff.wireframe = eff.wireframe || node->spec.wireframe;
+      eff.transparency = std::max(
+          eff.transparency, std::clamp(node->spec.transparency, 0.0f, 1.0f));
+      eff.depthCheck = eff.depthCheck && node->spec.depth_check_enabled;
+      eff.castShadows = eff.castShadows && node->spec.cast_shadows;
+    }
+  }
+
+  // Combine with the leaf node's own material properties (depth check,
+  // transparency, castShadows, renderOrder).
+  const MaterialRecord *matRec =
+      (_rec.spec.material_id != 0)
+          ? this->ResolveMaterial(_ns, _rec.spec.material_id)
+          : nullptr;
+  const MaterialParamsCache *effMat =
+      matRec ? &matRec->params
+             : (_rec.hasCustomMaterial ? &_rec.baseMaterial : nullptr);
+  if (effMat)
+  {
+    eff.depthCheck = eff.depthCheck && effMat->depthCheckEnabled;
+    eff.castShadows = eff.castShadows && effMat->castShadows;
+    eff.transparency =
+        std::max(eff.transparency, std::clamp(effMat->transparency, 0.0f, 1.0f));
+    eff.renderOrder = effMat->renderOrder;
+  }
+  if (eff.isGuiOnly)
+    eff.castShadows = false;
+  return eff;
+}
+
+void RemoteFilamentServer::RefreshNodeVisual(
+    NamespaceState &_ns, NodeRecord &_rec, bool _forceRebuildMat)
+{
+  if (!this->engine_ || !_rec.visual)
+    return;
+
+  const EffectiveNodeState eff = this->ComputeEffectiveNodeState(_ns, _rec);
+  const bool matChanged =
+      _forceRebuildMat ||
+      (eff.depthCheck != _rec.appliedDepthCheck) ||
+      (std::abs(eff.transparency - _rec.appliedTransparency) > 1e-4f);
+
+  if (matChanged && !_rec.visual->primSlots.empty())
+  {
+    const MaterialRecord *matRec =
+        (_rec.spec.material_id != 0)
+            ? this->ResolveMaterial(_ns, _rec.spec.material_id)
+            : nullptr;
+    const MaterialParamsCache *explicitMat =
+        matRec ? &matRec->params
+               : (_rec.hasCustomMaterial ? &_rec.baseMaterial : nullptr);
+    this->engine_->SetVisualTransparencyAndDepth(
+        *_rec.visual, eff.transparency, eff.depthCheck, explicitMat);
+  }
+  _rec.appliedDepthCheck = eff.depthCheck;
+  _rec.appliedTransparency = eff.transparency;
+
+  this->engine_->ApplyVisualVisualState(
+      *_rec.visual, eff.visible, eff.visFlags, eff.wireframe, eff.castShadows,
+      eff.depthCheck, eff.transparency, eff.renderOrder);
+}
+
+void RemoteFilamentServer::RefreshDynamicGeom(
+    NamespaceState &_ns, DynamicGeomRecord &_dgRec)
+{
+  if (!this->engine_ || _dgRec.spec.geom_id == 0)
+    return;
+
+  const auto &g = _dgRec.spec;
+  const auto parentEnt = this->ResolveParentEntity(_ns, g.parent_visual_id);
+  const MaterialRecord *matRec =
+      (g.material_id != 0) ? this->ResolveMaterial(_ns, g.material_id)
+                           : nullptr;
+  bool depthCheck = true;
+  bool visible = true;
+  uint32_t visFlags = 0xFFFFFFFFu;
+  if (g.parent_visual_id != 0)
+  {
+    if (const auto *pNode = this->FindNodeInScope(_ns, g.parent_visual_id))
+    {
+      const EffectiveNodeState peff =
+          this->ComputeEffectiveNodeState(_ns, *pNode);
+      depthCheck = peff.depthCheck;
+      visible = peff.visible;
+      visFlags = peff.visFlags;
+      if (!matRec && pNode->spec.material_id != 0)
+        matRec = this->ResolveMaterial(_ns, pNode->spec.material_id);
+    }
+  }
+
+  _dgRec.handle = this->engine_->CreateOrUpdateDynamicGeom(
+      std::move(_dgRec.handle), parentEnt, g,
+      matRec ? &matRec->params : nullptr, depthCheck, visible, visFlags);
+}
+
+void RemoteFilamentServer::RefreshSubtree(
+    NamespaceState &_ns, uint64_t _rootNodeId, bool _forceRebuildMat)
+{
+  if (!this->engine_ || _rootNodeId == 0)
+    return;
+
+  auto refreshInSpace = [&](NamespaceState &_space,
+                            const std::vector<uint64_t> &_seeds,
+                            bool _includeSelf) {
+    std::vector<uint64_t> stack;
+    std::unordered_set<uint64_t> visited;
+    for (uint64_t s : _seeds)
+    {
+      if (visited.insert(s).second)
+        stack.push_back(s);
+    }
+
+    while (!stack.empty())
+    {
+      const uint64_t nid = stack.back();
+      stack.pop_back();
+
+      if (_includeSelf || nid != _rootNodeId)
+      {
+        if (auto nit = _space.nodes.find(nid); nit != _space.nodes.end())
+          this->RefreshNodeVisual(_space, nit->second, _forceRebuildMat);
+      }
+
+      for (auto &[gid, dgRec] : _space.dynamicGeoms)
+      {
+        if (dgRec.spec.parent_visual_id == nid)
+          this->RefreshDynamicGeom(_space, dgRec);
+      }
+
+      for (auto &[cid, crec] : _space.nodes)
+      {
+        if (crec.spec.parent_id == nid && visited.insert(cid).second)
+          stack.push_back(cid);
+      }
+    }
+  };
+
+  refreshInSpace(_ns, {_rootNodeId}, true);
+
+  if (_ns.prefix == "world")
+  {
+    // Collect all world node IDs in this subtree so gui/* overlays parented
+    // to any link/visual inside it also refresh cleanly.
+    std::vector<uint64_t> worldIds{_rootNodeId};
+    std::unordered_set<uint64_t> wSeen{_rootNodeId};
+    for (size_t idx = 0; idx < worldIds.size(); ++idx)
+    {
+      const uint64_t pid = worldIds[idx];
+      for (const auto &[cid, crec] : _ns.nodes)
+      {
+        if (crec.spec.parent_id == pid && wSeen.insert(cid).second)
+          worldIds.push_back(cid);
+      }
+    }
+    for (auto &[name, space] : this->namespaces_)
+    {
+      if (name != "world")
+        refreshInSpace(space, worldIds, false);
+    }
+  }
+}
+
+void RemoteFilamentServer::ReattachChildrenOf(
+    NamespaceState &_ns, uint64_t _parentId)
+{
+  if (!this->engine_ || _parentId == 0)
+    return;
+
+  auto reattachInSpace = [&](NamespaceState &_space) {
+    const auto parentEnt = this->ResolveParentEntity(_space, _parentId);
+    if (parentEnt.isNull())
+      return;
+
+    for (auto &[cid, crec] : _space.nodes)
+    {
+      if (crec.spec.parent_id == _parentId && crec.visual)
+      {
+        const gz::math::Vector3d localScale(
+            crec.spec.local_scale.x, crec.spec.local_scale.y,
+            crec.spec.local_scale.z);
+        this->engine_->SetVisualTransform(
+            *crec.visual, parentEnt, FromWirePose(crec.spec.local_pose),
+            localScale);
+        this->RefreshSubtree(_space, cid, false);
+      }
+    }
+
+    for (auto &[lid, lrec] : _space.lights)
+    {
+      if (lrec.spec.parent_id == _parentId && lrec.handle)
+      {
+        this->engine_->SetLightPose(
+            *lrec.handle, parentEnt, FromWirePose(lrec.spec.local_pose));
+      }
+    }
+
+    for (auto &[gid, dgRec] : _space.dynamicGeoms)
+    {
+      if (dgRec.spec.parent_visual_id == _parentId)
+      {
+        if (dgRec.handle)
+          this->engine_->SetDynamicGeomParent(*dgRec.handle, parentEnt);
+        this->RefreshDynamicGeom(_space, dgRec);
+      }
+    }
+
+    for (auto &[sid, srec] : _space.sensors)
+    {
+      if (srec && srec->spec.parent_id == _parentId)
+      {
+        const gz::math::Pose3d swp =
+            this->ComputeNodeWorldPose(_space, _parentId) *
+            FromWirePose(srec->spec.local_pose);
+        srec->lastWorldPose = swp;
+        if (srec->camView)
+          this->engine_->SetCameraWorldPose(*srec->camView, swp);
+        this->SyncViewportsForCamera(_space, 0, sid, swp);
+      }
+    }
+  };
+
+  reattachInSpace(_ns);
+  if (_ns.prefix == "world")
+  {
+    for (auto &[name, space] : this->namespaces_)
+    {
+      if (name != "world")
+        reattachInSpace(space);
+    }
+  }
 }
 
 gz::math::Pose3d RemoteFilamentServer::ComputeNodeWorldPose(
@@ -4097,8 +4409,11 @@ void RemoteFilamentServer::CollectAllActiveVisuals(
   {
     for (auto &[nid, rec] : ns.nodes)
     {
-      if (rec.visual && rec.visual->inScene && !rec.visual->primSlots.empty())
-        _out.push_back(rec.visual.get());
+      if (!rec.visual || !rec.visual->inScene || rec.visual->primSlots.empty())
+        continue;
+      if (IsGuiOnlyVisibilityFlags(rec.visual->visibilityFlags))
+        continue;
+      _out.push_back(rec.visual.get());
     }
   }
 }
@@ -4114,14 +4429,24 @@ void RemoteFilamentServer::EnsureTlasBuilt()
   {
     for (auto &[nid, rec] : ns.nodes)
     {
-      if (!rec.visual || !rec.spec.visible)
+      if (!rec.visual)
+        continue;
+      const EffectiveNodeState eff = this->ComputeEffectiveNodeState(ns, rec);
+      if (!eff.visible)
+        continue;
+      // Exclude non-selectable GUI-only overlays (COM, inertia, joints,
+      // collisions, frames, wireboxes) completely from BVH TLAS; keep
+      // selectable GUI overlays (0x3u = GUI | SELECTABLE, e.g. light icons)
+      // flagged isGuiOnly=true so Lidar always ignores them while GUI RayPick
+      // can still pick them.
+      if (eff.isGuiOnly && (eff.visFlags & 0x2u) == 0u)
         continue;
       if (rec.visual->gltfBlasPending)
         this->engine_->EnsureVisualBlas(*rec.visual);
       if (rec.visual->blasList.empty())
         continue;
 
-      const gz::math::Matrix4d wm = this->ComputeNodeWorldMatrix(ns, nid);
+      const gz::math::Matrix4d wm = this->ComputeNodeWorldMatrix(ns, nid, true);
       const gz::math::Matrix4d invWm = wm.Inverse();
       const BvhMat4 bvhWm = BvhMat4::FromGz(wm);
       const BvhMat4 bvhInv = BvhMat4::FromGz(invWm);
@@ -4134,7 +4459,8 @@ void RemoteFilamentServer::EnsureTlasBuilt()
         TlasInstance inst;
         inst.nodeId = nid;
         inst.entityId = effEntId;
-        inst.visibilityFlags = rec.spec.visibility_flags;
+        inst.visibilityFlags = eff.visFlags;
+        inst.isGuiOnly = eff.isGuiOnly;
         inst.label = rec.spec.label;
         inst.temperature = rec.visual->temperature;
         inst.reflectance = rec.visual->reflectance;
@@ -4164,7 +4490,8 @@ void RemoteFilamentServer::EnsureTlasBuilt()
       }
     }
 
-    // Include pickable triangle dynamic geometries
+    // Include pickable triangle dynamic geometries (excluding non-selectable
+    // GUI overlays, and flagging GUI-only selectable overlays so Lidar skips them).
     for (auto &[gid, dgRec] : ns.dynamicGeoms)
     {
       if (!dgRec.handle || !dgRec.handle->visible || !dgRec.handle->triBlas ||
@@ -4172,9 +4499,13 @@ void RemoteFilamentServer::EnsureTlasBuilt()
       {
         continue;
       }
+      const bool dgGuiOnly =
+          IsGuiOnlyVisibilityFlags(dgRec.handle->visibilityFlags);
+      if (dgGuiOnly && (dgRec.handle->visibilityFlags & 0x2u) == 0u)
+        continue;
       const gz::math::Matrix4d wm =
           (dgRec.spec.parent_visual_id != 0)
-              ? this->ComputeNodeWorldMatrix(ns, dgRec.spec.parent_visual_id)
+              ? this->ComputeNodeWorldMatrix(ns, dgRec.spec.parent_visual_id, false)
               : gz::math::Matrix4d::Identity;
       const BvhMat4 bvhWm = BvhMat4::FromGz(wm);
       const BvhMat4 bvhInv = BvhMat4::FromGz(wm.Inverse());
@@ -4187,6 +4518,7 @@ void RemoteFilamentServer::EnsureTlasBuilt()
                                 ns, dgRec.spec.parent_visual_id)
                           : 0u;
       inst.visibilityFlags = dgRec.handle->visibilityFlags;
+      inst.isGuiOnly = dgGuiOnly;
       inst.worldFromLocal = bvhWm;
       inst.localFromWorld = bvhInv;
       inst.blas = dgRec.handle->triBlas;

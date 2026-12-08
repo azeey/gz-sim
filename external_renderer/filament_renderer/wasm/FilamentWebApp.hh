@@ -138,10 +138,24 @@ class FilamentWebApp
     fsrv::MaterialParamsCache baseMaterial;
     bool hasCustomMaterial = false;
     bool isGuiOverlay = false;
+    bool appliedDepthCheck = true;
+    float appliedTransparency = 0.0f;
     bool hasVelocity = false;
     gz::math::Vector3d linearVel{0.0, 0.0, 0.0};
     gz::math::Vector3d angularVel{0.0, 0.0, 0.0};
     std::string pendingMeshUri;
+  };
+
+  struct EffectiveNodeState
+  {
+    bool visible = true;
+    uint32_t visFlags = 0xFFFFFFFFu;
+    bool isGuiOnly = false;
+    bool wireframe = false;
+    bool castShadows = true;
+    bool depthCheck = true;
+    float transparency = 0.0f;
+    float renderOrder = 0.0f;
   };
 
   struct LightRecord
@@ -300,8 +314,20 @@ class FilamentWebApp
   const NodeRecord *FindNodeInScope(const NamespaceState &_ns, uint64_t _nodeId) const;
   const MaterialRecord *ResolveMaterial(const NamespaceState &_ns, uint64_t _matId) const;
   fsrv::MaterialParamsCache BuildMaterialParams(const proto::MaterialUpsert &_m);
-  gz::math::Matrix4d ComputeNodeWorldMatrix(const NamespaceState &_ns, uint64_t _nodeId) const;
+  gz::math::Matrix4d ComputeNodeWorldMatrix(
+      const NamespaceState &_ns,
+      uint64_t _nodeId,
+      bool _includeLeafGeomScale = true) const;
   gz::math::Pose3d ComputeNodeWorldPose(const NamespaceState &_ns, uint64_t _nodeId) const;
+  EffectiveNodeState ComputeEffectiveNodeState(
+      const NamespaceState &_ns, const NodeRecord &_rec) const;
+  void RefreshNodeVisual(
+      NamespaceState &_ns, NodeRecord &_rec, bool _forceRebuildMat);
+  void RefreshDynamicGeom(
+      NamespaceState &_ns, DynamicGeomRecord &_dgRec);
+  void RefreshSubtree(
+      NamespaceState &_ns, uint64_t _rootNodeId, bool _forceRebuildMat);
+  void ReattachChildrenOf(NamespaceState &_ns, uint64_t _parentId);
   uint64_t ResolveEffectiveEntityId(const NamespaceState &_ns, uint64_t _nodeId) const;
   SensorRecord *FindSensor(uint64_t _clientId, uint64_t _sensorId);
   void CollectAllActiveVisuals(std::vector<fsrv::FilamentVisualHandle *> &_out);

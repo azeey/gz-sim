@@ -48,7 +48,7 @@ use bevy::camera::{
     Exposure, Hdr, ImageRenderTarget, OrthographicProjection, RenderTarget, ScalingMode,
 };
 #[cfg(not(target_arch = "wasm32"))]
-use bevy::camera::ShadowLodOrigin;
+use bevy::camera::{CameraOutputMode, ShadowLodOrigin};
 use bevy::core_pipeline::prepass::{
     DepthPrepass, MotionVectorPrepass, NormalPrepass, ViewPrepassTextures,
 };
@@ -61,8 +61,6 @@ use bevy::light::{
     RectLight, ShadowFilteringMethod, Skybox, SpotLight,
 };
 use bevy::mesh::{Indices, PrimitiveTopology, VertexAttributeValues};
-#[cfg(not(target_arch = "wasm32"))]
-use bevy::pbr::wireframe::{Wireframe, WireframeColor};
 #[cfg(not(target_arch = "wasm32"))]
 use bevy::pbr::{
     AtmosphereSettings, ScreenSpaceAmbientOcclusion, ScreenSpaceTransmission,
@@ -77,6 +75,8 @@ use bevy::render::camera::{MipBias, TemporalJitter};
 use bevy::render::extract_resource::{ExtractResource, ExtractResourcePlugin};
 use bevy::render::render_asset::RenderAssets;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat, TextureUsages};
+#[cfg(not(target_arch = "wasm32"))]
+use bevy::render::render_resource::BlendState;
 use bevy::render::renderer::{RenderDevice, RenderGraph, RenderGraphSystems, RenderQueue};
 use bevy::render::sync_world::MainEntity;
 use bevy::render::texture::GpuImage;
@@ -1386,6 +1386,49 @@ pub(crate) fn is_gui_only_visibility(mask: u32) -> bool {
     mask != 0 && (mask & !GZ_VISIBILITY_GUI) == 0
 }
 
+/// Dedicated Bevy `RenderLayers` indices strictly outside Gazebo's 32-bit visibility
+/// mask (`0..31`) used exclusively for true X-ray (`depth_check_enabled == false`) overlays:
+/// - Layer 32 (`XRAY_GUI_OVERLAY_LAYER`): GUI-only X-ray helpers (COM, inertia, joints,
+///   axes, transform gizmos, selection wireframes, force arrows).
+/// - Layer 33 (`XRAY_WORLD_OVERLAY_LAYER`): non-GUI X-ray overlays.
+///
+/// Rendered cleanly on top of all 3D geometry by each viewport's paired X-ray overlay camera
+/// (`ClearColorConfig::Custom(Color::NONE)` + `ALPHA_BLENDING`), and 100% invisible to every
+/// RGB/Depth/RGB-D/Thermal/Segmentation/Lidar sensor camera!
+pub(crate) const XRAY_GUI_OVERLAY_LAYER: usize = 32;
+pub(crate) const XRAY_WORLD_OVERLAY_LAYER: usize = 33;
+
+/// Compute the effective Bevy `RenderLayers` for a visual or dynamic geometry, routing
+/// `depth_check_enabled == false` objects onto the dedicated X-ray overlay pass (Layer 32/33)
+/// while keeping normal depth-tested objects on Gazebo layers `0..31`.
+pub(crate) fn compute_effective_render_layers(
+    visibility_mask: u32,
+    depth_check_enabled: bool,
+) -> RenderLayers {
+    if visibility_mask == 0 {
+        return RenderLayers::none();
+    }
+    if !depth_check_enabled {
+        if is_gui_only_visibility(visibility_mask) {
+            RenderLayers::layer(XRAY_GUI_OVERLAY_LAYER)
+        } else {
+            RenderLayers::layer(XRAY_WORLD_OVERLAY_LAYER)
+        }
+    } else {
+        visibility_mask_to_render_layers(visibility_mask)
+    }
+}
+
+/// Overlay camera `RenderLayers` matching a viewport's Gazebo `visibility_mask`.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn viewport_overlay_render_layers(visibility_mask: u32) -> RenderLayers {
+    if (visibility_mask & GZ_VISIBILITY_GUI) != 0 {
+        RenderLayers::layer(XRAY_GUI_OVERLAY_LAYER).with(XRAY_WORLD_OVERLAY_LAYER)
+    } else {
+        RenderLayers::layer(XRAY_WORLD_OVERLAY_LAYER)
+    }
+}
+
 /// Effective visibility mask for non-viewport sensors: guarantees `GZ_VISIBILITY_GUI` (bit 0 /
 /// Bevy layer 1) is always masked OFF so UI overlays never leak into RGB/Depth/Lidar/Thermal/Seg.
 #[inline]
@@ -1834,7 +1877,7 @@ fn build_v2_standard_material(
         AlphaModeV2::Mask => AlphaMode::Mask(m.alpha_cutoff),
         AlphaModeV2::Blend => AlphaMode::Blend,
         AlphaModeV2::Opaque => {
-            if base_alpha < 0.995 || transp > 0.001 {
+            if base_alpha < 0.995 || transp > 0.001 || !m.depth_write_enabled {
                 AlphaMode::Blend
             } else {
                 AlphaMode::Opaque
@@ -1945,7 +1988,9 @@ fn build_v2_standard_material(
         },
         unlit: !m.lighting_enabled,
         alpha_mode,
-        depth_bias: if m.depth_check_enabled { 0.0 } else { 500_000.0 },
+        // True X-ray (`depth_check_enabled == false`) is handled via dedicated Layer-32/33
+        // overlay camera rather than ULP depth_bias (which fails in Reverse-Z and is illegal on LineList).
+        depth_bias: 0.0,
         ..default()
     };
 
@@ -2723,6 +2768,224 @@ fn primitive_geom_scale(kind: GeometryKind, params: [f32; 4]) -> Vec3 {
         }
         _ => Vec3::ONE,
     }
+}
+
+/// Convert a Gazebo Z-up `primitive_geom_scale` into the pre-rotation local scale of the
+/// Bevy primitive `mesh_child` (where `Cylinder`/`Cone`/`Plane` carry `RotX(+90°)` mapping
+/// local `+Y` -> Gazebo `+Z` and local `+Z` -> Gazebo `-Y`).
+fn primitive_mesh_local_scale(kind: GeometryKind, geom_scale: Vec3) -> Vec3 {
+    match kind {
+        GeometryKind::Cylinder | GeometryKind::Cone => {
+            Vec3::new(geom_scale.x, geom_scale.z, geom_scale.y)
+        }
+        GeometryKind::Plane => Vec3::new(geom_scale.x, 1.0, geom_scale.y),
+        _ => geom_scale,
+    }
+}
+
+/// Build a true hollow deduplicated triangle-edge `PrimitiveTopology::LineList` mesh from any
+/// triangle mesh (`TriangleList` or `TriangleStrip`), working identically on Metal, Vulkan,
+/// and WebGPU/Wasm (which lacks `POLYGON_MODE_LINE`) and letting internal COM/inertia/joint
+/// visuals show cleanly through wireframe bodies!
+pub(crate) fn build_wireframe_edge_mesh(src: &Mesh) -> Option<Mesh> {
+    let topo = src.primitive_topology();
+    if !matches!(
+        topo,
+        PrimitiveTopology::TriangleList | PrimitiveTopology::TriangleStrip
+    ) {
+        return None;
+    }
+    let Some(VertexAttributeValues::Float32x3(positions)) = src.attribute(Mesh::ATTRIBUTE_POSITION)
+    else {
+        return None;
+    };
+    if positions.is_empty() {
+        return None;
+    }
+
+    let raw_indices: Vec<u32> = match src.indices() {
+        Some(Indices::U32(idx)) => idx.clone(),
+        Some(Indices::U16(idx)) => idx.iter().map(|&i| i as u32).collect(),
+        None => (0..positions.len() as u32).collect(),
+    };
+    let vlen = positions.len() as u32;
+    let mut edge_set: HashSet<(u32, u32)> = HashSet::with_capacity(raw_indices.len());
+    let mut edge_indices: Vec<u32> = Vec::with_capacity(raw_indices.len() * 2);
+
+    let mut push_edge = |a: u32, b: u32| {
+        if a < vlen && b < vlen && a != b {
+            let key = if a < b { (a, b) } else { (b, a) };
+            if edge_set.insert(key) {
+                edge_indices.push(a);
+                edge_indices.push(b);
+            }
+        }
+    };
+
+    match topo {
+        PrimitiveTopology::TriangleList => {
+            for tri in raw_indices.chunks_exact(3) {
+                push_edge(tri[0], tri[1]);
+                push_edge(tri[1], tri[2]);
+                push_edge(tri[2], tri[0]);
+            }
+        }
+        PrimitiveTopology::TriangleStrip => {
+            for tri in raw_indices.windows(3) {
+                push_edge(tri[0], tri[1]);
+                push_edge(tri[1], tri[2]);
+                push_edge(tri[2], tri[0]);
+            }
+        }
+        _ => {}
+    }
+    if edge_indices.is_empty() {
+        return None;
+    }
+
+    let normals = vec![[0.0f32, 1.0, 0.0]; positions.len()];
+    let mut mesh = Mesh::new(PrimitiveTopology::LineList, RenderAssetUsages::default());
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions.clone());
+    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
+    if let Some(uv0) = src.attribute(Mesh::ATTRIBUTE_UV_0) {
+        mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uv0.clone());
+    }
+    if let Some(uv1) = src.attribute(Mesh::ATTRIBUTE_UV_1) {
+        mesh.insert_attribute(Mesh::ATTRIBUTE_UV_1, uv1.clone());
+    }
+    if let Some(col) = src.attribute(Mesh::ATTRIBUTE_COLOR) {
+        mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, col.clone());
+    }
+    mesh.insert_indices(Indices::U32(edge_indices));
+    Some(mesh)
+}
+
+/// Build an unlit, high-contrast, WebGPU-legal (`depth_bias = 0`) wireframe material derived
+/// from the visual's base material color and albedo texture (so textured glTF models show
+/// crisp colored wireframe edges instead of flat white blobs).
+fn build_wireframe_material(
+    orig: &StandardMaterial,
+    alpha: f32,
+    mesh_has_uv0: bool,
+) -> StandardMaterial {
+    let use_tex = mesh_has_uv0 && orig.base_color_texture.is_some();
+    let s = orig.base_color.to_srgba();
+    let lum = 0.2126 * s.red + 0.7152 * s.green + 0.0722 * s.blue;
+    let color = if use_tex {
+        // Textured glTF/OBJ material: preserve base_color tint so base_color_texture supplies exact colors!
+        Color::srgba(s.red, s.green, s.blue, alpha)
+    } else if lum < 0.14 {
+        // Lift near-black tires/parts so edges stay visible in wireframe mode
+        Color::srgba(
+            (s.red + 0.32).min(1.0),
+            (s.green + 0.34).min(1.0),
+            (s.blue + 0.38).min(1.0),
+            alpha,
+        )
+    } else if lum > 0.90 && (s.red - s.green).abs() < 0.05 && (s.green - s.blue).abs() < 0.05 {
+        // Untextured pure-white material: use a crisp slate tint so edges read cleanly over light backgrounds
+        Color::srgba(0.32, 0.44, 0.58, alpha)
+    } else {
+        Color::srgba(s.red, s.green, s.blue, alpha)
+    };
+    StandardMaterial {
+        base_color: color,
+        base_color_texture: if use_tex {
+            orig.base_color_texture.clone()
+        } else {
+            None
+        },
+        base_color_channel: orig.base_color_channel.clone(),
+        uv_transform: orig.uv_transform,
+        unlit: true,
+        alpha_mode: if alpha < 0.995 {
+            AlphaMode::Blend
+        } else {
+            AlphaMode::Opaque
+        },
+        double_sided: true,
+        cull_mode: None,
+        depth_bias: 0.0,
+        ..default()
+    }
+}
+
+/// Build the unlit `StandardMaterial` for a `DynamicGeometryUpsert`, cleanly reconciling
+/// per-vertex RGBA colors with material diffuse/transparency/depth_write settings so
+/// material-colored `DynamicLines` (e.g. `Default/TransGreen` crosshairs) and vertex-colored
+/// `Marker` / `LidarVisual` streams both render accurately without double-multiplying alpha.
+fn build_dynamic_geom_material(
+    g: &DynamicGeometryUpsert,
+    base_mat_spec: Option<&MaterialUpsert>,
+    base_mat: Option<&StandardMaterial>,
+    parent_transparency: f32,
+) -> (StandardMaterial, bool) {
+    let vcount = g.positions.len() / 3;
+    let has_vertex_colors = vcount > 0 && g.colors.len() >= vcount * 4;
+    let mut any_non_white_rgb = false;
+    let mut any_translucent_vc = false;
+    if has_vertex_colors {
+        for i in 0..vcount {
+            let r = g.colors[i * 4];
+            let gr = g.colors[i * 4 + 1];
+            let b = g.colors[i * 4 + 2];
+            let a = g.colors[i * 4 + 3];
+            if (r - 1.0).abs() > 1e-3 || (gr - 1.0).abs() > 1e-3 || (b - 1.0).abs() > 1e-3 {
+                any_non_white_rgb = true;
+            }
+            if a < 0.995 {
+                any_translucent_vc = true;
+            }
+        }
+    }
+
+    let mut m = if let Some(bm) = base_mat {
+        bm.clone()
+    } else {
+        StandardMaterial {
+            base_color: Color::WHITE,
+            unlit: true,
+            double_sided: true,
+            cull_mode: None,
+            alpha_mode: AlphaMode::Opaque,
+            ..default()
+        }
+    };
+    m.unlit = true;
+    m.double_sided = true;
+    m.cull_mode = None;
+    m.depth_bias = 0.0;
+
+    let mat_diffuse_alpha = base_mat_spec
+        .map(|s| s.diffuse[3].clamp(0.0, 1.0))
+        .unwrap_or_else(|| m.base_color.alpha());
+    let mat_transp = base_mat_spec
+        .map(|s| s.transparency.clamp(0.0, 1.0))
+        .unwrap_or(0.0);
+    let eff_transp = if parent_transparency > 0.001 {
+        parent_transparency.clamp(0.0, 1.0)
+    } else {
+        mat_transp
+    };
+    let target_alpha = (mat_diffuse_alpha * (1.0 - eff_transp)).clamp(0.0, 1.0);
+
+    if has_vertex_colors && any_non_white_rgb {
+        // Explicit per-vertex RGB colors drive hue; preserve material alpha if vertex alphas are opaque.
+        let a = if any_translucent_vc { 1.0 } else { target_alpha };
+        m.base_color = Color::srgba(1.0, 1.0, 1.0, a);
+    } else {
+        // No vertex colors (or all-white default vertex colors) -> keep material RGB + computed alpha!
+        m.base_color.set_alpha(target_alpha);
+    }
+
+    let mat_depth_write = base_mat_spec.map(|s| s.depth_write_enabled).unwrap_or(true);
+    let mat_depth_check = base_mat_spec.map(|s| s.depth_check_enabled).unwrap_or(true);
+    m.alpha_mode = if any_translucent_vc || m.base_color.alpha() < 0.995 || !mat_depth_write {
+        AlphaMode::Blend
+    } else {
+        AlphaMode::Opaque
+    };
+    (m, mat_depth_check)
 }
 
 fn primitive_local_bounds_gz(kind: GeometryKind, params: [f32; 4]) -> Option<(Vec3, Vec3)> {
@@ -3966,26 +4229,53 @@ pub struct V2VisualMeta {
     pub wireframe: bool,
     pub depth_check_enabled: bool,
     pub transparency: f32,
+    /// True once an explicit `VisualFlagsUpdate` with `VISUAL_FLAG_TRANSPARENCY` was applied,
+    /// so `transparency` directly specifies the override rather than combining with `mat_transparency`.
+    pub transparency_overridden: bool,
+    /// Material's unmodified `diffuse[3]` alpha (before `mat_transparency`) to avoid double-multiplying.
+    pub mat_diffuse_alpha: f32,
+    /// Material's own `MaterialUpsert.transparency` (`0.0` for embedded glTF materials).
+    pub mat_transparency: f32,
+    /// Material's `MaterialUpsert.depth_write_enabled` (`true` for embedded glTF materials).
+    pub mat_depth_write: bool,
+    /// Optional material handle override (e.g. from `VISUAL_FLAG_MATERIAL` on glTF or updated material).
+    pub material_override: Option<Handle<StandardMaterial>>,
+    /// Monotonic version of the bound `MaterialRecord`, bumped on in-place `MaterialUpsert` mutations.
+    pub mat_version: u64,
     pub cast_shadows: bool,
     pub lin_vel_bevy: Vec3,
     pub ang_vel_bevy: Vec3,
     pub flags_version: u64,
 }
 
-/// Marker on spawned mesh entities tracking original material state so `VisualFlagsUpdate`
-/// transparency/depth overrides preserve original PBR base colors and glTF textures!
+/// Marker on spawned mesh entities tracking original mesh & material state so hollow wireframe,
+/// transparency, material swap, and X-ray overrides preserve original PBR colors, glTF textures,
+/// and exact BVH/RayPick triangle meshes!
 #[derive(Component, Clone)]
 pub struct V2MeshOverrideState {
+    pub orig_mesh: Handle<Mesh>,
+    pub orig_mat: Handle<StandardMaterial>,
     pub base_alpha: f32,
     pub orig_alpha_mode: AlphaMode,
     pub applied_flags_version: u64,
+    pub applied_mat_version: u64,
     pub cloned_for_override: bool,
+    pub wireframe_active: bool,
 }
 
 /// Tag identifying a v2 viewport `Camera3d` entity.
 #[derive(Component)]
 #[allow(dead_code)]
 pub struct V2ViewportCamera {
+    pub client_id: u64,
+    pub camera_id: u64,
+}
+
+/// Tag identifying a v2 viewport's paired Layer-32/33 X-ray overlay `Camera3d` entity.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Component)]
+#[allow(dead_code)]
+pub struct V2ViewportOverlayCamera {
     pub client_id: u64,
     pub camera_id: u64,
 }
@@ -4014,6 +4304,7 @@ struct ClientSession {
 struct MaterialRecord {
     spec: MaterialUpsert,
     handle: Handle<StandardMaterial>,
+    version: u64,
 }
 
 #[allow(dead_code)]
@@ -4024,6 +4315,8 @@ struct NodeRecord {
     is_gltf: bool,
     geom_scale: Vec3,
     base_mat_handle: Option<Handle<StandardMaterial>>,
+    transparency_overridden: bool,
+    unresolved_parent: bool,
     lin_vel_gz: Vec3,
     ang_vel_gz: Vec3,
     instance_id: u32,
@@ -4051,6 +4344,9 @@ struct DynamicGeomRecord {
     entity: Entity,
     mesh_handle: Handle<Mesh>,
     mat_handle: Handle<StandardMaterial>,
+    eff_vis_mask: u32,
+    eff_depth_check: bool,
+    unresolved_parent: bool,
 }
 
 #[derive(Default)]
@@ -4079,6 +4375,7 @@ struct ViewportState {
     camera_id: u64,
     namespace_prefix: String,
     cam_entity: Entity,
+    overlay_cam_entity: Entity,
     color_image: Handle<Image>,
     shm_writer: Arc<Mutex<ShmViewportWriter>>,
     notify_pub: Option<Arc<V2Publisher>>,
@@ -4554,42 +4851,193 @@ impl V2ServerState {
             .unwrap_or_default()
     }
 
-    fn resolve_parent_entity(&self, ns_prefix: &str, parent_id: u64, world_root: Entity) -> Entity {
+    fn resolve_parent_entity_checked(
+        &self,
+        ns_prefix: &str,
+        parent_id: u64,
+        world_root: Entity,
+    ) -> (Entity, bool) {
         if parent_id == 0 {
-            return world_root;
+            return (world_root, true);
         }
         if let Some(ns) = self.namespaces.get(ns_prefix) {
             if let Some(rec) = ns.nodes.get(&parent_id) {
-                return rec.entity;
+                return (rec.entity, true);
             }
         }
         if ns_prefix != "world" {
             if let Some(world) = self.namespaces.get("world") {
                 if let Some(rec) = world.nodes.get(&parent_id) {
-                    return rec.entity;
+                    return (rec.entity, true);
                 }
             }
         }
-        world_root
+        (world_root, false)
     }
 
-    fn resolve_material_handle(&self, ns_prefix: &str, mat_id: u64) -> Option<Handle<StandardMaterial>> {
+    fn resolve_parent_entity(&self, ns_prefix: &str, parent_id: u64, world_root: Entity) -> Entity {
+        self.resolve_parent_entity_checked(ns_prefix, parent_id, world_root).0
+    }
+
+    fn resolve_material_record(&self, ns_prefix: &str, mat_id: u64) -> Option<&MaterialRecord> {
         if mat_id == 0 {
             return None;
         }
         if let Some(ns) = self.namespaces.get(ns_prefix) {
             if let Some(m) = ns.materials.get(&mat_id) {
-                return Some(m.handle.clone());
+                return Some(m);
             }
         }
         if ns_prefix != "world" {
             if let Some(world) = self.namespaces.get("world") {
                 if let Some(m) = world.materials.get(&mat_id) {
-                    return Some(m.handle.clone());
+                    return Some(m);
                 }
             }
         }
         None
+    }
+
+    fn resolve_node_record(&self, ns_prefix: &str, node_id: u64) -> Option<&NodeRecord> {
+        if node_id == 0 {
+            return None;
+        }
+        if let Some(ns) = self.namespaces.get(ns_prefix) {
+            if let Some(rec) = ns.nodes.get(&node_id) {
+                return Some(rec);
+            }
+        }
+        if ns_prefix != "world" {
+            if let Some(world) = self.namespaces.get("world") {
+                if let Some(rec) = world.nodes.get(&node_id) {
+                    return Some(rec);
+                }
+            }
+        }
+        None
+    }
+
+    /// Combine node-level `depth_check_enabled` with the bound `MaterialUpsert.depth_check_enabled`
+    /// so material-level `SetDepthCheckEnabled(false)` (used by Gazebo COM/Inertia/Joint/Axis
+    /// helper materials) activates true Layer-32/33 X-ray rendering even when `NodeUpsert` left
+    /// `depth_check_enabled = true`.
+    fn effective_node_depth_check(&self, ns_prefix: &str, spec: &NodeUpsert) -> bool {
+        let mat_dc = self
+            .resolve_material_record(ns_prefix, spec.material_id)
+            .map(|m| m.spec.depth_check_enabled)
+            .unwrap_or(true);
+        spec.depth_check_enabled && mat_dc
+    }
+
+    /// Returns `(has_gui_xray, has_world_xray)` across all live visible nodes & dynamic geoms.
+    pub(crate) fn xray_layer_presence(&self) -> (bool, bool) {
+        let mut gui_xray = false;
+        let mut world_xray = false;
+        for (ns_name, ns) in &self.namespaces {
+            for rec in ns.nodes.values() {
+                if !rec.spec.visible || rec.spec.visibility_flags == 0 {
+                    continue;
+                }
+                if !self.effective_node_depth_check(ns_name, &rec.spec) {
+                    if is_gui_only_visibility(rec.spec.visibility_flags) {
+                        gui_xray = true;
+                    } else {
+                        world_xray = true;
+                    }
+                    if gui_xray && world_xray {
+                        return (true, true);
+                    }
+                }
+            }
+            for dg in ns.dynamic_geoms.values() {
+                if !dg.eff_depth_check && dg.eff_vis_mask != 0 {
+                    if is_gui_only_visibility(dg.eff_vis_mask) {
+                        gui_xray = true;
+                    } else {
+                        world_xray = true;
+                    }
+                    if gui_xray && world_xray {
+                        return (true, true);
+                    }
+                }
+            }
+        }
+        (gui_xray, world_xray)
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub(crate) fn has_any_xray_visuals(&self) -> bool {
+        let (g, w) = self.xray_layer_presence();
+        g || w
+    }
+
+    /// Re-resolve any nodes or dynamic geometries whose `parent_id` arrived in a later batch
+    /// (including cross-namespace `gui/*` helpers parenting to `world` link nodes).
+    fn resolve_late_parents(&mut self, world_root: Entity, commands: &mut Commands) -> bool {
+        let mut attached_nodes: Vec<(String, u64, Entity)> = Vec::new();
+        let mut attached_dgs: Vec<(String, u64, Entity, u32, bool)> = Vec::new();
+        for (ns_name, ns) in &self.namespaces {
+            for (&nid, rec) in &ns.nodes {
+                if rec.unresolved_parent && rec.spec.parent_id != 0 {
+                    let (pent, found) =
+                        self.resolve_parent_entity_checked(ns_name, rec.spec.parent_id, world_root);
+                    if found {
+                        attached_nodes.push((ns_name.clone(), nid, pent));
+                    }
+                }
+            }
+            for (&gid, dg) in &ns.dynamic_geoms {
+                if dg.unresolved_parent && dg.spec.parent_visual_id != 0 {
+                    let (pent, found) = self.resolve_parent_entity_checked(
+                        ns_name,
+                        dg.spec.parent_visual_id,
+                        world_root,
+                    );
+                    if found {
+                        let parent_rec =
+                            self.resolve_node_record(ns_name, dg.spec.parent_visual_id);
+                        let p_vis = parent_rec
+                            .map(|r| r.spec.visibility_flags)
+                            .unwrap_or(dg.eff_vis_mask);
+                        let p_dc = parent_rec
+                            .map(|r| self.effective_node_depth_check(ns_name, &r.spec))
+                            .unwrap_or(true);
+                        let m_dc = self
+                            .resolve_material_record(ns_name, dg.spec.material_id)
+                            .map(|m| m.spec.depth_check_enabled)
+                            .unwrap_or(true);
+                        attached_dgs.push((ns_name.clone(), gid, pent, p_vis, p_dc && m_dc));
+                    }
+                }
+            }
+        }
+        let changed = !attached_nodes.is_empty() || !attached_dgs.is_empty();
+        for (ns_name, nid, pent) in attached_nodes {
+            if let Some(rec) = self
+                .namespaces
+                .get_mut(&ns_name)
+                .and_then(|ns| ns.nodes.get_mut(&nid))
+            {
+                commands.entity(rec.entity).insert(ChildOf(pent));
+                rec.unresolved_parent = false;
+            }
+        }
+        for (ns_name, gid, pent, eff_vis, eff_dc) in attached_dgs {
+            if let Some(dg) = self
+                .namespaces
+                .get_mut(&ns_name)
+                .and_then(|ns| ns.dynamic_geoms.get_mut(&gid))
+            {
+                dg.eff_vis_mask = eff_vis;
+                dg.eff_depth_check = eff_dc;
+                dg.unresolved_parent = false;
+                commands.entity(dg.entity).insert((
+                    ChildOf(pent),
+                    compute_effective_render_layers(eff_vis, eff_dc),
+                ));
+            }
+        }
+        changed
     }
 
     fn clear_namespace(&mut self, ns_prefix: &str, commands: &mut Commands) {
@@ -4666,6 +5114,9 @@ impl V2ServerState {
                         w.close(true);
                     }
                     if let Ok(mut e) = commands.get_entity(vp.cam_entity) {
+                        e.despawn();
+                    }
+                    if let Ok(mut e) = commands.get_entity(vp.overlay_cam_entity) {
                         e.despawn();
                     }
                 }
@@ -5266,13 +5717,40 @@ impl V2ServerState {
             }
         }
 
-        // 2. Materials
+        // 2. Materials (mutate existing Handle<StandardMaterial> in place and refresh
+        //    any bound NodeRecords / DynamicGeomRecords so live material edits take effect!)
         for mat in &batch.materials {
             if mat.material_id == 0 {
                 continue;
             }
             let std_mat = build_v2_standard_material(mat, &asset_roots, &mut self.tex_cache, images);
-            let handle = materials.add(std_mat);
+            let (mat_h, new_mat_ver) = if let Some(existing) = self
+                .namespaces
+                .get_mut(&ns_prefix)
+                .and_then(|ns| ns.materials.get_mut(&mat.material_id))
+            {
+                if let Some(mut dst) = materials.get_mut(&existing.handle) {
+                    *dst = std_mat;
+                } else {
+                    existing.handle = materials.add(std_mat);
+                }
+                existing.spec = mat.clone();
+                existing.version = existing.version.wrapping_add(1).max(1);
+                (existing.handle.clone(), existing.version)
+            } else {
+                let h = materials.add(std_mat);
+                if let Some(ns) = self.namespaces.get_mut(&ns_prefix) {
+                    ns.materials.insert(
+                        mat.material_id,
+                        MaterialRecord {
+                            spec: mat.clone(),
+                            handle: h.clone(),
+                            version: 1,
+                        },
+                    );
+                }
+                (h, 1)
+            };
             #[cfg(target_arch = "wasm32")]
             {
                 let mut queue_tex = |uri: &str, srgb: bool, slot: WebTextureSlot| {
@@ -5307,14 +5785,88 @@ impl V2ServerState {
                     queue_tex(&mat.light_map.uri, false, WebTextureSlot::Occlusion);
                 }
             }
-            if let Some(ns) = self.namespaces.get_mut(&ns_prefix) {
-                ns.materials.insert(
-                    mat.material_id,
-                    MaterialRecord {
-                        spec: mat.clone(),
-                        handle,
-                    },
-                );
+            {
+                let base_mat_cloned = materials.get(&mat_h).cloned();
+                // Collect affected nodes and dynamic geoms across this namespace (and gui/* if world)
+                let target_ns_names: Vec<String> = if ns_prefix == "world" {
+                    self.namespaces.keys().cloned().collect()
+                } else {
+                    vec![ns_prefix.clone()]
+                };
+                let mut refreshed_any = false;
+                for tns in target_ns_names {
+                    let Some(ns) = self.namespaces.get_mut(&tns) else {
+                        continue;
+                    };
+                    // Refresh any NodeRecords referencing this material_id
+                    for rec in ns.nodes.values_mut() {
+                        if rec.spec.material_id != mat.material_id {
+                            continue;
+                        }
+                        rec.base_mat_handle = Some(mat_h.clone());
+                        rec.flags_version = rec.flags_version.wrapping_add(1);
+                        let new_ver = rec.flags_version;
+                        let eff_dc = rec.spec.depth_check_enabled && mat.depth_check_enabled;
+                        let update_meta = |m: &mut V2VisualMeta| {
+                            m.depth_check_enabled = eff_dc;
+                            m.mat_diffuse_alpha = mat.diffuse[3].clamp(0.0, 1.0);
+                            m.mat_transparency = mat.transparency.clamp(0.0, 1.0);
+                            m.mat_depth_write = mat.depth_write_enabled;
+                            m.mat_version = new_mat_ver;
+                            if !rec.is_gltf {
+                                m.material_override = Some(mat_h.clone());
+                            }
+                            m.flags_version = new_ver;
+                        };
+                        if let Ok(mut m) = meta_q.get_mut(rec.entity) {
+                            update_meta(&mut m);
+                        }
+                        if let Some(mc) = rec.mesh_child {
+                            if let Ok(mut m) = meta_q.get_mut(mc) {
+                                update_meta(&mut m);
+                            }
+                        }
+                        refreshed_any = true;
+                    }
+                    // Refresh any DynamicGeomRecords referencing this material_id
+                    let dg_ids: Vec<u64> = ns
+                        .dynamic_geoms
+                        .iter()
+                        .filter(|(_, dg)| dg.spec.material_id == mat.material_id)
+                        .map(|(&gid, _)| gid)
+                        .collect();
+                    for gid in dg_ids {
+                        let parent_info = ns.dynamic_geoms.get(&gid).and_then(|dg| {
+                            ns.nodes
+                                .get(&dg.spec.parent_visual_id)
+                                .map(|r| (r.spec.transparency, r.spec.depth_check_enabled))
+                        });
+                        if let Some(dg) = ns.dynamic_geoms.get_mut(&gid) {
+                            let (p_transp, p_dc) = parent_info.unwrap_or((0.0, true));
+                            let (new_dg_mat, mat_dc) = build_dynamic_geom_material(
+                                &dg.spec,
+                                Some(mat),
+                                base_mat_cloned.as_ref(),
+                                p_transp,
+                            );
+                            if let Some(mut dst) = materials.get_mut(&dg.mat_handle) {
+                                *dst = new_dg_mat;
+                            }
+                            dg.eff_depth_check = p_dc && mat_dc;
+                            commands
+                                .entity(dg.entity)
+                                .insert(compute_effective_render_layers(
+                                    dg.eff_vis_mask,
+                                    dg.eff_depth_check,
+                                ));
+                            refreshed_any = true;
+                        }
+                    }
+                }
+                if refreshed_any {
+                    self.visual_flags_epoch = self.visual_flags_epoch.wrapping_add(1);
+                    structural_change = true;
+                }
             }
         }
 
@@ -5343,16 +5895,22 @@ impl V2ServerState {
                 web_assets,
             );
         }
-        // Pass 2: finalize parent links
+        // Pass 2: finalize parent links (and resolve any cross-batch late parents!)
         for node in batch.nodes.iter().filter(|n| allow_node(n)) {
-            let parent_ent = self.resolve_parent_entity(&ns_prefix, node.parent_id, world_root);
+            let (parent_ent, found) =
+                self.resolve_parent_entity_checked(&ns_prefix, node.parent_id, world_root);
             if let Some(rec) = self
                 .namespaces
-                .get(&ns_prefix)
-                .and_then(|ns| ns.nodes.get(&node.node_id))
+                .get_mut(&ns_prefix)
+                .and_then(|ns| ns.nodes.get_mut(&node.node_id))
             {
                 commands.entity(rec.entity).insert(ChildOf(parent_ent));
+                rec.unresolved_parent = !found;
             }
+        }
+        if !batch.nodes.is_empty() && self.resolve_late_parents(world_root, commands) {
+            sync.geometry_version = sync.geometry_version.wrapping_add(1);
+            structural_change = true;
         }
 
         // 4. Transforms (only bump geometry_version when a mesh node actually changed!)
@@ -5434,22 +5992,119 @@ impl V2ServerState {
     }
 
     fn destroy_node(&mut self, ns_prefix: &str, node_id: u64, commands: &mut Commands) {
-        let Some(ns) = self.namespaces.get_mut(ns_prefix) else {
+        // Collect the full descendant subtree (within ns_prefix, and cross-namespace gui/*
+        // children if destroying a "world" node) so Bevy recursive despawn never leaves stale
+        // NodeRecord / DynamicGeomRecord / entity_to_nodes entries behind!
+        let mut to_remove_same_ns: Vec<u64> = vec![node_id];
+        let mut idx = 0;
+        if let Some(ns) = self.namespaces.get(ns_prefix) {
+            if !ns.nodes.contains_key(&node_id) {
+                return;
+            }
+            while idx < to_remove_same_ns.len() {
+                let cur = to_remove_same_ns[idx];
+                idx += 1;
+                for (&cid, crec) in &ns.nodes {
+                    if crec.spec.parent_id == cur && !to_remove_same_ns.contains(&cid) {
+                        to_remove_same_ns.push(cid);
+                    }
+                }
+            }
+        } else {
             return;
-        };
-        let Some(rec) = ns.nodes.remove(&node_id) else {
-            return;
-        };
-        if rec.spec.entity_id != 0 {
-            if let Some(vec) = ns.entity_to_nodes.get_mut(&rec.spec.entity_id) {
-                vec.retain(|&id| id != node_id);
-                if vec.is_empty() {
-                    ns.entity_to_nodes.remove(&rec.spec.entity_id);
+        }
+
+        let removed_set: HashSet<u64> = to_remove_same_ns.iter().copied().collect();
+        let mut root_entity: Option<Entity> = None;
+        if let Some(ns) = self.namespaces.get_mut(ns_prefix) {
+            for &nid in &to_remove_same_ns {
+                if let Some(rec) = ns.nodes.remove(&nid) {
+                    if nid == node_id {
+                        root_entity = Some(rec.entity);
+                    }
+                    if rec.spec.entity_id != 0 {
+                        if let Some(vec) = ns.entity_to_nodes.get_mut(&rec.spec.entity_id) {
+                            vec.retain(|&id| id != nid);
+                            if vec.is_empty() {
+                                ns.entity_to_nodes.remove(&rec.spec.entity_id);
+                            }
+                        }
+                    }
+                }
+            }
+            // Prune attached dynamic geometries belonging to any removed node in this subtree
+            let dg_ids: Vec<u64> = ns
+                .dynamic_geoms
+                .iter()
+                .filter(|(_, dg)| removed_set.contains(&dg.spec.parent_visual_id))
+                .map(|(&gid, _)| gid)
+                .collect();
+            for gid in dg_ids {
+                ns.dynamic_geoms.remove(&gid);
+            }
+        }
+
+        // If destroying a world node, prune any gui/* overlay nodes/dynamic_geoms parented under it
+        if ns_prefix == "world" {
+            let other_ns: Vec<String> = self
+                .namespaces
+                .keys()
+                .filter(|k| k.as_str() != "world")
+                .cloned()
+                .collect();
+            for ons in other_ns {
+                let mut child_ids: Vec<u64> = Vec::new();
+                if let Some(ns) = self.namespaces.get(&ons) {
+                    for (&cid, crec) in &ns.nodes {
+                        if removed_set.contains(&crec.spec.parent_id) {
+                            child_ids.push(cid);
+                        }
+                    }
+                    let mut i = 0;
+                    while i < child_ids.len() {
+                        let cur = child_ids[i];
+                        i += 1;
+                        for (&cid, crec) in &ns.nodes {
+                            if crec.spec.parent_id == cur && !child_ids.contains(&cid) {
+                                child_ids.push(cid);
+                            }
+                        }
+                    }
+                }
+                if let Some(ns) = self.namespaces.get_mut(&ons) {
+                    let child_set: HashSet<u64> = child_ids.iter().copied().collect();
+                    for &cid in &child_ids {
+                        if let Some(rec) = ns.nodes.remove(&cid) {
+                            if rec.spec.entity_id != 0 {
+                                if let Some(vec) = ns.entity_to_nodes.get_mut(&rec.spec.entity_id) {
+                                    vec.retain(|&id| id != cid);
+                                    if vec.is_empty() {
+                                        ns.entity_to_nodes.remove(&rec.spec.entity_id);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let dg_ids: Vec<u64> = ns
+                        .dynamic_geoms
+                        .iter()
+                        .filter(|(_, dg)| {
+                            removed_set.contains(&dg.spec.parent_visual_id)
+                                || child_set.contains(&dg.spec.parent_visual_id)
+                        })
+                        .map(|(&gid, _)| gid)
+                        .collect();
+                    for gid in dg_ids {
+                        ns.dynamic_geoms.remove(&gid);
+                    }
                 }
             }
         }
-        if let Ok(mut e) = commands.get_entity(rec.entity) {
-            e.despawn();
+
+        if let Some(ent) = root_entity {
+            if let Ok(mut e) = commands.get_entity(ent) {
+                e.despawn();
+            }
         }
     }
 
@@ -5505,19 +6160,23 @@ impl V2ServerState {
 
         let (lp, lr) = pose3d_to_gz_pos_rot(&n.local_pose);
         let geom_scale = primitive_geom_scale(n.geom_kind, n.geom_params);
-        let eff_scale = Vec3::new(
-            n.local_scale.x as f32 * geom_scale.x,
-            n.local_scale.y as f32 * geom_scale.y,
-            n.local_scale.z as f32 * geom_scale.z,
+        let mesh_local_scale = primitive_mesh_local_scale(n.geom_kind, geom_scale);
+        let node_local_scale = Vec3::new(
+            n.local_scale.x as f32,
+            n.local_scale.y as f32,
+            n.local_scale.z as f32,
         );
 
-        let parent_ent = self.resolve_parent_entity(ns_prefix, n.parent_id, world_root);
+        let (parent_ent, parent_found) =
+            self.resolve_parent_entity_checked(ns_prefix, n.parent_id, world_root);
         let vis_comp = if n.visible {
             Visibility::Inherited
         } else {
             Visibility::Hidden
         };
+        let is_gui_ns = ns_prefix != "world";
         let is_gui_overlay = is_gui_only_visibility(n.visibility_flags)
+            || (is_gui_ns && n.visibility_flags == 0xFFFF_FFFF)
             || find_prop(&n.properties, "gz:gui_overlay")
                 .and_then(|kv| kv.as_bool())
                 .unwrap_or(false);
@@ -5526,12 +6185,30 @@ impl V2ServerState {
         } else {
             n.visibility_flags
         };
-        let eff_cast_shadows = n.cast_shadows && !is_gui_overlay;
-        let render_layers = visibility_mask_to_render_layers(eff_vis_flags);
+        let resolved_mat = self.resolve_material_record(ns_prefix, n.material_id);
+        let base_mat_handle = resolved_mat.map(|m| m.handle.clone());
+        let mat_diffuse_alpha = resolved_mat
+            .map(|m| m.spec.diffuse[3].clamp(0.0, 1.0))
+            .unwrap_or(1.0);
+        let mat_transparency = resolved_mat
+            .map(|m| m.spec.transparency.clamp(0.0, 1.0))
+            .unwrap_or(0.0);
+        let mat_depth_check = resolved_mat
+            .map(|m| m.spec.depth_check_enabled)
+            .unwrap_or(true);
+        let mat_depth_write = resolved_mat
+            .map(|m| m.spec.depth_write_enabled)
+            .unwrap_or(true);
+        let mat_version = resolved_mat.map(|m| m.version).unwrap_or(0);
+        let eff_depth_check = n.depth_check_enabled && mat_depth_check;
+        let eff_transp = n.transparency.clamp(0.0, 1.0).max(mat_transparency);
+        let eff_alpha = (mat_diffuse_alpha * (1.0 - eff_transp)).clamp(0.0, 1.0);
+        let eff_cast_shadows =
+            n.cast_shadows && !is_gui_overlay && eff_depth_check && !n.wireframe && eff_alpha >= 0.995;
+        let render_layers = compute_effective_render_layers(eff_vis_flags, eff_depth_check);
         let instance_id = self.next_instance_id;
         self.next_instance_id = self.next_instance_id.wrapping_add(1).max(1);
 
-        let base_mat_handle = self.resolve_material_handle(ns_prefix, n.material_id);
         let reflectivity = base_mat_handle
             .as_ref()
             .and_then(|h| materials.get(h))
@@ -5553,20 +6230,28 @@ impl V2ServerState {
             temperature: n.temperature,
             reflectivity,
             wireframe: n.wireframe,
-            depth_check_enabled: n.depth_check_enabled,
-            transparency: n.transparency,
-            cast_shadows: eff_cast_shadows,
+            depth_check_enabled: eff_depth_check,
+            transparency: n.transparency.clamp(0.0, 1.0),
+            transparency_overridden: false,
+            mat_diffuse_alpha,
+            mat_transparency,
+            mat_depth_write,
+            material_override: None,
+            mat_version,
+            cast_shadows: n.cast_shadows && !is_gui_overlay,
             lin_vel_bevy: Vec3::ZERO,
             ang_vel_bevy: Vec3::ZERO,
             flags_version: 1,
         };
 
+        // Keep ONLY `n.local_scale` on `node_entity` so child debug visuals and
+        // `DynamicGeometryUpsert`s never inherit primitive `geom_scale` dimensions!
         let node_entity = commands
             .spawn((
                 Transform {
                     translation: lp,
                     rotation: lr,
-                    scale: eff_scale,
+                    scale: node_local_scale,
                 },
                 vis_comp,
                 meta.clone(),
@@ -5590,74 +6275,95 @@ impl V2ServerState {
         // Helper to spawn a single primitive/inline/OBJ/STL mesh child under node_entity
         let spawn_mesh_child = |mesh_h: Handle<Mesh>,
                                     child_rot: Quat,
+                                    child_scale: Vec3,
                                     default_double_sided: bool,
                                     commands: &mut Commands,
                                     materials: &mut Assets<StandardMaterial>|
          -> Entity {
-            let mat_h = if let Some(ref existing) = base_mat_handle {
-                let mut cloned = materials.get(existing).cloned().unwrap_or_default();
-                if default_double_sided {
-                    cloned.double_sided = true;
-                    cloned.cull_mode = None;
-                }
-                let orig_alpha = cloned.base_color.alpha();
-                let orig_mode = cloned.alpha_mode;
-                if n.transparency > 0.001 {
-                    cloned
-                        .base_color
-                        .set_alpha((orig_alpha * (1.0 - n.transparency.clamp(0.0, 1.0))).clamp(0.0, 1.0));
-                    cloned.alpha_mode = AlphaMode::Blend;
-                }
-                if !n.depth_check_enabled {
-                    cloned.depth_bias = 500_000.0;
-                }
-                (materials.add(cloned), orig_alpha, orig_mode)
-            } else {
-                let mut def = StandardMaterial {
-                    base_color: Color::srgb(0.72, 0.72, 0.72),
-                    perceptual_roughness: 0.5,
-                    metallic: 0.0,
-                    double_sided: default_double_sided,
-                    cull_mode: if default_double_sided {
-                        None
+            let (orig_mat_h, active_mat_h, orig_alpha, orig_mode, cloned_flag) =
+                if let Some(ref existing) = base_mat_handle {
+                    let mut cloned = materials.get(existing).cloned().unwrap_or_default();
+                    let orig_mode = cloned.alpha_mode;
+                    if default_double_sided {
+                        cloned.double_sided = true;
+                        cloned.cull_mode = None;
+                    }
+                    // Apply effective transparency without double-multiplying mat_transparency
+                    cloned.base_color.set_alpha(eff_alpha);
+                    if eff_alpha < 0.995 || !mat_depth_write {
+                        cloned.alpha_mode = AlphaMode::Blend;
+                    }
+                    cloned.depth_bias = 0.0;
+                    (
+                        existing.clone(),
+                        materials.add(cloned),
+                        mat_diffuse_alpha,
+                        orig_mode,
+                        true,
+                    )
+                } else {
+                    let mut def = StandardMaterial {
+                        base_color: Color::srgba(0.72, 0.72, 0.72, eff_alpha),
+                        perceptual_roughness: 0.5,
+                        metallic: 0.0,
+                        double_sided: default_double_sided,
+                        cull_mode: if default_double_sided {
+                            None
+                        } else {
+                            Some(wgpu::Face::Back)
+                        },
+                        alpha_mode: if eff_alpha < 0.995 {
+                            AlphaMode::Blend
+                        } else {
+                            AlphaMode::Opaque
+                        },
+                        depth_bias: 0.0,
+                        ..default()
+                    };
+                    let orig_mode = if eff_alpha < 0.995 {
+                        AlphaMode::Opaque
                     } else {
-                        Some(wgpu::Face::Back)
-                    },
-                    ..default()
+                        def.alpha_mode
+                    };
+                    let h = materials.add(def.clone());
+                    if eff_alpha < 0.995 {
+                        def.base_color.set_alpha(1.0);
+                        def.alpha_mode = AlphaMode::Opaque;
+                    }
+                    let orig_h = materials.add(def);
+                    (orig_h, h, 1.0, orig_mode, true)
                 };
-                let orig_alpha = 1.0;
-                let orig_mode = def.alpha_mode;
-                if n.transparency > 0.001 {
-                    def.base_color
-                        .set_alpha((1.0 - n.transparency.clamp(0.0, 1.0)).clamp(0.0, 1.0));
-                    def.alpha_mode = AlphaMode::Blend;
-                }
-                if !n.depth_check_enabled {
-                    def.depth_bias = 500_000.0;
-                }
-                (materials.add(def), orig_alpha, orig_mode)
-            };
 
             let mut ec = commands.spawn((
-                Mesh3d(mesh_h),
-                MeshMaterial3d(mat_h.0),
-                Transform::from_rotation(child_rot),
+                Mesh3d(mesh_h.clone()),
+                MeshMaterial3d(active_mat_h),
+                Transform {
+                    translation: Vec3::ZERO,
+                    rotation: child_rot,
+                    scale: child_scale,
+                },
                 render_layers.clone(),
                 meta.clone(),
                 V2MeshOverrideState {
-                    base_alpha: mat_h.1,
-                    orig_alpha_mode: mat_h.2,
-                    applied_flags_version: 1,
-                    cloned_for_override: true,
+                    orig_mesh: mesh_h,
+                    orig_mat: orig_mat_h,
+                    base_alpha: orig_alpha,
+                    orig_alpha_mode: orig_mode,
+                    // If wireframe is requested on spawn, set applied_flags_version = 0 so
+                    // `sync_v2_visual_overrides_system` swaps in the cached hollow edge LineList
+                    // on this very tick!
+                    applied_flags_version: if n.wireframe { 0 } else { 1 },
+                    applied_mat_version: mat_version,
+                    cloned_for_override: cloned_flag,
+                    wireframe_active: false,
                 },
                 ChildOf(node_entity),
             ));
-            #[cfg(not(target_arch = "wasm32"))]
-            if n.wireframe {
-                ec.insert((Wireframe, WireframeColor { color: Color::WHITE }));
-            }
             if !eff_cast_shadows {
                 ec.insert(NotShadowCaster);
+            }
+            if !eff_depth_check {
+                ec.insert(NotShadowReceiver);
             }
             ec.id()
         };
@@ -5666,12 +6372,26 @@ impl V2ServerState {
             GeometryKind::None | GeometryKind::Heightmap | GeometryKind::Text => {}
             GeometryKind::Box => {
                 if let Some(mh) = self.unit_box.clone() {
-                    mesh_child = Some(spawn_mesh_child(mh, Quat::IDENTITY, false, commands, materials));
+                    mesh_child = Some(spawn_mesh_child(
+                        mh,
+                        Quat::IDENTITY,
+                        mesh_local_scale,
+                        false,
+                        commands,
+                        materials,
+                    ));
                 }
             }
             GeometryKind::Sphere => {
                 if let Some(mh) = self.unit_sphere.clone() {
-                    mesh_child = Some(spawn_mesh_child(mh, Quat::IDENTITY, false, commands, materials));
+                    mesh_child = Some(spawn_mesh_child(
+                        mh,
+                        Quat::IDENTITY,
+                        mesh_local_scale,
+                        false,
+                        commands,
+                        materials,
+                    ));
                 }
             }
             GeometryKind::Cylinder => {
@@ -5679,6 +6399,7 @@ impl V2ServerState {
                     mesh_child = Some(spawn_mesh_child(
                         mh,
                         Quat::from_rotation_x(FRAC_PI_2),
+                        mesh_local_scale,
                         false,
                         commands,
                         materials,
@@ -5690,6 +6411,7 @@ impl V2ServerState {
                     mesh_child = Some(spawn_mesh_child(
                         mh,
                         Quat::from_rotation_x(FRAC_PI_2),
+                        mesh_local_scale,
                         false,
                         commands,
                         materials,
@@ -5703,6 +6425,7 @@ impl V2ServerState {
                 mesh_child = Some(spawn_mesh_child(
                     mh,
                     Quat::from_rotation_x(FRAC_PI_2),
+                    Vec3::ONE,
                     false,
                     commands,
                     materials,
@@ -5713,6 +6436,7 @@ impl V2ServerState {
                     mesh_child = Some(spawn_mesh_child(
                         mh,
                         Quat::from_rotation_x(FRAC_PI_2),
+                        mesh_local_scale,
                         true,
                         commands,
                         materials,
@@ -5736,7 +6460,14 @@ impl V2ServerState {
                         build_inline_mesh(&n.inline_mesh).map(|m| meshes.add(m))
                     };
                     if let Some(mh) = mh {
-                        mesh_child = Some(spawn_mesh_child(mh, Quat::IDENTITY, false, commands, materials));
+                        mesh_child = Some(spawn_mesh_child(
+                            mh,
+                            Quat::IDENTITY,
+                            Vec3::ONE,
+                            false,
+                            commands,
+                            materials,
+                        ));
                     }
                 }
             }
@@ -5783,6 +6514,7 @@ impl V2ServerState {
                                 mesh_child = Some(spawn_mesh_child(
                                     mh,
                                     Quat::IDENTITY,
+                                    Vec3::ONE,
                                     false,
                                     commands,
                                     materials,
@@ -5803,6 +6535,7 @@ impl V2ServerState {
                                 mesh_child = Some(spawn_mesh_child(
                                     mh,
                                     Quat::IDENTITY,
+                                    Vec3::ONE,
                                     false,
                                     commands,
                                     materials,
@@ -5831,6 +6564,7 @@ impl V2ServerState {
                                 mesh_child = Some(spawn_mesh_child(
                                     mh,
                                     Quat::IDENTITY,
+                                    Vec3::ONE,
                                     false,
                                     commands,
                                     materials,
@@ -5846,6 +6580,7 @@ impl V2ServerState {
                                     mesh_child = Some(spawn_mesh_child(
                                         mh,
                                         Quat::IDENTITY,
+                                        Vec3::ONE,
                                         false,
                                         commands,
                                         materials,
@@ -5865,6 +6600,7 @@ impl V2ServerState {
                         mesh_child = Some(spawn_mesh_child(
                             mh,
                             Quat::IDENTITY,
+                            Vec3::ONE,
                             false,
                             commands,
                             materials,
@@ -5917,6 +6653,7 @@ impl V2ServerState {
                                         mesh_child = Some(spawn_mesh_child(
                                             mh,
                                             Quat::IDENTITY,
+                                            Vec3::ONE,
                                             false,
                                             commands,
                                             materials,
@@ -5943,6 +6680,7 @@ impl V2ServerState {
                                             mesh_child = Some(spawn_mesh_child(
                                                 mh,
                                                 Quat::IDENTITY,
+                                                Vec3::ONE,
                                                 false,
                                                 commands,
                                                 materials,
@@ -5958,6 +6696,7 @@ impl V2ServerState {
                             mesh_child = Some(spawn_mesh_child(
                                 mh,
                                 Quat::IDENTITY,
+                                Vec3::ONE,
                                 false,
                                 commands,
                                 materials,
@@ -5977,7 +6716,7 @@ impl V2ServerState {
             }
             let mut stored_spec = n.clone();
             stored_spec.visibility_flags = eff_vis_flags;
-            stored_spec.cast_shadows = eff_cast_shadows;
+            stored_spec.cast_shadows = n.cast_shadows && !is_gui_overlay;
             ns.nodes.insert(
                 n.node_id,
                 NodeRecord {
@@ -5987,6 +6726,8 @@ impl V2ServerState {
                     is_gltf,
                     geom_scale,
                     base_mat_handle,
+                    transparency_overridden: false,
+                    unresolved_parent: !parent_found,
                     lin_vel_gz: Vec3::ZERO,
                     ang_vel_gz: Vec3::ZERO,
                     instance_id,
@@ -6032,21 +6773,29 @@ impl V2ServerState {
                 if did_reparent {
                     rec.spec.parent_id = t.parent_id;
                 }
-                Some((rec.entity, rec.mesh_child, rec.geom_scale, did_reparent))
+                Some((rec.entity, rec.mesh_child, did_reparent))
             });
 
         if let Some(opt) = node_target {
-            let Some((ent, mesh_child, geom_scale, did_reparent)) = opt else {
+            let Some((ent, mesh_child, did_reparent)) = opt else {
                 return (false, false);
             };
             if did_reparent {
-                let new_parent = self.resolve_parent_entity(ns_prefix, t.parent_id, world_root);
+                let (new_parent, found) =
+                    self.resolve_parent_entity_checked(ns_prefix, t.parent_id, world_root);
                 commands.entity(ent).insert(ChildOf(new_parent));
+                if let Some(rec) = self
+                    .namespaces
+                    .get_mut(ns_prefix)
+                    .and_then(|ns| ns.nodes.get_mut(&t.node_id))
+                {
+                    rec.unresolved_parent = !found;
+                }
             }
             let new_scale = Vec3::new(
-                t.local_scale.x as f32 * geom_scale.x,
-                t.local_scale.y as f32 * geom_scale.y,
-                t.local_scale.z as f32 * geom_scale.z,
+                t.local_scale.x as f32,
+                t.local_scale.y as f32,
+                t.local_scale.z as f32,
             );
             if let Ok(mut tf) = transform_q.get_mut(ent) {
                 if tf.translation != lp || tf.rotation != lr || tf.scale != new_scale {
@@ -6134,6 +6883,11 @@ impl V2ServerState {
                 vp.config.camera_pose = t.local_pose;
                 let new_tf = gz_pose_to_bevy_camera_transform(&t.local_pose);
                 if let Ok(mut tf) = transform_q.get_mut(vp.cam_entity) {
+                    if *tf != new_tf {
+                        *tf = new_tf;
+                    }
+                }
+                if let Ok(mut tf) = transform_q.get_mut(vp.overlay_cam_entity) {
                     if *tf != new_tf {
                         *tf = new_tf;
                     }
@@ -6415,25 +7169,43 @@ impl V2ServerState {
                             *tf = new_tf;
                         }
                     }
+                    if let Ok(mut tf) = transform_q.get_mut(vp.overlay_cam_entity) {
+                        if *tf != new_tf {
+                            *tf = new_tf;
+                        }
+                    }
                     let proj_changed = (vp.config.hfov - prev_hfov).abs() > 1e-6
                         || (vp.config.near_clip - prev_near).abs() > 1e-6
                         || (vp.config.far_clip - prev_far).abs() > 1e-6
                         || vp.config.is_orthographic != prev_ortho;
                     let vis_changed = vp.config.visibility_mask != prev_vis;
                     if proj_changed || vis_changed {
+                        let new_proj = proj_changed.then(|| {
+                            make_camera_projection(
+                                vp.width,
+                                vp.height,
+                                vp.config.hfov,
+                                vp.config.near_clip,
+                                vp.config.far_clip,
+                                vp.config.is_orthographic,
+                            )
+                        });
                         if let Ok((_, mut proj, mut layers)) = cam_q.get_mut(vp.cam_entity) {
-                            if proj_changed {
-                                *proj = make_camera_projection(
-                                    vp.width,
-                                    vp.height,
-                                    vp.config.hfov,
-                                    vp.config.near_clip,
-                                    vp.config.far_clip,
-                                    vp.config.is_orthographic,
-                                );
+                            if let Some(ref np) = new_proj {
+                                *proj = np.clone();
                             }
                             if vis_changed {
                                 *layers = visibility_mask_to_render_layers(vp.config.visibility_mask);
+                            }
+                        }
+                        if let Ok((_, mut oproj, mut olayers)) =
+                            cam_q.get_mut(vp.overlay_cam_entity)
+                        {
+                            if let Some(np) = new_proj {
+                                *oproj = np;
+                            }
+                            if vis_changed {
+                                *olayers = viewport_overlay_render_layers(vp.config.visibility_mask);
                             }
                         }
                     }
@@ -6636,18 +7408,22 @@ impl V2ServerState {
         if g.geom_id == 0 {
             return;
         }
-        let parent_ent = self.resolve_parent_entity(ns_prefix, g.parent_visual_id, world_root);
-        let parent_vis_mask = if g.parent_visual_id != 0 {
-            self.namespaces
-                .get(ns_prefix)
-                .and_then(|ns| ns.nodes.get(&g.parent_visual_id))
-                .map(|r| r.spec.visibility_flags)
-                .unwrap_or(GZ_VISIBILITY_GUI)
-        } else if ns_prefix != "world" {
+        let (parent_ent, parent_found) =
+            self.resolve_parent_entity_checked(ns_prefix, g.parent_visual_id, world_root);
+        let parent_rec = self.resolve_node_record(ns_prefix, g.parent_visual_id);
+        let parent_vis_mask = if let Some(pr) = parent_rec {
+            pr.spec.visibility_flags
+        } else if g.parent_visual_id != 0 || ns_prefix != "world" {
             GZ_VISIBILITY_GUI
         } else {
             0xFFFF_FFFF
         };
+        let parent_depth_check = parent_rec
+            .map(|pr| self.effective_node_depth_check(ns_prefix, &pr.spec))
+            .unwrap_or(true);
+        let parent_transparency = parent_rec
+            .map(|pr| pr.spec.transparency)
+            .unwrap_or(0.0);
 
         let Some(new_mesh) = build_dynamic_geom_mesh(g) else {
             // Empty geometry -> remove if it existed
@@ -6661,45 +7437,12 @@ impl V2ServerState {
             return;
         };
 
-        let has_vertex_colors = !g.colors.is_empty();
-        let is_triangle_topo = matches!(
-            new_mesh.primitive_topology(),
-            PrimitiveTopology::TriangleList | PrimitiveTopology::TriangleStrip
-        );
-        let mat = if g.material_id != 0 {
-            if let Some(h) = self.resolve_material_handle(ns_prefix, g.material_id) {
-                let mut m = materials.get(&h).cloned().unwrap_or_default();
-                m.unlit = true;
-                m.double_sided = true;
-                m.cull_mode = None;
-                if has_vertex_colors {
-                    m.base_color = Color::WHITE;
-                }
-                if !is_triangle_topo {
-                    // WebGPU spec forbids non-zero depthBias on LineList/LineStrip/PointList.
-                    m.depth_bias = 0.0;
-                }
-                m
-            } else {
-                StandardMaterial {
-                    base_color: Color::WHITE,
-                    unlit: true,
-                    double_sided: true,
-                    cull_mode: None,
-                    alpha_mode: AlphaMode::Blend,
-                    ..default()
-                }
-            }
-        } else {
-            StandardMaterial {
-                base_color: Color::WHITE,
-                unlit: true,
-                double_sided: true,
-                cull_mode: None,
-                alpha_mode: AlphaMode::Blend,
-                ..default()
-            }
-        };
+        let resolved_mat = self.resolve_material_record(ns_prefix, g.material_id);
+        let base_mat_spec = resolved_mat.map(|m| &m.spec);
+        let base_mat = resolved_mat.and_then(|m| materials.get(&m.handle));
+        let (mat, mat_depth_check) =
+            build_dynamic_geom_material(g, base_mat_spec, base_mat, parent_transparency);
+        let eff_depth_check = parent_depth_check && mat_depth_check;
 
         if let Some(ns) = self.namespaces.get_mut(ns_prefix) {
             if let Some(old) = ns.dynamic_geoms.remove(&g.geom_id) {
@@ -6716,7 +7459,7 @@ impl V2ServerState {
                 Mesh3d(mesh_handle.clone()),
                 MeshMaterial3d(mat_handle.clone()),
                 Transform::IDENTITY,
-                visibility_mask_to_render_layers(parent_vis_mask),
+                compute_effective_render_layers(parent_vis_mask, eff_depth_check),
                 NotShadowCaster,
                 NotShadowReceiver,
                 ChildOf(parent_ent),
@@ -6731,6 +7474,9 @@ impl V2ServerState {
                     entity: ent,
                     mesh_handle,
                     mat_handle,
+                    eff_vis_mask: parent_vis_mask,
+                    eff_depth_check,
+                    unresolved_parent: !parent_found,
                 },
             );
         }
@@ -6787,83 +7533,209 @@ impl V2ServerState {
             }
         }
 
-        let new_mat_handle = if (f.mask_bits & VISUAL_FLAG_MATERIAL) != 0 && f.material_id != 0 {
-            self.resolve_material_handle(ns_prefix, f.material_id)
+        let new_mat_info = if (f.mask_bits & VISUAL_FLAG_MATERIAL) != 0 && f.material_id != 0 {
+            self.resolve_material_record(ns_prefix, f.material_id)
+                .map(|m| {
+                    (
+                        m.handle.clone(),
+                        m.spec.clone(),
+                        m.version,
+                    )
+                })
         } else {
             None
         };
 
         for (tns, nid) in targets {
-            let Some(rec) = self
+            let cur_mat_id = self
                 .namespaces
-                .get_mut(&tns)
-                .and_then(|ns| ns.nodes.get_mut(&nid))
-            else {
-                continue;
-            };
-            if (f.mask_bits & VISUAL_FLAG_VISIBILITY_MASK) != 0 {
-                rec.spec.visibility_flags = f.visibility_mask;
-            }
-            if (f.mask_bits & VISUAL_FLAG_VISIBLE) != 0 {
-                rec.spec.visible = f.visible;
-                if let Ok(mut v) = vis_q.get_mut(rec.entity) {
-                    *v = if f.visible {
-                        Visibility::Inherited
+                .get(&tns)
+                .and_then(|ns| ns.nodes.get(&nid))
+                .map(|r| {
+                    if new_mat_info.is_some() {
+                        f.material_id
                     } else {
-                        Visibility::Hidden
-                    };
-                }
-            }
-            if (f.mask_bits & VISUAL_FLAG_WIREFRAME) != 0 {
-                rec.spec.wireframe = f.wireframe;
-            }
-            if (f.mask_bits & VISUAL_FLAG_DEPTH_CHECK) != 0 {
-                rec.spec.depth_check_enabled = f.depth_check_enabled;
-            }
-            if (f.mask_bits & VISUAL_FLAG_TRANSPARENCY) != 0 {
-                rec.spec.transparency = f.transparency_override.clamp(0.0, 1.0);
-            }
-            if (f.mask_bits & VISUAL_FLAG_CAST_SHADOWS) != 0 {
-                rec.spec.cast_shadows = f.cast_shadows;
-            }
-            if let Some(ref mh) = new_mat_handle {
-                rec.spec.material_id = f.material_id;
-                rec.base_mat_handle = Some(mh.clone());
-                if let Some(mc) = rec.mesh_child {
-                    if !rec.is_gltf {
-                        let cloned = materials.get(mh).cloned().unwrap_or_default();
-                        let base_alpha = cloned.base_color.alpha();
-                        let orig_mode = cloned.alpha_mode;
-                        let h = materials.add(cloned);
-                        commands.entity(mc).insert((
-                            MeshMaterial3d(h),
-                            V2MeshOverrideState {
-                                base_alpha,
-                                orig_alpha_mode: orig_mode,
-                                applied_flags_version: 0,
-                                cloned_for_override: true,
-                            },
-                        ));
+                        r.spec.material_id
+                    }
+                })
+                .unwrap_or(0);
+            let eff_mat_spec = new_mat_info
+                .as_ref()
+                .map(|(_, s, _)| s.clone())
+                .or_else(|| {
+                    self.resolve_material_record(&tns, cur_mat_id)
+                        .map(|m| m.spec.clone())
+                });
+            let mat_depth_check = eff_mat_spec
+                .as_ref()
+                .map(|s| s.depth_check_enabled)
+                .unwrap_or(true);
+            let mat_diffuse_alpha = eff_mat_spec
+                .as_ref()
+                .map(|s| s.diffuse[3].clamp(0.0, 1.0));
+            let mat_transparency = eff_mat_spec
+                .as_ref()
+                .map(|s| s.transparency.clamp(0.0, 1.0));
+            let mat_depth_write = eff_mat_spec
+                .as_ref()
+                .map(|s| s.depth_write_enabled)
+                .unwrap_or(true);
+
+            let (updated_vis_mask, updated_eff_dc, updated_transp, updated_mat_id, updated_visible) = {
+                let Some(rec) = self
+                    .namespaces
+                    .get_mut(&tns)
+                    .and_then(|ns| ns.nodes.get_mut(&nid))
+                else {
+                    continue;
+                };
+                if (f.mask_bits & VISUAL_FLAG_VISIBILITY_MASK) != 0 {
+                    rec.spec.visibility_flags = f.visibility_mask;
+                    if is_gui_only_visibility(f.visibility_mask) {
+                        rec.spec.cast_shadows = false;
                     }
                 }
-            }
+                if (f.mask_bits & VISUAL_FLAG_VISIBLE) != 0 {
+                    rec.spec.visible = f.visible;
+                    if let Ok(mut v) = vis_q.get_mut(rec.entity) {
+                        *v = if f.visible {
+                            Visibility::Inherited
+                        } else {
+                            Visibility::Hidden
+                        };
+                    }
+                }
+                if (f.mask_bits & VISUAL_FLAG_WIREFRAME) != 0 {
+                    rec.spec.wireframe = f.wireframe;
+                }
+                if (f.mask_bits & VISUAL_FLAG_DEPTH_CHECK) != 0 {
+                    rec.spec.depth_check_enabled = f.depth_check_enabled;
+                }
+                if (f.mask_bits & VISUAL_FLAG_TRANSPARENCY) != 0 {
+                    rec.spec.transparency = f.transparency_override.clamp(0.0, 1.0);
+                    rec.transparency_overridden = true;
+                }
+                if (f.mask_bits & VISUAL_FLAG_CAST_SHADOWS) != 0 {
+                    rec.spec.cast_shadows =
+                        f.cast_shadows && !is_gui_only_visibility(rec.spec.visibility_flags);
+                }
+                if let Some((ref mh, _, _)) = new_mat_info {
+                    rec.spec.material_id = f.material_id;
+                    rec.base_mat_handle = Some(mh.clone());
+                }
 
-            rec.flags_version = rec.flags_version.wrapping_add(1);
-            let new_ver = rec.flags_version;
-            let update_meta = |m: &mut V2VisualMeta| {
-                m.visibility_mask = rec.spec.visibility_flags;
-                m.wireframe = rec.spec.wireframe;
-                m.depth_check_enabled = rec.spec.depth_check_enabled;
-                m.transparency = rec.spec.transparency;
-                m.cast_shadows = rec.spec.cast_shadows;
-                m.flags_version = new_ver;
-            };
-            if let Ok(mut m) = meta_q.get_mut(rec.entity) {
-                update_meta(&mut m);
-            }
-            if let Some(mc) = rec.mesh_child {
-                if let Ok(mut m) = meta_q.get_mut(mc) {
+                let eff_dc = rec.spec.depth_check_enabled && mat_depth_check;
+                rec.flags_version = rec.flags_version.wrapping_add(1);
+                let new_ver = rec.flags_version;
+                let mat_override_h = new_mat_info.as_ref().map(|(h, _, _)| h.clone());
+                let mat_override_ver = new_mat_info.as_ref().map(|(_, _, v)| *v);
+                let update_meta = |m: &mut V2VisualMeta| {
+                    m.visibility_mask = rec.spec.visibility_flags;
+                    m.wireframe = rec.spec.wireframe;
+                    m.depth_check_enabled = eff_dc;
+                    m.transparency = rec.spec.transparency;
+                    m.transparency_overridden = rec.transparency_overridden;
+                    m.cast_shadows = rec.spec.cast_shadows;
+                    m.mat_depth_write = mat_depth_write;
+                    if let Some(da) = mat_diffuse_alpha {
+                        m.mat_diffuse_alpha = da;
+                    }
+                    if let Some(mt) = mat_transparency {
+                        m.mat_transparency = mt;
+                    }
+                    if let Some(ref mh) = mat_override_h {
+                        // Applies cleanly to BOTH primitives AND glTF descendant meshes in
+                        // `sync_v2_visual_overrides_system`!
+                        m.material_override = Some(mh.clone());
+                    }
+                    if let Some(mv) = mat_override_ver {
+                        m.mat_version = mv;
+                    }
+                    m.flags_version = new_ver;
+                };
+                if let Ok(mut m) = meta_q.get_mut(rec.entity) {
                     update_meta(&mut m);
+                }
+                if let Some(mc) = rec.mesh_child {
+                    if let Ok(mut m) = meta_q.get_mut(mc) {
+                        update_meta(&mut m);
+                    }
+                }
+                (
+                    rec.spec.visibility_flags,
+                    eff_dc,
+                    rec.spec.transparency,
+                    rec.spec.material_id,
+                    rec.spec.visible,
+                )
+            };
+
+            // Propagate VisualFlagsUpdate to any attached DynamicGeomRecords parented to `nid`
+            let dg_ns_list: Vec<String> = if tns == "world" {
+                self.namespaces.keys().cloned().collect()
+            } else {
+                vec![tns.clone()]
+            };
+            for dg_ns in dg_ns_list {
+                let dg_ids: Vec<(u64, u64)> = self
+                    .namespaces
+                    .get(&dg_ns)
+                    .map(|ns| {
+                        ns.dynamic_geoms
+                            .iter()
+                            .filter(|(_, dg)| dg.spec.parent_visual_id == nid)
+                            .map(|(&gid, dg)| (gid, dg.spec.material_id))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for (gid, orig_dg_mat_id) in dg_ids {
+                    let eff_dg_mat_id = if (f.mask_bits & VISUAL_FLAG_MATERIAL) != 0
+                        && updated_mat_id != 0
+                    {
+                        updated_mat_id
+                    } else {
+                        orig_dg_mat_id
+                    };
+                    let dg_mat_rec = self.resolve_material_record(&dg_ns, eff_dg_mat_id);
+                    let dg_mat_spec = dg_mat_rec.map(|m| m.spec.clone());
+                    let dg_mat_std = dg_mat_rec.and_then(|m| materials.get(&m.handle).cloned());
+                    if let Some(dg) = self
+                        .namespaces
+                        .get_mut(&dg_ns)
+                        .and_then(|ns| ns.dynamic_geoms.get_mut(&gid))
+                    {
+                        if (f.mask_bits & VISUAL_FLAG_MATERIAL) != 0 && updated_mat_id != 0 {
+                            dg.spec.material_id = updated_mat_id;
+                        }
+                        if (f.mask_bits & VISUAL_FLAG_VISIBILITY_MASK) != 0 {
+                            dg.eff_vis_mask = updated_vis_mask;
+                        }
+                        let (new_mat, dg_mat_dc) = build_dynamic_geom_material(
+                            &dg.spec,
+                            dg_mat_spec.as_ref(),
+                            dg_mat_std.as_ref(),
+                            updated_transp,
+                        );
+                        if let Some(mut dst) = materials.get_mut(&dg.mat_handle) {
+                            *dst = new_mat;
+                        }
+                        dg.eff_depth_check = updated_eff_dc && dg_mat_dc;
+                        commands
+                            .entity(dg.entity)
+                            .insert(compute_effective_render_layers(
+                                dg.eff_vis_mask,
+                                dg.eff_depth_check,
+                            ));
+                        if (f.mask_bits & VISUAL_FLAG_VISIBLE) != 0 {
+                            if let Ok(mut v) = vis_q.get_mut(dg.entity) {
+                                *v = if updated_visible {
+                                    Visibility::Inherited
+                                } else {
+                                    Visibility::Hidden
+                                };
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -7179,6 +8051,7 @@ impl V2ServerState {
             &Mesh3d,
             Option<&V2VisualMeta>,
             Option<&InheritedVisibility>,
+            Option<&V2MeshOverrideState>,
         )>,
         bvh_deltas: &HashMap<(String, u64), Mat4>,
     ) -> Vec<u8> {
@@ -7197,6 +8070,7 @@ impl V2ServerState {
             &Mesh3d,
             Option<&V2VisualMeta>,
             Option<&InheritedVisibility>,
+            Option<&V2MeshOverrideState>,
         )>,
         bvh_deltas: &HashMap<(String, u64), Mat4>,
     ) -> SceneMetaReply {
@@ -7270,9 +8144,9 @@ impl V2ServerState {
         let r_bevy_to_gz = Quat::from_rotation_x(FRAC_PI_2);
         let ecs_meshes: Vec<(u64, AssetId<Mesh>, Mat4)> = mesh_inst_q
             .iter()
-            .filter_map(|(gtf, mesh3d, meta_opt, _)| {
+            .filter_map(|(gtf, mesh3d, meta_opt, _, ov_opt)| {
                 let meta = meta_opt?;
-                if meta.namespace != "world" {
+                if meta.namespace != "world" || is_gui_only_visibility(meta.visibility_mask) {
                     return None;
                 }
                 let mut wm = gtf.to_matrix();
@@ -7281,7 +8155,8 @@ impl V2ServerState {
                         wm = *delta * wm;
                     }
                 }
-                Some((meta.node_id, mesh3d.0.id(), wm))
+                let mesh_id = ov_opt.map(|s| s.orig_mesh.id()).unwrap_or(mesh3d.0.id());
+                Some((meta.node_id, mesh_id, wm))
             })
             .collect();
 
@@ -7691,6 +8566,9 @@ impl V2ServerState {
                 commands
                     .entity(vp.cam_entity)
                     .insert(RenderTarget::Image(ImageRenderTarget::from(new_color.clone())));
+                commands
+                    .entity(vp.overlay_cam_entity)
+                    .insert(RenderTarget::Image(ImageRenderTarget::from(new_color.clone())));
                 vp.color_image = new_color;
                 // Swap writer cleanly inside the Arc<Mutex<_>>
                 if let Ok(mut guard) = vp.shm_writer.lock() {
@@ -7723,6 +8601,11 @@ impl V2ServerState {
                     *tf = new_tf;
                 }
             }
+            if let Ok(mut tf) = transform_q.get_mut(vp.overlay_cam_entity) {
+                if *tf != new_tf {
+                    *tf = new_tf;
+                }
+            }
             let proj_changed = need_new_ring
                 || (cfg.hfov - prev_hfov).abs() > 1e-6
                 || (cfg.near_clip - prev_near).abs() > 1e-6
@@ -7730,19 +8613,30 @@ impl V2ServerState {
                 || cfg.is_orthographic != prev_ortho;
             let vis_changed = cfg.visibility_mask != prev_vis;
             if proj_changed || vis_changed {
+                let new_proj = proj_changed.then(|| {
+                    make_camera_projection(
+                        w,
+                        h,
+                        cfg.hfov,
+                        cfg.near_clip,
+                        cfg.far_clip,
+                        cfg.is_orthographic,
+                    )
+                });
                 if let Ok((_, mut proj, mut layers)) = cam_q.get_mut(vp.cam_entity) {
-                    if proj_changed {
-                        *proj = make_camera_projection(
-                            w,
-                            h,
-                            cfg.hfov,
-                            cfg.near_clip,
-                            cfg.far_clip,
-                            cfg.is_orthographic,
-                        );
+                    if let Some(ref np) = new_proj {
+                        *proj = np.clone();
                     }
                     if vis_changed {
                         *layers = visibility_mask_to_render_layers(cfg.visibility_mask);
+                    }
+                }
+                if let Ok((_, mut oproj, mut olayers)) = cam_q.get_mut(vp.overlay_cam_entity) {
+                    if let Some(np) = new_proj {
+                        *oproj = np;
+                    }
+                    if vis_changed {
+                        *olayers = viewport_overlay_render_layers(cfg.visibility_mask);
                     }
                 }
             }
@@ -7772,8 +8666,11 @@ impl V2ServerState {
                 cfg.far_clip,
                 cfg.is_orthographic,
             );
+            // Reserve 2 consecutive orders: `order` for main PBR viewport, `order + 1` for
+            // its paired Layer-32/33 X-ray overlay pass rendering onto the same `color_image`.
             let order = self.next_cam_order;
-            self.next_cam_order -= 1;
+            self.next_cam_order -= 2;
+            let cam_tf = gz_pose_to_bevy_camera_transform(&cfg.camera_pose);
 
             let mut ec = commands.spawn((
                 V2ViewportCamera {
@@ -7792,12 +8689,40 @@ impl V2ServerState {
                     ..default()
                 },
                 RenderTarget::Image(ImageRenderTarget::from(color_image.clone())),
-                proj,
-                gz_pose_to_bevy_camera_transform(&cfg.camera_pose),
+                proj.clone(),
+                cam_tf,
                 visibility_mask_to_render_layers(cfg.visibility_mask),
             ));
             apply_v2_camera_quality(&mut ec, quality, Some(gi), true, false, exp_override, tm_override.as_deref());
             let cam_entity = ec.id();
+
+            // Paired Layer-32/33 X-ray overlay camera (0 GPU overhead when inactive / no X-ray visuals!)
+            let overlay_cam_entity = commands
+                .spawn((
+                    V2ViewportOverlayCamera {
+                        client_id: cfg.client_id,
+                        camera_id: cfg.camera_id,
+                    },
+                    Camera3d::default(),
+                    bevy::light::cluster::ClusterConfig::Single,
+                    Camera {
+                        order: order + 1,
+                        is_active: false,
+                        clear_color: ClearColorConfig::Custom(Color::NONE),
+                        output_mode: CameraOutputMode::Write {
+                            blend_state: Some(BlendState::ALPHA_BLENDING),
+                            clear_color: ClearColorConfig::None,
+                        },
+                        ..default()
+                    },
+                    Tonemapping::None,
+                    Msaa::Off,
+                    RenderTarget::Image(ImageRenderTarget::from(color_image.clone())),
+                    proj,
+                    cam_tf,
+                    viewport_overlay_render_layers(cfg.visibility_mask),
+                ))
+                .id();
             quality.dirty = true;
 
             let notify_pub = self.transport.as_ref().and_then(|tr| {
@@ -7830,6 +8755,7 @@ impl V2ServerState {
                     camera_id: cfg.camera_id,
                     namespace_prefix: ns_prefix,
                     cam_entity,
+                    overlay_cam_entity,
                     color_image,
                     shm_writer: Arc::new(Mutex::new(writer)),
                     notify_pub,
@@ -9181,15 +10107,16 @@ fn spawn_v2_anchor_camera_system(
 #[derive(SystemParam)]
 pub struct SyncV2Resources<'w> {
     v2_state: Res<'w, V2ServerState>,
-    meshes: Res<'w, Assets<Mesh>>,
+    meshes: ResMut<'w, Assets<Mesh>>,
     materials: ResMut<'w, Assets<StandardMaterial>>,
     quality: Res<'w, QualityState>,
     gi: Res<'w, GiBakeState>,
 }
 
-/// Propagates `V2VisualMeta` + `RenderLayers` + `VisualFlags` (transparency, depth_check,
-/// wireframe, cast_shadows) onto newly spawned glTF descendant `Mesh3d` entities AND updates
-/// existing meshes whenever `flags_version` increments, preserving original PBR base colors & textures!
+/// Propagates `V2VisualMeta` + `RenderLayers` + `VisualFlags` (transparency, depth_check X-ray,
+/// hollow wireframe, material swaps, cast_shadows) onto newly spawned glTF descendant `Mesh3d`
+/// entities AND updates existing meshes whenever `flags_version` / `mat_version` increments,
+/// preserving original PBR base colors, glTF textures, and exact BVH triangle meshes!
 #[allow(clippy::type_complexity)]
 pub fn sync_v2_visual_overrides_system(
     mut commands: Commands,
@@ -9198,7 +10125,7 @@ pub fn sync_v2_visual_overrides_system(
     meta_q: Query<&V2VisualMeta>,
     mut mesh_q: Query<(
         Entity,
-        &Mesh3d,
+        &mut Mesh3d,
         &MeshMaterial3d<StandardMaterial>,
         Option<&V2VisualMeta>,
         Option<&mut V2MeshOverrideState>,
@@ -9230,10 +10157,11 @@ pub fn sync_v2_visual_overrides_system(
     >,
     local_lights_q: Query<(), Or<(With<PointLight>, With<SpotLight>, With<RectLight>)>>,
     mut last_flags_epoch: Local<u64>,
+    mut wire_mesh_cache: Local<HashMap<AssetId<Mesh>, Handle<Mesh>>>,
 ) {
     let SyncV2Resources {
         v2_state,
-        meshes,
+        mut meshes,
         mut materials,
         quality,
         gi,
@@ -9435,18 +10363,26 @@ pub fn sync_v2_visual_overrides_system(
         return;
     }
 
-    for (ent, mesh3d, mat_comp, own_meta, mut ov_state) in &mut mesh_q {
+    for (ent, mut mesh3d, mat_comp, own_meta, mut ov_state) in &mut mesh_q {
         // Fast path: when mesh already has own_meta + applied override state and
-        // no VisualFlagsUpdate/NodeUpsert occurred since last tick, skip ancestor walk & String clones.
+        // no VisualFlagsUpdate/NodeUpsert/MaterialUpsert occurred since last tick, skip.
         if !flags_dirty {
             if let (Some(own), Some(ov)) = (own_meta, ov_state.as_ref()) {
-                if ov.applied_flags_version == own.flags_version {
+                if ov.applied_flags_version == own.flags_version
+                    && ov.applied_mat_version == own.mat_version
+                {
                     continue;
                 }
             }
         }
-        // Walk up to find an ancestor V2VisualMeta (for glTF descendant meshes) so
-        // dynamic VisualFlagsUpdate on a glTF parent always propagates down to children.
+        // CRITICAL: Restrict ancestor `V2VisualMeta` walk ONLY to glTF sub-meshes:
+        // - If `own_meta` is `None`: newly spawned glTF child `Mesh3d` inheriting its
+        //   owning `WorldAssetRoot` / `node_entity` meta.
+        // - If `own_meta` is `Some(own)`: ONLY inherit from an ancestor carrying the EXACT
+        //   SAME `(namespace, node_id)` (i.e. glTF sub-mesh under its own `WorldAssetRoot`),
+        //   stopping immediately upon hitting any different `node_id` so a parent Link's
+        //   `VisualFlagsUpdate` (`View -> Transparent` / `Wireframe` / `GZ_VISIBILITY_ALL`)
+        //   NEVER clobbers a child debug visual (`COM`/`Inertia`/`Joint`/`Axis` `GZ_VISIBILITY_GUI`)!
         let mut ancestor_meta: Option<&V2VisualMeta> = None;
         {
             let mut cur = ent;
@@ -9454,13 +10390,27 @@ pub fn sync_v2_visual_overrides_system(
                 let Ok(p) = parent_q.get(cur) else { break };
                 cur = p.parent();
                 if let Ok(m) = meta_q.get(cur) {
-                    ancestor_meta = Some(m);
-                    break;
+                    match own_meta {
+                        None => {
+                            ancestor_meta = Some(m);
+                            break;
+                        }
+                        Some(own) => {
+                            if m.node_id == own.node_id && m.namespace == own.namespace {
+                                ancestor_meta = Some(m);
+                            }
+                            break;
+                        }
+                    }
                 }
             }
         }
         let (resolved_meta, need_sync_meta) = match (own_meta, ancestor_meta) {
-            (Some(own), Some(anc)) if anc.flags_version > own.flags_version => (Some(anc), true),
+            (Some(own), Some(anc))
+                if anc.flags_version > own.flags_version || anc.mat_version > own.mat_version =>
+            {
+                (Some(anc), true)
+            }
             (Some(own), _) => (Some(own), false),
             (None, Some(anc)) => (Some(anc), true),
             (None, None) => (None, false),
@@ -9472,7 +10422,11 @@ pub fn sync_v2_visual_overrides_system(
 
         let need_apply = ov_state
             .as_ref()
-            .map(|s| s.applied_flags_version != meta.flags_version)
+            .map(|s| {
+                s.applied_flags_version != meta.flags_version
+                    || s.applied_mat_version != meta.mat_version
+                    || s.wireframe_active != meta.wireframe
+            })
             .unwrap_or(true);
 
         if !need_sync_meta && !need_apply {
@@ -9482,92 +10436,168 @@ pub fn sync_v2_visual_overrides_system(
         if need_sync_meta {
             commands.entity(ent).insert(meta.clone());
         }
-        commands
-            .entity(ent)
-            .insert(visibility_mask_to_render_layers(meta.visibility_mask));
 
-        #[cfg(not(target_arch = "wasm32"))]
-        if meta.wireframe {
-            commands
-                .entity(ent)
-                .insert((Wireframe, WireframeColor { color: Color::WHITE }));
+        // Route `depth_check_enabled == false` visuals onto dedicated Layer 32/33 X-ray pass,
+        // and normal depth-tested visuals onto Gazebo layers 0..31.
+        commands.entity(ent).insert(compute_effective_render_layers(
+            meta.visibility_mask,
+            meta.depth_check_enabled,
+        ));
+
+        // Resolve original mesh & material state (initializing V2MeshOverrideState if absent)
+        let (orig_mesh_h, src_mat_h, orig_base_alpha, orig_alpha_mode) =
+            if let Some(ref state) = ov_state {
+                let src_h = meta
+                    .material_override
+                    .as_ref()
+                    .unwrap_or(&state.orig_mat)
+                    .clone();
+                let (ba, am) = if meta.material_override.is_some()
+                    || state.applied_mat_version != meta.mat_version
+                {
+                    let sm = materials.get(&src_h);
+                    let da = if meta.mat_diffuse_alpha > 0.0 || meta.material_override.is_some() {
+                        meta.mat_diffuse_alpha.clamp(0.0, 1.0)
+                    } else {
+                        sm.map(|m| m.base_color.alpha()).unwrap_or(state.base_alpha)
+                    };
+                    let mode = sm.map(|m| m.alpha_mode).unwrap_or(state.orig_alpha_mode);
+                    (da, mode)
+                } else {
+                    (state.base_alpha, state.orig_alpha_mode)
+                };
+                (state.orig_mesh.clone(), src_h, ba, am)
+            } else {
+                let orig_mesh = mesh3d.0.clone();
+                let orig_mat = mat_comp.0.clone();
+                let src_h = meta
+                    .material_override
+                    .as_ref()
+                    .unwrap_or(&orig_mat)
+                    .clone();
+                let sm = materials.get(&src_h);
+                let ba = if meta.material_override.is_some() {
+                    meta.mat_diffuse_alpha.clamp(0.0, 1.0)
+                } else {
+                    sm.map(|m| m.base_color.alpha()).unwrap_or(1.0)
+                };
+                let am = sm.map(|m| m.alpha_mode).unwrap_or(AlphaMode::Opaque);
+                (orig_mesh, src_h, ba, am)
+            };
+
+        // Compute effective alpha WITHOUT double-multiplying `mat_transparency` × `meta.transparency`
+        let eff_transp = if meta.transparency_overridden {
+            meta.transparency.clamp(0.0, 1.0)
         } else {
-            commands.entity(ent).remove::<Wireframe>();
+            meta.transparency.clamp(0.0, 1.0).max(meta.mat_transparency)
+        };
+        let eff_alpha = (orig_base_alpha * (1.0 - eff_transp)).clamp(0.0, 1.0);
+
+        // True hollow wireframe (identical on Native Metal/Vulkan AND Wasm WebGPU!):
+        // swap Mesh3d to a cached deduplicated edge `LineList` mesh so internal COM/inertia/joints
+        // are clearly visible through wireframe bodies!
+        let mut wireframe_applied = false;
+        if meta.wireframe {
+            let orig_id = orig_mesh_h.id();
+            let edge_h = if let Some(cached) = wire_mesh_cache.get(&orig_id) {
+                Some(cached.clone())
+            } else if let Some(src_mesh) = meshes.get(&orig_mesh_h) {
+                if let Some(edge_mesh) = build_wireframe_edge_mesh(src_mesh) {
+                    let h = meshes.add(edge_mesh);
+                    wire_mesh_cache.insert(orig_id, h.clone());
+                    Some(h)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(eh) = edge_h {
+                if mesh3d.0.id() != eh.id() {
+                    mesh3d.0 = eh;
+                }
+                wireframe_applied = true;
+            }
+        } else if mesh3d.0.id() != orig_mesh_h.id() {
+            mesh3d.0 = orig_mesh_h.clone();
         }
 
-        if !meta.cast_shadows {
+        // Disable shadow casting on GUI-only overlays, X-ray helpers, wireframes, and translucent bodies!
+        let no_shadow = !meta.cast_shadows
+            || is_gui_only_visibility(meta.visibility_mask)
+            || !meta.depth_check_enabled
+            || meta.wireframe
+            || eff_alpha < 0.995;
+        if no_shadow {
             commands.entity(ent).insert(NotShadowCaster);
         } else {
             commands.entity(ent).remove::<NotShadowCaster>();
         }
+        if !meta.depth_check_enabled {
+            commands.entity(ent).insert(NotShadowReceiver);
+        } else {
+            commands.entity(ent).remove::<NotShadowReceiver>();
+        }
 
-        // WebGPU spec requires depthBias == 0 on LineList / LineStrip / PointList pipelines.
-        let allow_depth_bias = !cfg!(target_arch = "wasm32")
-            || meshes.get(&mesh3d.0).is_none_or(|mesh| {
-                matches!(
-                    mesh.primitive_topology(),
-                    PrimitiveTopology::TriangleList | PrimitiveTopology::TriangleStrip
-                )
-            });
+        // Apply material override (wireframe, transparency, depth_write, or material swap/mutation)
+        let need_custom_mat = wireframe_applied
+            || eff_transp > 0.001
+            || !meta.mat_depth_write
+            || meta.material_override.is_some();
 
-        // Preserve original PBR colors & glTF textures when applying transparency / depth_check!
+        let src_mat_snapshot = materials.get(&src_mat_h).cloned().unwrap_or_default();
+        let target_mat = if wireframe_applied {
+            let wire_has_uv0 = meshes
+                .get(&mesh3d.0)
+                .is_some_and(|m| m.attribute(Mesh::ATTRIBUTE_UV_0).is_some());
+            build_wireframe_material(&src_mat_snapshot, eff_alpha.max(0.55), wire_has_uv0)
+        } else {
+            let mut m = src_mat_snapshot;
+            m.depth_bias = 0.0;
+            m.base_color.set_alpha(eff_alpha);
+            if eff_alpha < 0.995 || !meta.mat_depth_write {
+                m.alpha_mode = AlphaMode::Blend;
+            } else {
+                m.alpha_mode = orig_alpha_mode;
+            }
+            m
+        };
+
         if let Some(ref mut state) = ov_state {
-            let need_mat_mod = meta.transparency > 0.001
-                || !meta.depth_check_enabled
-                || state.cloned_for_override;
-            if need_mat_mod {
-                let mat_handle = if state.cloned_for_override {
+            state.base_alpha = orig_base_alpha;
+            state.orig_alpha_mode = orig_alpha_mode;
+            if need_custom_mat || state.cloned_for_override {
+                let mat_handle = if state.cloned_for_override && mat_comp.0.id() != state.orig_mat.id() {
                     mat_comp.0.clone()
                 } else {
-                    let cloned = materials.get(&mat_comp.0).cloned().unwrap_or_default();
-                    let h = materials.add(cloned);
+                    let h = materials.add(target_mat.clone());
                     commands.entity(ent).insert(MeshMaterial3d(h.clone()));
                     state.cloned_for_override = true;
                     h
                 };
                 if let Some(mut m) = materials.get_mut(&mat_handle) {
-                    if meta.transparency > 0.001 {
-                        m.base_color.set_alpha(
-                            (state.base_alpha * (1.0 - meta.transparency.clamp(0.0, 1.0)))
-                                .clamp(0.0, 1.0),
-                        );
-                        m.alpha_mode = AlphaMode::Blend;
-                    } else {
-                        m.base_color.set_alpha(state.base_alpha);
-                        m.alpha_mode = state.orig_alpha_mode;
-                    }
-                    m.depth_bias = if meta.depth_check_enabled || !allow_depth_bias {
-                        0.0
-                    } else {
-                        500_000.0
-                    };
+                    *m = target_mat;
                 }
             }
             state.applied_flags_version = meta.flags_version;
-        } else if let Some(orig) = materials.get(&mat_comp.0).cloned() {
-            let base_alpha = orig.base_color.alpha();
-            let orig_alpha_mode = orig.alpha_mode;
+            state.applied_mat_version = meta.mat_version;
+            state.wireframe_active = wireframe_applied;
+        } else {
             let mut cloned_flag = false;
-            if meta.transparency > 0.001 || (!meta.depth_check_enabled && allow_depth_bias) {
-                let mut m = orig;
-                if meta.transparency > 0.001 {
-                    m.base_color.set_alpha(
-                        (base_alpha * (1.0 - meta.transparency.clamp(0.0, 1.0))).clamp(0.0, 1.0),
-                    );
-                    m.alpha_mode = AlphaMode::Blend;
-                }
-                if !meta.depth_check_enabled && allow_depth_bias {
-                    m.depth_bias = 500_000.0;
-                }
-                let h = materials.add(m);
+            if need_custom_mat {
+                let h = materials.add(target_mat);
                 commands.entity(ent).insert(MeshMaterial3d(h));
                 cloned_flag = true;
             }
             commands.entity(ent).insert(V2MeshOverrideState {
-                base_alpha,
+                orig_mesh: orig_mesh_h,
+                orig_mat: mat_comp.0.clone(),
+                base_alpha: orig_base_alpha,
                 orig_alpha_mode,
                 applied_flags_version: meta.flags_version,
+                applied_mat_version: meta.mat_version,
                 cloned_for_override: cloned_flag,
+                wireframe_active: wireframe_applied,
             });
         }
     }
@@ -9669,11 +10699,12 @@ pub(crate) fn collect_v2_mesh_snaps(
         &Mesh3d,
         Option<&V2VisualMeta>,
         Option<&InheritedVisibility>,
+        Option<&V2MeshOverrideState>,
     )>,
     bvh_deltas: &HashMap<(String, u64), Mat4>,
 ) -> Vec<MeshInstanceSnap> {
     let mut snaps = Vec::new();
-    for (gtf, mesh3d, meta_opt, inh_vis) in mesh_inst_q.iter() {
+    for (gtf, mesh3d, meta_opt, inh_vis, ov_opt) in mesh_inst_q.iter() {
         if inh_vis.is_some_and(|v| !v.get()) {
             continue;
         }
@@ -9689,8 +10720,10 @@ pub(crate) fn collect_v2_mesh_snaps(
                 world_mat = *delta * world_mat;
             }
         }
+        // Preserve original triangle mesh for RayPick & GpuRays BVH even when displayed in wireframe!
+        let mesh_id = ov_opt.map(|s| s.orig_mesh.id()).unwrap_or(mesh3d.0.id());
         snaps.push(MeshInstanceSnap {
-            mesh_id: mesh3d.0.id(),
+            mesh_id,
             world_mat,
             visibility_mask: meta.visibility_mask,
             entity_id: meta.entity_id,
@@ -9730,6 +10763,7 @@ pub struct V2ServerQueries<'w, 's> {
                     &'static Mesh3d,
                     Option<&'static V2VisualMeta>,
                     Option<&'static InheritedVisibility>,
+                    Option<&'static V2MeshOverrideState>,
                 ),
             >,
             Query<'w, 's, &'static mut V2VisualMeta>,
@@ -10044,6 +11078,7 @@ pub fn v2_server_update_system(
                 }
             }
         }
+        let (has_gui_xray, has_world_xray) = state.xray_layer_presence();
         for vp in state.viewports.values_mut() {
             if let Ok((mut cam, _, _)) = cam_q.get_mut(vp.cam_entity) {
                 if cam.is_active != vp.active {
@@ -10056,6 +11091,14 @@ pub fn v2_server_update_system(
                         }
                     }
                     vp.last_rendered_frame_count = Some(cur_fc);
+                }
+            }
+            let vp_has_xray = has_world_xray
+                || ((vp.config.visibility_mask & GZ_VISIBILITY_GUI) != 0 && has_gui_xray);
+            if let Ok((mut ocam, _, _)) = cam_q.get_mut(vp.overlay_cam_entity) {
+                let want_ov = vp.active && vp_has_xray;
+                if ocam.is_active != want_ov {
+                    ocam.is_active = want_ov;
                 }
             }
         }
@@ -10730,6 +11773,7 @@ pub fn v2_server_update_system(
 
     let vp_uses_taa = (quality.flags & QUALITY_SSAO) != 0;
     let next_vp_tick = state.next_viewport_tick;
+    let (has_gui_xray, has_world_xray) = state.xray_layer_presence();
     for (&key, vp) in state.viewports.iter_mut() {
         // When TAA is inactive (Low/Medium) and GPU light clustering is disabled,
         // pace the GUI viewport to `target_fps` during high-rate sensor bursts so
@@ -10741,12 +11785,17 @@ pub fn v2_server_update_system(
             || frame_interval.is_zero()
             || now + Duration::from_micros(500) >= next_vp_tick;
         let should_render = vp.active && vp_due;
+        let vp_has_xray = has_world_xray
+            || ((vp.config.visibility_mask & GZ_VISIBILITY_GUI) != 0 && has_gui_xray);
 
         if let Ok((mut cam, _, _)) = cam_q.get_mut(vp.cam_entity) {
             cam.is_active = should_render;
         } else if should_render {
             // Newly spawned viewport camera isn't queryable yet; it will render on the very next tick!
             continue;
+        }
+        if let Ok((mut ocam, _, _)) = cam_q.get_mut(vp.overlay_cam_entity) {
+            ocam.is_active = should_render && vp_has_xray;
         }
 
         if should_render {
@@ -11592,8 +12641,26 @@ pub(crate) fn drain_web_assets_system(
                     if !is_live {
                         continue;
                     }
-                    let base_mat_handle =
-                        state.resolve_material_handle(&w.ns_prefix, w.spec.material_id);
+                    let resolved_mat =
+                        state.resolve_material_record(&w.ns_prefix, w.spec.material_id);
+                    let base_mat_handle = resolved_mat.map(|m| m.handle.clone());
+                    let mat_diffuse_alpha = resolved_mat
+                        .map(|m| m.spec.diffuse[3].clamp(0.0, 1.0))
+                        .unwrap_or(1.0);
+                    let mat_transparency = resolved_mat
+                        .map(|m| m.spec.transparency.clamp(0.0, 1.0))
+                        .unwrap_or(0.0);
+                    let mat_depth_check = resolved_mat
+                        .map(|m| m.spec.depth_check_enabled)
+                        .unwrap_or(true);
+                    let mat_depth_write = resolved_mat
+                        .map(|m| m.spec.depth_write_enabled)
+                        .unwrap_or(true);
+                    let mat_version = resolved_mat.map(|m| m.version).unwrap_or(0);
+                    let eff_depth_check = w.spec.depth_check_enabled && mat_depth_check;
+                    let eff_transp = w.spec.transparency.clamp(0.0, 1.0).max(mat_transparency);
+                    let eff_alpha = (mat_diffuse_alpha * (1.0 - eff_transp)).clamp(0.0, 1.0);
+
                     let mut std_mat = base_mat_handle
                         .as_ref()
                         .and_then(|h| materials.get(h).cloned())
@@ -11603,20 +12670,23 @@ pub(crate) fn drain_web_assets_system(
                             metallic: 0.0,
                             ..default()
                         });
-                    let orig_alpha = std_mat.base_color.alpha();
                     let orig_mode = std_mat.alpha_mode;
-                    if w.spec.transparency > 0.001 {
-                        std_mat.base_color.set_alpha(
-                            (orig_alpha * (1.0 - w.spec.transparency.clamp(0.0, 1.0)))
-                                .clamp(0.0, 1.0),
-                        );
+                    std_mat.base_color.set_alpha(eff_alpha);
+                    if eff_alpha < 0.995 || !mat_depth_write {
                         std_mat.alpha_mode = AlphaMode::Blend;
                     }
-                    if !w.spec.depth_check_enabled {
-                        std_mat.depth_bias = 500_000.0;
-                    }
-                    let mat_h = materials.add(std_mat);
-                    let render_layers = visibility_mask_to_render_layers(w.spec.visibility_flags);
+                    std_mat.depth_bias = 0.0;
+                    let mat_h = materials.add(std_mat.clone());
+                    let orig_mat_h = base_mat_handle.unwrap_or_else(|| materials.add(std_mat));
+                    let render_layers = compute_effective_render_layers(
+                        w.spec.visibility_flags,
+                        eff_depth_check,
+                    );
+                    let no_shadow = !w.spec.cast_shadows
+                        || is_gui_only_visibility(w.spec.visibility_flags)
+                        || !eff_depth_check
+                        || w.spec.wireframe
+                        || eff_alpha < 0.995;
                     let mut ec = commands.spawn((
                         Mesh3d(mh.clone()),
                         MeshMaterial3d(mat_h),
@@ -11624,15 +12694,22 @@ pub(crate) fn drain_web_assets_system(
                         render_layers,
                         w.meta,
                         V2MeshOverrideState {
-                            base_alpha: orig_alpha,
+                            orig_mesh: mh.clone(),
+                            orig_mat: orig_mat_h,
+                            base_alpha: mat_diffuse_alpha,
                             orig_alpha_mode: orig_mode,
-                            applied_flags_version: 1,
+                            applied_flags_version: if w.spec.wireframe { 0 } else { 1 },
+                            applied_mat_version: mat_version,
                             cloned_for_override: true,
+                            wireframe_active: false,
                         },
                         ChildOf(w.node_entity),
                     ));
-                    if !w.spec.cast_shadows {
+                    if no_shadow {
                         ec.insert(NotShadowCaster);
+                    }
+                    if !eff_depth_check {
+                        ec.insert(NotShadowReceiver);
                     }
                     let mc = ec.id();
                     if let Some(rec) = state
@@ -15591,6 +16668,12 @@ mod tests {
                 wireframe: false,
                 depth_check_enabled: true,
                 transparency: 0.0,
+                transparency_overridden: false,
+                mat_diffuse_alpha: 1.0,
+                mat_transparency: 0.0,
+                mat_depth_write: true,
+                material_override: None,
+                mat_version: 0,
                 cast_shadows: true,
                 lin_vel_bevy: Vec3::ZERO,
                 ang_vel_bevy: Vec3::ZERO,
@@ -15621,6 +16704,8 @@ mod tests {
             is_gltf,
             geom_scale: Vec3::ONE,
             base_mat_handle: None,
+            transparency_overridden: false,
+            unresolved_parent: false,
             lin_vel_gz: Vec3::ZERO,
             ang_vel_gz: Vec3::ZERO,
             instance_id: 1,
@@ -15733,6 +16818,7 @@ mod tests {
             &Mesh3d,
             Option<&V2VisualMeta>,
             Option<&InheritedVisibility>,
+            Option<&V2MeshOverrideState>,
         )>();
         let q = qs.query(&world);
         let req = encode_scene_meta_request(&SceneMetaRequest {
@@ -15816,6 +16902,8 @@ mod tests {
                 is_gltf: false,
                 geom_scale: Vec3::ONE,
                 base_mat_handle: None,
+                transparency_overridden: false,
+                unresolved_parent: false,
                 lin_vel_gz: Vec3::ZERO,
                 ang_vel_gz: Vec3::ZERO,
                 instance_id: 1,
@@ -16162,5 +17250,452 @@ mod tests {
             .expect("should hit world target behind GUI beacon");
         assert_eq!(hit.entity_id, 100);
         assert!((hit.distance - 3.5).abs() < 1e-3);
+    }
+
+    #[test]
+    fn test_hollow_wireframe_edge_mesh_and_xray_layer_isolation() {
+        // 1. Hollow wireframe edge mesh deduplicates triangle edges into LineList & preserves UVs
+        let cube = Mesh::from(Cuboid::new(1.0, 1.0, 1.0));
+        let wire = build_wireframe_edge_mesh(&cube).expect("wireframe edge mesh");
+        assert_eq!(wire.primitive_topology(), PrimitiveTopology::LineList);
+        assert!(wire.attribute(Mesh::ATTRIBUTE_UV_0).is_some());
+        let Some(Indices::U32(edge_idx)) = wire.indices() else {
+            panic!("expected U32 indices on wireframe edge mesh");
+        };
+        assert_eq!(edge_idx.len() % 2, 0);
+        assert!(edge_idx.len() >= 36);
+        // Calling build_wireframe_edge_mesh on an existing LineList returns None
+        assert!(build_wireframe_edge_mesh(&wire).is_none());
+
+        // Textured glTF wireframe material preserves base_color_texture when UV0 is present,
+        // and untextured pure-white material uses a readable slate tint instead of white blob.
+        let dummy_tex = Handle::<Image>::default();
+        let gltf_tex_mat = StandardMaterial {
+            base_color: Color::WHITE,
+            base_color_texture: Some(dummy_tex.clone()),
+            ..default()
+        };
+        let wf_tex = build_wireframe_material(&gltf_tex_mat, 1.0, true);
+        assert!(wf_tex.base_color_texture.is_some());
+        assert!(wf_tex.unlit);
+        let wf_untex_white = build_wireframe_material(&StandardMaterial::default(), 1.0, false);
+        assert!(wf_untex_white.base_color_texture.is_none());
+        let ws = wf_untex_white.base_color.to_srgba();
+        assert!(ws.red < 0.5 && ws.blue > ws.red);
+
+        // 2. X-ray layers (32/33) NEVER intersect any sensor camera RenderLayers!
+        let gui_xray = compute_effective_render_layers(GZ_VISIBILITY_GUI, false);
+        let world_xray = compute_effective_render_layers(GZ_VISIBILITY_ALL, false);
+        let sensor_all =
+            visibility_mask_to_render_layers(effective_sensor_visibility_mask(0xFFFF_FFFF));
+        let sensor_zero = visibility_mask_to_render_layers(effective_sensor_visibility_mask(0));
+        assert!(!sensor_all.intersects(&gui_xray));
+        assert!(!sensor_all.intersects(&world_xray));
+        assert!(!sensor_zero.intersects(&gui_xray));
+        assert!(!sensor_zero.intersects(&world_xray));
+
+        // Viewport overlay layers respect GUI visibility bit
+        let vp_ov_with_gui = viewport_overlay_render_layers(0xFFFF_FFFF);
+        let vp_ov_no_gui = viewport_overlay_render_layers(GZ_VISIBILITY_ALL & !GZ_VISIBILITY_GUI);
+        assert!(vp_ov_with_gui.intersects(&gui_xray));
+        assert!(vp_ov_with_gui.intersects(&world_xray));
+        assert!(!vp_ov_no_gui.intersects(&gui_xray));
+        assert!(vp_ov_no_gui.intersects(&world_xray));
+    }
+
+    #[test]
+    fn test_ancestor_meta_isolation_hollow_wireframe_and_bvh_orig_mesh() {
+        use bevy::ecs::system::RunSystemOnce;
+
+        let mut app = App::new();
+        app.add_plugins(AssetPlugin::default());
+        app.init_asset::<Mesh>();
+        app.init_asset::<StandardMaterial>();
+        app.init_asset::<Image>();
+        app.init_asset::<WorldAsset>();
+        app.insert_resource(make_test_v2_state());
+        app.insert_resource(QualityState::default());
+        app.insert_resource(GiBakeState::new(false));
+        app.insert_resource(SceneSyncState::new(None, None, None));
+        app.insert_resource(ClearColor(Color::BLACK));
+
+        let world_root = app.world_mut().spawn((Transform::IDENTITY, Visibility::Visible)).id();
+        let box_h = app
+            .world_mut()
+            .resource_mut::<Assets<Mesh>>()
+            .add(Mesh::from(Cuboid::new(1.0, 1.0, 1.0)));
+        let red_mat = app
+            .world_mut()
+            .resource_mut::<Assets<StandardMaterial>>()
+            .add(StandardMaterial {
+                base_color: Color::srgba(0.9, 0.2, 0.2, 1.0),
+                ..default()
+            });
+
+        // Parent Link node (node_id=10, GZ_VISIBILITY_ALL)
+        let link_meta = V2VisualMeta {
+            namespace: "world".into(),
+            node_id: 10,
+            entity_id: 100,
+            name: "link_body".into(),
+            visibility_mask: GZ_VISIBILITY_ALL,
+            label: 0,
+            instance_id: 1,
+            has_temperature: false,
+            temperature: 293.0,
+            reflectivity: 0.5,
+            wireframe: true,
+            depth_check_enabled: true,
+            transparency: 0.5,
+            transparency_overridden: true,
+            mat_diffuse_alpha: 1.0,
+            mat_transparency: 0.0,
+            mat_depth_write: true,
+            material_override: None,
+            mat_version: 1,
+            cast_shadows: true,
+            lin_vel_bevy: Vec3::ZERO,
+            ang_vel_bevy: Vec3::ZERO,
+            flags_version: 2, // Higher than child's flags_version=1!
+        };
+        let link_ent = app
+            .world_mut()
+            .spawn((Transform::IDENTITY, GlobalTransform::IDENTITY, Visibility::Visible, InheritedVisibility::VISIBLE, link_meta.clone(), ChildOf(world_root)))
+            .id();
+
+        // 1. glTF sub-mesh under Link (NO own V2VisualMeta -> SHOULD inherit Link's wireframe + transparency!)
+        let gltf_mesh_ent = app
+            .world_mut()
+            .spawn((
+                Mesh3d(box_h.clone()),
+                MeshMaterial3d(red_mat.clone()),
+                Transform::IDENTITY,
+                GlobalTransform::IDENTITY,
+                Visibility::Inherited,
+                InheritedVisibility::VISIBLE,
+                ChildOf(link_ent),
+            ))
+            .id();
+
+        // 2. Child COM debug visual under Link (DISTINCT node_id=11, GZ_VISIBILITY_GUI, X-ray, flags_version=1)
+        let com_meta = V2VisualMeta {
+            node_id: 11,
+            entity_id: 0,
+            name: "com_visual".into(),
+            visibility_mask: GZ_VISIBILITY_GUI,
+            wireframe: false,
+            depth_check_enabled: false,
+            transparency: 0.0,
+            transparency_overridden: false,
+            cast_shadows: false,
+            flags_version: 1,
+            ..link_meta.clone()
+        };
+        let com_ent = app
+            .world_mut()
+            .spawn((
+                Mesh3d(box_h.clone()),
+                MeshMaterial3d(red_mat.clone()),
+                Transform::IDENTITY,
+                GlobalTransform::IDENTITY,
+                Visibility::Inherited,
+                InheritedVisibility::VISIBLE,
+                com_meta,
+                ChildOf(link_ent),
+            ))
+            .id();
+
+        app.world_mut().resource_mut::<V2ServerState>().visual_flags_epoch = 1;
+        app.world_mut()
+            .run_system_once(sync_v2_visual_overrides_system)
+            .expect("sync overrides pass 1");
+
+        // Verify glTF sub-mesh inherited hollow LineList wireframe while preserving orig_mesh for BVH!
+        let gltf_m3d = app.world().get::<Mesh3d>(gltf_mesh_ent).unwrap();
+        let gltf_ov = app.world().get::<V2MeshOverrideState>(gltf_mesh_ent).unwrap();
+        assert!(gltf_ov.wireframe_active);
+        assert_eq!(gltf_ov.orig_mesh.id(), box_h.id());
+        assert_ne!(gltf_m3d.0.id(), box_h.id());
+        assert_eq!(
+            app.world().resource::<Assets<Mesh>>().get(&gltf_m3d.0).unwrap().primitive_topology(),
+            PrimitiveTopology::LineList
+        );
+        assert!(app.world().get::<NotShadowCaster>(gltf_mesh_ent).is_some());
+
+        // Verify COM child visual was NOT clobbered by Link's flags_version=2!
+        let com_m = app.world().get::<V2VisualMeta>(com_ent).unwrap();
+        assert_eq!(com_m.node_id, 11);
+        assert_eq!(com_m.visibility_mask, GZ_VISIBILITY_GUI);
+        assert!(!com_m.wireframe);
+        assert!(!com_m.depth_check_enabled);
+        assert_eq!(
+            app.world().get::<RenderLayers>(com_ent).unwrap(),
+            &RenderLayers::layer(XRAY_GUI_OVERLAY_LAYER)
+        );
+        assert_eq!(app.world().get::<Mesh3d>(com_ent).unwrap().0.id(), box_h.id());
+        assert!(app.world().get::<NotShadowCaster>(com_ent).is_some());
+        assert!(app.world().get::<NotShadowReceiver>(com_ent).is_some());
+
+        // Verify collect_v2_mesh_snaps returns original TriangleList for wireframe glTF mesh
+        // AND completely excludes GUI-only COM child!
+        let mut qs = app.world_mut().query::<(
+            &GlobalTransform,
+            &Mesh3d,
+            Option<&V2VisualMeta>,
+            Option<&InheritedVisibility>,
+            Option<&V2MeshOverrideState>,
+        )>();
+        let q = qs.query(app.world());
+        let snaps = collect_v2_mesh_snaps(&q, &HashMap::new());
+        assert_eq!(snaps.len(), 1);
+        assert_eq!(snaps[0].visual_id, 10);
+        assert_eq!(snaps[0].mesh_id, box_h.id());
+
+        // Toggle wireframe OFF + transparency OFF on Link -> restores original solid mesh & shadows!
+        {
+            let mut lm = app.world_mut().get_mut::<V2VisualMeta>(link_ent).unwrap();
+            lm.wireframe = false;
+            lm.transparency = 0.0;
+            lm.flags_version = 3;
+        }
+        app.world_mut().resource_mut::<V2ServerState>().visual_flags_epoch = 2;
+        app.world_mut()
+            .run_system_once(sync_v2_visual_overrides_system)
+            .expect("sync overrides pass 2");
+        assert_eq!(app.world().get::<Mesh3d>(gltf_mesh_ent).unwrap().0.id(), box_h.id());
+        assert!(!app.world().get::<V2MeshOverrideState>(gltf_mesh_ent).unwrap().wireframe_active);
+        assert!(app.world().get::<NotShadowCaster>(gltf_mesh_ent).is_none());
+    }
+
+    #[test]
+    fn test_geom_scale_separation_inplace_material_late_parent_and_subtree_destroy() {
+        use bevy::ecs::system::RunSystemOnce;
+
+        let mut app = App::new();
+        app.add_plugins(AssetPlugin::default());
+        app.init_asset::<Mesh>();
+        app.init_asset::<StandardMaterial>();
+        app.init_asset::<Image>();
+        app.init_asset::<WorldAsset>();
+        app.insert_resource(make_test_v2_state());
+        app.insert_resource(QualityState::default());
+        app.insert_resource(GiBakeState::new(false));
+        app.insert_resource(SceneSyncState::new(None, None, None));
+        app.insert_resource(ClearColor(Color::BLACK));
+
+        let world_root = app.world_mut().spawn((Transform::IDENTITY, Visibility::Visible)).id();
+        app.world_mut()
+            .run_system_once(|mut st: ResMut<V2ServerState>, mut meshes: ResMut<Assets<Mesh>>| {
+                st.ensure_unit_meshes(&mut meshes);
+            })
+            .expect("ensure unit meshes");
+
+        let apply_batch = |app: &mut App, batch: SceneDeltaBatch| {
+            let batch_arc = Arc::new(batch);
+            app.world_mut()
+                .run_system_once(
+                    move |mut st: ResMut<V2ServerState>,
+                          mut commands: Commands,
+                          mut meshes: ResMut<Assets<Mesh>>,
+                          mut materials: ResMut<Assets<StandardMaterial>>,
+                          mut images: ResMut<Assets<Image>>,
+                          asset_server: Res<AssetServer>,
+                          mut clear_color: ResMut<ClearColor>,
+                          mut quality: ResMut<QualityState>,
+                          mut sync: ResMut<SceneSyncState>,
+                          mut transform_q: Query<&mut Transform, Without<MainViewportCamera>>,
+                          mut vis_q: Query<&mut Visibility>,
+                          mut meta_q: Query<&mut V2VisualMeta>,
+                          mut cam_q: Query<
+                              (&mut Camera, &mut Projection, &mut RenderLayers),
+                              Without<MainViewportCamera>,
+                          >| {
+                        st.apply_delta_batch(
+                            &batch_arc,
+                            world_root,
+                            &mut commands,
+                            &mut meshes,
+                            &mut materials,
+                            &mut images,
+                            &asset_server,
+                            &mut clear_color,
+                            &mut quality,
+                            &mut sync,
+                            &mut transform_q,
+                            &mut vis_q,
+                            &mut meta_q,
+                            &mut cam_q,
+                        );
+                    },
+                )
+                .expect("apply batch");
+        };
+
+        // 1. Batch A (gui/2): child visual + DynamicGeom referencing parent_id=500 BEFORE 500 exists,
+        //    plus a material with transparency=0.3 & depth_check_enabled=false (X-ray!)
+        let mut mat_orange = MaterialUpsert {
+            material_id: 77,
+            diffuse: [1.0, 0.5, 0.0, 1.0],
+            transparency: 0.3,
+            lighting_enabled: false,
+            depth_check_enabled: false,
+            depth_write_enabled: false,
+            ..Default::default()
+        };
+        apply_batch(
+            &mut app,
+            SceneDeltaBatch {
+                namespace_prefix: "gui/2".into(),
+                client_id: 2,
+                seq: 1,
+                materials: vec![mat_orange.clone()],
+                nodes: vec![NodeUpsert {
+                    node_id: 600,
+                    parent_id: 500, // Not created yet -> cross-batch late parent!
+                    entity_id: 0,
+                    is_visual: true,
+                    name: "collision_box".into(),
+                    local_scale: Vec3d { x: 1.0, y: 1.0, z: 1.0 },
+                    geom_kind: GeometryKind::Box,
+                    geom_params: [1.0, 1.0, 1.0, 0.0],
+                    material_id: 77,
+                    visibility_flags: 0xFFFF_FFFF, // gui/* default -> must coerce to GZ_VISIBILITY_GUI!
+                    transparency: 0.3, // Same as material.transparency -> MUST NOT double-multiply to 0.49!
+                    depth_check_enabled: true, // Material has depth_check=false -> must still be X-ray!
+                    visible: true,
+                    cast_shadows: true,
+                    ..Default::default()
+                }],
+                dynamic_geoms: vec![DynamicGeometryUpsert {
+                    geom_id: 800,
+                    parent_visual_id: 600,
+                    material_id: 77,
+                    prim_type: DynamicPrimType::Lines,
+                    positions: vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                    colors: vec![1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0], // all-white defaults -> keep material RGB!
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+
+        {
+            let st = app.world().resource::<V2ServerState>();
+            let rec = &st.namespaces["gui/2"].nodes[&600];
+            assert_eq!(rec.spec.visibility_flags, GZ_VISIBILITY_GUI);
+            assert!(rec.unresolved_parent);
+            assert_eq!(st.xray_layer_presence(), (true, false));
+
+            // Verify alpha is 0.7 (NOT 0.7 * 0.7 = 0.49!) and Layer 32 X-ray applied
+            let mc = rec.mesh_child.unwrap();
+            let mh = &app.world().get::<MeshMaterial3d<StandardMaterial>>(mc).unwrap().0;
+            let mat = app.world().resource::<Assets<StandardMaterial>>().get(mh).unwrap();
+            assert!((mat.base_color.alpha() - 0.7).abs() < 1e-4, "alpha={}", mat.base_color.alpha());
+            assert_eq!(mat.alpha_mode, AlphaMode::Blend);
+            assert_eq!(
+                app.world().get::<RenderLayers>(mc).unwrap(),
+                &RenderLayers::layer(XRAY_GUI_OVERLAY_LAYER)
+            );
+
+            // Verify DynamicGeom kept orange material RGB (not wiped to white!) & X-ray Layer 32
+            let dg = &st.namespaces["gui/2"].dynamic_geoms[&800];
+            let dg_mat = app.world().resource::<Assets<StandardMaterial>>().get(&dg.mat_handle).unwrap();
+            let srgba = dg_mat.base_color.to_srgba();
+            assert!((srgba.red - 1.0).abs() < 1e-3 && (srgba.green - 0.5).abs() < 1e-3);
+            assert!((srgba.alpha - 0.7).abs() < 1e-4);
+            assert_eq!(
+                app.world().get::<RenderLayers>(dg.entity).unwrap(),
+                &RenderLayers::layer(XRAY_GUI_OVERLAY_LAYER)
+            );
+        }
+
+        // 2. Batch B (world): spawn Cylinder parent node 500 with geom_params=[0.5, 4.0] and local_scale=(2,2,2).
+        //    Verify geom_scale lives ONLY on mesh_child, and gui/2 node 600 late-parents onto 500!
+        apply_batch(
+            &mut app,
+            SceneDeltaBatch {
+                namespace_prefix: "world".into(),
+                seq: 2,
+                nodes: vec![NodeUpsert {
+                    node_id: 500,
+                    parent_id: 0,
+                    entity_id: 50,
+                    is_visual: true,
+                    name: "cyl_link".into(),
+                    local_scale: Vec3d { x: 2.0, y: 2.0, z: 2.0 },
+                    geom_kind: GeometryKind::Cylinder,
+                    geom_params: [0.5, 4.0, 0.0, 0.0],
+                    visibility_flags: GZ_VISIBILITY_ALL,
+                    visible: true,
+                    cast_shadows: true,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        {
+            let st = app.world().resource::<V2ServerState>();
+            let p_rec = &st.namespaces["world"].nodes[&500];
+            let p_tf = app.world().get::<Transform>(p_rec.entity).unwrap();
+            // Parent node_entity has ONLY local_scale (2, 2, 2) — NOT multiplied by geom_scale!
+            assert_eq!(p_tf.scale, Vec3::splat(2.0));
+            let mc_tf = app.world().get::<Transform>(p_rec.mesh_child.unwrap()).unwrap();
+            // Cylinder mesh_child has pre-RotX(+90°) local scale (radius=0.5, height=4.0, radius=0.5)
+            assert_eq!(mc_tf.scale, Vec3::new(0.5, 4.0, 0.5));
+
+            // Cross-batch late parenting automatically attached gui/2 node 600 to world node 500!
+            let c_rec = &st.namespaces["gui/2"].nodes[&600];
+            assert!(!c_rec.unresolved_parent);
+            assert_eq!(app.world().get::<ChildOf>(c_rec.entity).unwrap().parent(), p_rec.entity);
+        }
+
+        // 3. Mutate material 77 IN PLACE (green, depth_check_enabled=true) and verify both
+        //    Handle identity preservation and DynamicGeom live update!
+        let old_mat_id = app.world().resource::<V2ServerState>().namespaces["gui/2"].materials[&77]
+            .handle
+            .id();
+        mat_orange.diffuse = [0.1, 0.9, 0.2, 1.0];
+        mat_orange.depth_check_enabled = true;
+        mat_orange.transparency = 0.0;
+        apply_batch(
+            &mut app,
+            SceneDeltaBatch {
+                namespace_prefix: "gui/2".into(),
+                client_id: 2,
+                seq: 3,
+                materials: vec![mat_orange],
+                ..Default::default()
+            },
+        );
+        {
+            let st = app.world().resource::<V2ServerState>();
+            let new_mat_rec = &st.namespaces["gui/2"].materials[&77];
+            assert_eq!(new_mat_rec.handle.id(), old_mat_id);
+            assert_eq!(new_mat_rec.version, 2);
+            let dg = &st.namespaces["gui/2"].dynamic_geoms[&800];
+            assert!(dg.eff_depth_check);
+            assert_eq!(st.xray_layer_presence(), (false, false));
+            assert_eq!(
+                app.world().get::<RenderLayers>(dg.entity).unwrap(),
+                &visibility_mask_to_render_layers(GZ_VISIBILITY_GUI)
+            );
+        }
+
+        // 4. Destroy world parent 500 -> prunes gui/2 descendant node 600 AND dynamic geom 800!
+        apply_batch(
+            &mut app,
+            SceneDeltaBatch {
+                namespace_prefix: "world".into(),
+                seq: 4,
+                destroy_nodes: vec![500],
+                ..Default::default()
+            },
+        );
+        {
+            let st = app.world().resource::<V2ServerState>();
+            assert!(!st.namespaces["world"].nodes.contains_key(&500));
+            assert!(!st.namespaces["gui/2"].nodes.contains_key(&600));
+            assert!(!st.namespaces["gui/2"].dynamic_geoms.contains_key(&800));
+        }
     }
 }

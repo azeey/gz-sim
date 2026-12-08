@@ -1609,7 +1609,8 @@ RayHit SceneTlas::TraceRay(
     float _tMin,
     float _tMax,
     uint32_t _visibilityMask,
-    float _timeOffsetSec) const
+    float _timeOffsetSec,
+    bool _excludeGuiOnly) const
 {
   RayHit best;
   if (this->nodes_.empty())
@@ -1636,6 +1637,8 @@ RayHit SceneTlas::TraceRay(
       for (uint32_t i = 0; i < node.count; ++i)
       {
         const TlasInstance &inst = this->instances_[node.leftFirst + i];
+        if (_excludeGuiOnly && inst.isGuiOnly)
+          continue;
         if ((inst.visibilityFlags & _visibilityMask) == 0u)
           continue;
 
@@ -1782,8 +1785,9 @@ void SceneTlas::TraceSphericalLidar(
           bx.y * lx + by.y * ly + bz.y * lz,
           bx.z * lx + by.z * ly + bz.z * lz};
 
-      const RayHit hit =
-          this->TraceRay(origin, dir, traceMin, _rangeMax, _visibilityMask);
+      const RayHit hit = this->TraceRay(
+          origin, dir, traceMin, _rangeMax, (_visibilityMask & ~0x1u), 0.0f,
+          true);
       if (!hit.hit || hit.t > _rangeMax)
       {
         _outRanges[idx] = inf;
@@ -1866,8 +1870,9 @@ void SceneTlas::TraceRayTable(
 
       const float dt =
           _timeOffsetsNs ? static_cast<float>(_timeOffsetsNs[i]) * 1e-9f : 0.0f;
-      const RayHit hit =
-          this->TraceRay(origin, dir, traceMin, _rangeMax, _visibilityMask, dt);
+      const RayHit hit = this->TraceRay(
+          origin, dir, traceMin, _rangeMax, (_visibilityMask & ~0x1u), dt,
+          true);
       if (!hit.hit || hit.t > _rangeMax)
       {
         _outRanges[i] = inf;

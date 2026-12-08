@@ -66,6 +66,14 @@
 namespace gz::ext_render::filament_server
 {
 
+/// \brief True when Gazebo visibility flags belong strictly to GUI-only
+/// overlays (GZ_VISIBILITY_GUI == 0x1u, optionally combined with
+/// GZ_VISIBILITY_SELECTABLE == 0x2u, with no world/sensor bits set).
+inline bool IsGuiOnlyVisibilityFlags(uint32_t _flags) noexcept
+{
+  return (_flags & 0x1u) != 0u && (_flags & ~0x3u) == 0u;
+}
+
 struct FilamentEngineOptions
 {
 #ifdef __EMSCRIPTEN__
@@ -146,6 +154,7 @@ struct MaterialParamsCache
   bool doubleSided = false;
   bool castShadows = true;
   bool receiveShadows = true;
+  float renderOrder = 0.0f;
   std::string albedoPath;
   std::string normalPath;
   std::string roughnessPath;
@@ -164,18 +173,26 @@ struct VisualPrimitiveSlot
   filament::MaterialInstance *currentMat = nullptr;
   bool ownsOriginalMat = false;
   bool ownsOverrideMat = false;
+  MaterialParamsCache baseParams;
+  bool hasBaseParams = false;
+  int gltfMatIndex = -1;
 };
 
 /// \brief Handle for a Filament visual (primitive, Assimp mesh, inline mesh, or glTF).
 struct FilamentVisualHandle
 {
-  ::utils::Entity rootEntity;  // Transform node in Filament TransformManager
+  ::utils::Entity rootEntity;  // Transform node in Filament TransformManager (localPose * localScale)
+  ::utils::Entity geomEntity;  // Child of rootEntity holding primitive geomScale only
+  gz::math::Vector3d geomScale{1.0, 1.0, 1.0};
   std::vector<::utils::Entity> renderableEntities;
   std::vector<VisualPrimitiveSlot> primSlots;
 
   // Optional wireframe entity (lazily built if wireframe==true)
   ::utils::Entity wireEntity;
   filament::MaterialInstance *wireMat = nullptr;
+  bool wireInScene = false;
+  bool wireIsXray = false;
+  std::shared_ptr<SharedSubMeshGpu> ownedWireGpu;
   std::vector<std::shared_ptr<SharedSubMeshGpu>> subMeshRefs;
 
   // If backed by gltfio instanced asset:
@@ -196,12 +213,14 @@ struct FilamentVisualHandle
   bool castShadows = true;
   bool depthCheckEnabled = true;
   float transparency = 0.0f;
+  float renderOrder = 0.0f;
   uint32_t visibilityFlags = 0xFFFFFFFFu;
   uint32_t label = 0;
   bool hasTemperature = false;
   float temperature = 295.0f;
   float reflectance = 0.5f;
   bool inScene = false;
+  bool xrayCounted = false;
 };
 
 /// \brief Handle for a Filament DynamicGeometry overlay (points/lines/triangles).
@@ -214,6 +233,7 @@ struct FilamentDynamicGeomHandle
   bool isPoints = false;
   bool isXray = false;
   bool visible = true;
+  float renderOrder = 0.0f;
   uint32_t visibilityFlags = 0xFFFFFFFFu;
   bool inScene = false;
   std::shared_ptr<MeshBlas> triBlas;  // populated for triangle dynamic geoms
@@ -374,9 +394,17 @@ class FilamentSceneEngine
       ::utils::Entity _parentEntity,
       const gz::math::Pose3d &_localPose,
       const gz::math::Vector3d &_localScale);
+  void SetVisualGeomScale(
+      FilamentVisualHandle &_vis,
+      const gz::math::Vector3d &_geomScale);
   void SetVisualMaterialOverride(
       FilamentVisualHandle &_vis,
       const MaterialParamsCache &_mat);
+  void SetVisualTransparencyAndDepth(
+      FilamentVisualHandle &_vis,
+      float _transparency,
+      bool _depthCheck,
+      const MaterialParamsCache *_explicitMat = nullptr);
   void ApplyVisualVisualState(
       FilamentVisualHandle &_vis,
       bool _visible,
@@ -384,7 +412,8 @@ class FilamentSceneEngine
       bool _wireframe,
       bool _castShadows,
       bool _depthCheck,
-      float _transparency);
+      float _transparency,
+      float _renderOrder = 0.0f);
 
   // Dynamic overlay geometries
   std::unique_ptr<FilamentDynamicGeomHandle> CreateOrUpdateDynamicGeom(
@@ -395,6 +424,9 @@ class FilamentSceneEngine
       bool _depthCheckEnabled,
       bool _visible,
       uint32_t _visFlags);
+  void SetDynamicGeomParent(
+      FilamentDynamicGeomHandle &_dg,
+      ::utils::Entity _parentEntity);
   void DestroyDynamicGeom(std::unique_ptr<FilamentDynamicGeomHandle> &_dg);
 
   // Lights
@@ -454,6 +486,10 @@ class FilamentSceneEngine
   {
     filament::gltfio::FilamentAsset *asset = nullptr;
     std::vector<filament::gltfio::FilamentInstance *> freeInstances;
+    std::vector<filament::Texture *> matBaseColorTex;
+    std::vector<filament::Texture *> matMrTex;
+    std::vector<filament::Texture *> matNormalTex;
+    std::shared_ptr<SharedSubMeshGpu> wireGpu;
     BvhAabb localAabb;
     std::shared_ptr<MeshBlas> blas;
     bool blasAttempted = false;
@@ -489,6 +525,12 @@ class FilamentSceneEngine
       filament::Texture::InternalFormat _fmt);
   std::shared_ptr<SharedSubMeshGpu> BuildSharedGpuMesh(
       const CpuMeshData &_cpu, bool _buildWire = false);
+  bool BuildWireBuffersFromBlas(
+      const std::vector<std::shared_ptr<const MeshBlas>> &_blasList,
+      SharedSubMeshGpu &_outGpu);
+  void DestroySubMeshGpu(SharedSubMeshGpu &_gpu);
+  static uint8_t RenderOrderToPriority(
+      float _renderOrder, bool _isXray) noexcept;
   std::shared_ptr<SharedSubMeshGpu> GetUnitPrimitive(
       gz::rendering::remote::GeometryKind _kind);
   void EnsureVisualWireframe(FilamentVisualHandle &_vis);
@@ -520,6 +562,8 @@ class FilamentSceneEngine
   filament::gltfio::TextureProvider *gltfWebpProvider_ = nullptr;
   filament::gltfio::ResourceLoader *gltfResourceLoader_ = nullptr;
   std::unordered_set<uint64_t> gltfNormalBlobKeys_;
+  std::unordered_map<uint64_t, filament::Texture *> gltfCapturedSrgbTex_;
+  std::unordered_map<uint64_t, filament::Texture *> gltfCapturedLinearTex_;
   std::unordered_map<std::string, CachedGltfAsset> gltfCache_;
 
   // Material & texture caches

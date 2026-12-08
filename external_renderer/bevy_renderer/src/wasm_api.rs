@@ -53,9 +53,10 @@ use crate::quality::{
     EnvMapOverride, EnvMapOneShotPlugin, QualityState, QualityTier, apply_quality_settings_system,
 };
 use crate::remote_v2::{
-    RemoteV2Plugin, V2BvhCache, V2ServerConfig, V2ServerState, V2VisualMeta, all_render_layers,
-    bevy_camera_transform_to_gz_pose, camera_uv_to_gz_ray, collect_v2_mesh_snaps,
-    cpu_hit_aabb, pose3d_to_gz_pos_rot,
+    RemoteV2Plugin, V2BvhCache, V2MeshOverrideState, V2ServerConfig, V2ServerState, V2VisualMeta,
+    XRAY_GUI_OVERLAY_LAYER, XRAY_WORLD_OVERLAY_LAYER, all_render_layers,
+    bevy_camera_transform_to_gz_pose, camera_uv_to_gz_ray, collect_v2_mesh_snaps, cpu_hit_aabb,
+    pose3d_to_gz_pos_rot,
 };
 use crate::sab_ring;
 use crate::scene_sync::{SceneSyncState, spawn_world_root_system};
@@ -645,7 +646,8 @@ fn spawn_web_viewport_camera_system(
         Msaa::Off,
         proj,
         tf,
-        bevy::camera::visibility::RenderLayers::layer(WEB_XRAY_OVERLAY_LAYER),
+        bevy::camera::visibility::RenderLayers::layer(XRAY_GUI_OVERLAY_LAYER)
+            .with(XRAY_WORLD_OVERLAY_LAYER),
     ));
 }
 
@@ -1193,6 +1195,7 @@ fn web_bridge_publish_and_overlay_system(
         &Mesh3d,
         Option<&V2VisualMeta>,
         Option<&InheritedVisibility>,
+        Option<&V2MeshOverrideState>,
     )>,
 ) {
     // 1. Frame timing EMA (only accumulate while viewport camera is actively rendering)
@@ -1423,7 +1426,8 @@ fn wasm_frame_pacer_system(
     let want_overlay_active = want_cam_active
         && (overlay.selected_entity_id.is_some()
             || overlay.force_visible
-            || overlay.gizmo_visible);
+            || overlay.gizmo_visible
+            || state.has_any_xray_visuals());
     if let Ok(mut ocam) = overlay_cam_q.single_mut() {
         if ocam.is_active != want_overlay_active {
             ocam.is_active = want_overlay_active;
