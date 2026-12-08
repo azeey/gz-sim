@@ -1,6 +1,6 @@
 # Gazebo External & Embedded Renderer (`gz-rendering-remote` Wire Protocol v2)
 
-This directory contains native Wire Protocol v2 rendering backends, launchers, example scenes, and sensor benchmarks for Gazebo (`gz-sim` + `gz-gui`) on **macOS (Metal)** and **Linux (Vulkan / OpenGL)**, plus an optional browser/WebAssembly stack (`gzweb`).
+This directory contains native Wire Protocol v2 rendering backends, launchers, example scenes, and sensor benchmarks for Gazebo (`gz-sim` + `gz-gui`) on **macOS (Metal)** and **Linux (Vulkan / OpenGL)**, plus an optional self-contained browser/WebAssembly stack (`web/`).
 
 Standard Gazebo `Sensors` (`<render_engine>remote</render_engine>`) and stock `MinimalScene` / `GzSceneManager` (`<engine>remote</engine>`) talk to a shared renderer over Wire Protocol v2 (`GZR2`) in two unified topologies:
 
@@ -28,7 +28,7 @@ All native desktop features span three Gazebo workspace repositories (using a Pi
 | `src/gz-gui` | `azeey/gz-gui` | `remote_render` | `MinimalScene` `GraphicsAPI::REMOTE` Tier 1 SHM viewport presentation + `RemoteRenderSettings` live quality/feature GUI plugin |
 | `src/gz-sim` | `azeey/gz-sim` | `external_renderer` | `GzSceneManager` / `RenderUtil` `overlay_client` mode + `external_renderer/` backends, scripts, examples, and benchmarks |
 
-> For the optional browser/WebAssembly stack (`gzweb` on branch `bevy-wasm`), see [Optional: Web & Browser Simulation (gzweb / Wasm)](#optional-web--browser-simulation-gzweb--wasm).
+> For the optional browser/WebAssembly stack (`external_renderer/web/`, no separate `gzweb` repository checkout needed), see [Optional: Web & Browser Simulation (web/ & Wasm)](#optional-web--browser-simulation-web--wasm).
 
 ---
 
@@ -243,25 +243,27 @@ Khronos glTF 2.0 PBR calibration assets plus the Blender 4.1 Splash interior gal
 
 ---
 
-## Optional: Web & Browser Simulation (`gzweb` / Wasm)
+## Optional: Web & Browser Simulation (`web/` & Wasm)
 
-> This section is **completely optional** and not required for native desktop Gazebo workflows.
+> This section is **completely optional** and not required for native desktop Gazebo workflows. Everything lives inside `src/gz-sim/external_renderer/web/` — no separate `gzweb` checkout is required.
 
-Two browser modes are supported using the `bevy-wasm` branch of `gzweb`:
+Two browser modes are supported by the self-contained `gz-remote-web` npm package under `web/`:
 
-| Component | Path / Repo | Branch | Purpose |
-|---|---|---|---|
-| `gzweb` | `~/ws/gazebo-web/gzweb` (`azeey/gzweb`) | `bevy-wasm` | Browser UI for live native `ws_bridge` streaming (`demo/bevy_remote.html`) and 100% serverless in-browser simulation (`demo/serverless_gazebo.html`) |
-| `ws_bridge/` | `src/gz-sim/external_renderer/ws_bridge/` | `external_renderer` | Native Rust Zenoh v2 ↔ binary WebSocket (`GZR2`) bridge + sandboxed HTTP `/assets` server + COOP/COEP static file host |
-| `wasm_build/` | `src/gz-sim/external_renderer/wasm_build/` | `external_renderer` | Emscripten static build of `MuJoCo 3.11` + `gz-physics` + `sdformat` + `gz-rendering-remote` (`dist/gz_sim_worker.{js,wasm}`) |
-| `filament_renderer/wasm/` | `src/gz-sim/external_renderer/filament_renderer/wasm/` | `external_renderer` | Emscripten WebGL2 Filament Wasm renderer (`wasm_dist/gz_filament_renderer.{js,wasm}`) |
-| `bevy_renderer/` | `src/gz-sim/external_renderer/bevy_renderer/` | `external_renderer` | Rust `wasm32` Bevy 0.20 WebGPU Wasm renderer (`pkg/gz_bevy_renderer.{js,wasm}`) |
+| Component | Path | Purpose |
+|---|---|---|
+| `web/` | `src/gz-sim/external_renderer/web/` | Self-contained TypeScript/Rollup web client (`gz-remote-web`) for live native `ws_bridge` streaming (`demo/bevy_remote.html`) and 100% serverless in-browser simulation (`demo/serverless_gazebo.html`) |
+| `ws_bridge/` | `src/gz-sim/external_renderer/ws_bridge/` | Native Rust Zenoh v2 ↔ binary WebSocket (`GZR2`) bridge + sandboxed HTTP `/assets` server + COOP/COEP static file host |
+| `wasm_build/` | `src/gz-sim/external_renderer/wasm_build/` | Emscripten static build of `MuJoCo 3.11` + `gz-physics` + `sdformat` + `gz-rendering-remote` (`dist/gz_sim_worker.{js,wasm}`) |
+| `filament_renderer/wasm/` | `src/gz-sim/external_renderer/filament_renderer/wasm/` | Emscripten WebGL2 Filament Wasm renderer (`wasm_dist/gz_filament_renderer.{js,wasm}`) |
+| `bevy_renderer/` | `src/gz-sim/external_renderer/bevy_renderer/` | Rust `wasm32` Bevy 0.20 WebGPU Wasm renderer (`pkg/gz_bevy_renderer.{js,wasm}`) |
 
-**Web Prerequisites:** Node.js 24 / npm 11, Emscripten SDK (`emsdk`, auto-detected from `<ws>/scratch/emsdk`), and `wasm-pack` with `rustup target add wasm32-unknown-unknown` (for Bevy WebGPU Wasm).
+**Web Prerequisites:** Node.js 22+ / npm, Emscripten SDK (`emsdk`, auto-detected from `<ws>/scratch/emsdk`), and `wasm-pack` with `rustup target add wasm32-unknown-unknown` (for Bevy WebGPU Wasm).
 
 ### Build the Web / Wasm Artifacts
 
 ```bash
+# From src/gz-sim/external_renderer:
+
 # 1. Build Bevy 0.20 WebGPU Wasm package (-> bevy_renderer/pkg/)
 ./bevy_renderer/package_wasm.sh
 
@@ -276,10 +278,8 @@ Two browser modes are supported using the `bevy-wasm` branch of `gzweb`:
 # 4. Build ws_bridge (only needed for Mode 1 live native gz sim streaming)
 cargo build --release --manifest-path ws_bridge/Cargo.toml
 
-# 5. Build gzweb
-cd ~/ws/gazebo-web/gzweb
-npm install
-npm run build
+# 5. Install, build, and test the self-contained web package (-> web/dist/)
+(cd web && npm install && npm run build && npm test)
 ```
 
 ### Run Mode 1 — Live Native `gz sim -s` Streamed to Chrome (`ws_bridge`)
@@ -287,27 +287,27 @@ npm run build
 ```bash
 # From src/gz-sim/external_renderer:
 ./scripts/run_with_remote_web.sh shapes.sdf -r
-# Launches headless `gz sim -s -r` + `gz_remote_ws_bridge` on http://127.0.0.1:8080
+# Launches headless `gz sim -s -r` + `gz_remote_ws_bridge` serving `web/` on http://127.0.0.1:8080
 # Open http://127.0.0.1:8080/demo/bevy_remote.html in Chrome/Edge (WebGPU enabled)
 ```
 
 ### Run Mode 2 — 100% Serverless In-Browser Gazebo (Zero Native Server)
 
-Runs MuJoCo physics in a Web Worker connected via `SharedArrayBuffer` lock-free rings to Filament WebGL2 or Bevy WebGPU directly in the browser:
+Runs MuJoCo physics in a Web Worker connected via `SharedArrayBuffer` lock-free rings to Filament WebGL2 or Bevy WebGPU directly in the browser (automatically resolving sibling `../bevy_renderer/pkg`, `../filament_renderer/wasm_dist`, `../wasm_build/dist`, `../examples`, and `../warehouse_case_study/study`):
 
 ```bash
-cd ~/ws/gazebo-web/gzweb
+cd src/gz-sim/external_renderer/web
 npm run serve:serverless
 # Open http://127.0.0.1:8080/demo/serverless_gazebo.html
 # (e.g. ?world=shapes, ?world=damaged_helmet, or ?world=mobile_robot)
 ```
 
-To package a self-contained static site bundle (for Netlify or static hosting):
+To assemble a self-contained static site bundle locally (e.g. for static hosting):
 
 ```bash
-cd ~/ws/gazebo-web/gzweb
+cd src/gz-sim/external_renderer/web
 npm run build:netlify
-# Test locally: node scripts/serve_serverless.mjs --site-dir netlify-site
+# Verify locally: node scripts/serve_serverless.mjs --site-dir netlify-site --no-resolve-api
 ```
 
 ---
@@ -333,7 +333,8 @@ external_renderer/
 │   ├── robotics_render_comparison/  # 4 multi-asset SDF + glTF robotics scenes & launchers
 │   └── gltf_showcase/               # 6 Khronos glTF 2.0 + Blender 4.1 Splash showcase scenes
 ├── warehouse_case_study/         # Tuned warehouse assets, HDRI probe & models used by examples/benchmarks
-├── ws_bridge/                    # Optional Zenoh v2 <-> WebSocket bridge & asset server for gzweb
+├── web/                          # Optional self-contained browser UI & serverless Wasm npm package (`gz-remote-web`)
+├── ws_bridge/                    # Optional Zenoh v2 <-> WebSocket bridge & asset server for `web/`
 ├── wasm_build/                   # Optional Emscripten static MuJoCo + Gazebo Wasm worker build
 └── {common,config,gz_sim_plugin,gz_gui_plugin}/  # Shared legacy Protocol v1 compatibility layer
 ```

@@ -1,0 +1,6 @@
+node_modules/
+dist/
+tsc-out/
+netlify-site/
+.netlify/
+!scripts/build_netlify_site.mjs

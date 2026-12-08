@@ -1,0 +1,716 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Gazebo Serverless (MuJoCo + Bevy WebGPU / Filament WebGL2 Wasm)</title>
+    <link rel="icon" type="image/svg+xml" href="./assets/gazebo_mark.svg" />
+    <link rel="stylesheet" href="./bevy_remote.css" />
+    <link rel="stylesheet" href="./serverless_gazebo.css" />
+  </head>
+  <body>
+    <div id="app">
+      <!-- Full-bleed Wasm Viewport Container -->
+      <div id="gz-scene" class="viewport-container"></div>
+
+      <!-- Full-Viewport Drag-and-Drop .zip Overlay -->
+      <div id="dropzone-overlay" class="dropzone-overlay hidden" aria-hidden="true">
+        <div class="dropzone-card glass">
+          <svg class="dropzone-icon" viewBox="0 0 48 48" width="44" height="44" fill="none" stroke="currentColor" stroke-width="2.2">
+            <path d="M12 32v4a4 4 0 0 0 4 4h16a4 4 0 0 0 4-4v-4" stroke-linecap="round"/>
+            <path d="M24 8v22m0-22-8 8m8-8 8 8" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <div class="dropzone-title">Drop Gazebo <code>.zip</code> World or Model Archive</div>
+          <div class="dropzone-sub">
+            Supports <code>.sdf</code>, nested <code>&lt;include&gt;</code>, Collada <code>.dae</code>, <code>.obj</code>, <code>.glb</code>, <code>.stl</code>, PBR textures &amp; <code>.hdr</code>
+          </div>
+        </div>
+      </div>
+
+      <!-- Real-Time Asset & Wasm Loading Progress Overlay (non-blocking topbar) -->
+      <div id="loading-overlay" class="loading-overlay" role="status" aria-live="polite">
+        <div class="loading-card glass">
+          <div class="loading-header">
+            <img class="loading-gz-mark" src="./assets/gazebo_mark.svg" alt="" width="18" height="21" />
+            <span class="mini-spinner"></span>
+            <span id="loading-stage" class="loading-stage">Booting Gazebo Serverless…</span>
+            <span id="loading-pct" class="loading-pct mono">0%</span>
+          </div>
+          <div class="loading-bar-track">
+            <div id="loading-bar-fill" class="loading-bar-fill" style="width: 4%"></div>
+          </div>
+          <div id="loading-bytes" class="loading-bytes mono">
+            Allocating SharedArrayBuffer &amp; initializing Wasm…
+          </div>
+        </div>
+      </div>
+
+      <!-- Error / WebGPU Fallback Banner -->
+      <div id="status-overlay" class="status-overlay hidden" role="alert">
+        <div class="status-card">
+          <button id="btn-dismiss-status" class="status-dismiss-btn" type="button" title="Dismiss error" aria-label="Dismiss">&times;</button>
+          <div class="spinner" id="status-spinner"></div>
+          <div class="status-body">
+            <div class="status-title" id="status-title">
+              Booting Gazebo Serverless…
+            </div>
+            <div class="status-detail" id="status-detail">
+              Allocating SharedArrayBuffer rings and starting in-browser Wasm Worker
+            </div>
+            <div id="status-actions" class="status-actions hidden">
+              <button id="btn-fallback-filament" class="fallback-btn" type="button">
+                Switch to Filament WebGL2
+              </button>
+              <button id="btn-status-dismiss" class="dismiss-action-btn" type="button">
+                Dismiss
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- About Gazebo Remote Wasm Modal -->
+      <div id="about-modal" class="about-modal hidden" role="dialog" aria-modal="true" aria-labelledby="about-title">
+        <div class="about-card glass">
+          <div class="about-header">
+            <div class="about-brand-row">
+              <img
+                class="about-vert-logo"
+                src="./assets/gazebo_vert_neg.svg"
+                alt="Gazebo"
+                width="54"
+                height="77"
+              />
+              <div>
+                <h2 id="about-title">About Gazebo Remote Wasm</h2>
+                <div class="about-subtitle">100% Serverless In-Browser Robotics Simulation</div>
+              </div>
+            </div>
+            <button id="btn-close-about" class="icon-btn" type="button" title="Close">&times;</button>
+          </div>
+          <div class="about-body">
+            <p class="about-lead">
+              Runs real Gazebo physics, unmodified upstream C++ Gazebo systems, and dual hardware-accelerated PBR renderers entirely inside your browser tab with zero backend server.
+            </p>
+            <div class="about-arch-grid">
+              <div class="arch-chip">
+                <span class="arch-label">Physics &amp; Upstream C++ Systems</span>
+                <span class="arch-val">MuJoCo 3.11 + Unmodified <code>DiffDrive</code> &amp; <code>DriveToPoseController</code> compiled to Emscripten Wasm Worker</span>
+              </div>
+              <div class="arch-chip">
+                <span class="arch-label">Zero-Copy IPC Transport</span>
+                <span class="arch-val"><code>SharedArrayBuffer</code> Wire Protocol v2 ring buffers + <code>MessagePort</code> (<code>gz-transport</code> topics &amp; sensors)</span>
+              </div>
+              <div class="arch-chip">
+                <span class="arch-label">Dual PBR Web Renderers</span>
+                <span class="arch-val">Google Filament WebGL2 Wasm &amp; Bevy 0.20 WebGPU Wasm (HDRI IBL, SSAO + TAA, BVH 3D Lidar &amp; RGB-D)</span>
+              </div>
+              <div class="arch-chip">
+                <span class="arch-label">Client-Side World Upload &amp; Fuel</span>
+                <span class="arch-val">Load live Gazebo Fuel URIs or drop any zipped <code>.sdf</code> + Collada <code>.dae</code> / <code>.obj</code> / <code>.glb</code> / <code>.stl</code> archive locally</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Load from Gazebo Fuel Modal -->
+      <div id="fuel-modal" class="about-modal fuel-modal hidden" role="dialog" aria-modal="true" aria-labelledby="fuel-title">
+        <div class="about-card fuel-card glass">
+          <div class="about-header">
+            <div class="about-brand-row">
+              <img
+                class="loading-gz-mark"
+                src="./assets/gazebo_mark.svg"
+                alt=""
+                width="20"
+                height="24"
+              />
+              <div>
+                <h2 id="fuel-title">Load from Gazebo Fuel</h2>
+                <div class="about-subtitle">Paste any Fuel model or world URL (including <code>app.gazebosim.org</code>)</div>
+              </div>
+            </div>
+            <button id="btn-close-fuel" class="icon-btn" type="button" title="Close">&times;</button>
+          </div>
+          <div class="about-body">
+            <form id="fuel-form" class="fuel-form">
+              <div class="fuel-input-row">
+                <input
+                  id="input-fuel-uri"
+                  class="fuel-input mono"
+                  type="url"
+                  placeholder="https://fuel.gazebosim.org/1.0/OpenRobotics/models/Forklift"
+                  autocomplete="off"
+                  spellcheck="false"
+                  required
+                />
+                <button id="btn-fuel-load" class="fuel-submit-btn" type="submit">Load</button>
+              </div>
+              <div class="fuel-hint">
+                Supports <code>fuel.gazebosim.org</code>, <code>fuel.ignitionrobotics.org</code>, and <code>app.gazebosim.org</code> links. Nested Fuel <code>&lt;include&gt;</code>s are fetched &amp; deduplicated automatically.
+              </div>
+            </form>
+
+            <div class="fuel-examples-section">
+              <div class="section-label">Quick Examples (Live from Gazebo Fuel)</div>
+              <div class="fuel-chips">
+                <button
+                  class="fuel-chip"
+                  type="button"
+                  data-fuel-uri="https://app.gazebosim.org/OpenRobotics/fuel/models/Construction%20Cone"
+                >
+                  <span class="fuel-chip-title">Construction Cone</span>
+                  <span class="fuel-chip-meta mono">Model · .dae · 608 KB</span>
+                </button>
+                <button
+                  class="fuel-chip"
+                  type="button"
+                  data-fuel-uri="https://fuel.gazebosim.org/1.0/OpenRobotics/models/Forklift"
+                >
+                  <span class="fuel-chip-title">Forklift (PBR)</span>
+                  <span class="fuel-chip-meta mono">Model · .glb · 3.1 MB</span>
+                </button>
+                <button
+                  class="fuel-chip"
+                  type="button"
+                  data-fuel-uri="https://fuel.gazebosim.org/1.0/OpenRobotics/worlds/Test_shapes"
+                >
+                  <span class="fuel-chip-title">Test Shapes World</span>
+                  <span class="fuel-chip-meta mono">World · 2 includes · instant</span>
+                </button>
+                <button
+                  class="fuel-chip"
+                  type="button"
+                  data-fuel-uri="https://fuel.gazebosim.org/1.0/OpenRobotics/worlds/Tugbot%20in%20Warehouse"
+                >
+                  <span class="fuel-chip-title">Tugbot in Warehouse</span>
+                  <span class="fuel-chip-meta mono">World · 26 includes → 7 models</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Non-blocking Warnings & Status Toast Stack -->
+      <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+      <!-- Spacious Gazebo Top Bar (fits cleanly inside 1280px & 1024px) -->
+      <header class="topbar glass">
+        <div class="topbar-left">
+          <button
+            id="btn-gazebo-about"
+            class="gazebo-brand-btn"
+            type="button"
+            title="About Gazebo Remote Wasm"
+          >
+            <img
+              class="gazebo-horz-logo"
+              src="./assets/gazebo_horz_neg.svg"
+              alt="Gazebo"
+              width="98"
+              height="24"
+            />
+          </button>
+
+          <div
+            id="renderer-switcher"
+            class="segmented renderer-switcher"
+            role="group"
+            aria-label="Rendering engine"
+          >
+            <button
+              id="ren-bevy"
+              class="seg-btn active"
+              data-renderer="bevy"
+              type="button"
+              title="Bevy 0.20 WebGPU Wasm renderer"
+            >
+              Bevy WebGPU
+            </button>
+            <button
+              id="ren-filament"
+              class="seg-btn"
+              data-renderer="filament"
+              type="button"
+              title="Google Filament WebGL2 Wasm renderer"
+            >
+              Filament WebGL2
+            </button>
+          </div>
+
+          <select id="world-select" class="world-select" title="Select world">
+            <option value="shapes">Shapes (MuJoCo)</option>
+            <option value="damaged_helmet">Damaged Helmet (PBR)</option>
+            <option value="mobile_robot">Mobile Robot (Sensors)</option>
+            <option value="warehouse">Warehouse (487k tris)</option>
+          </select>
+
+          <button
+            id="btn-upload-zip"
+            class="text-btn upload-zip-btn"
+            type="button"
+            title="Upload zipped .sdf world or model (+ .dae/.obj/.glb/.stl assets)"
+          >
+            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+              <path d="M3 11.5v1.5a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1v-1.5" stroke-linecap="round"/>
+              <path d="M8 2.5v7.5M5 5.5 8 2.5l3 3" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <span>Upload .zip</span>
+          </button>
+          <input id="input-upload-zip" type="file" accept=".zip,application/zip" class="hidden" />
+
+          <button
+            id="btn-fuel-uri"
+            class="text-btn fuel-uri-btn"
+            type="button"
+            title="Load a model or world directly from Gazebo Fuel URI"
+          >
+            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+              <circle cx="8" cy="8" r="5.8"/>
+              <path d="M2.5 8h11M8 2.2c1.7 1.6 2.6 3.6 2.6 5.8S9.7 12.2 8 13.8C6.3 12.2 5.4 10.2 5.4 8S6.3 3.8 8 2.2z"/>
+            </svg>
+            <span>Fuel URI</span>
+          </button>
+
+          <div class="meta-pill mono rtf-pill" id="rtf-pill" title="MuJoCo Real-Time Factor & Sim Time">
+            <span class="rtf-label">RTF</span>
+            <strong id="val-rtf" class="rtf-val">—</strong>
+            <span class="rtf-sep">·</span>
+            <span id="val-sim-time" class="sim-time-val">0.00s</span>
+          </div>
+        </div>
+
+        <div class="topbar-right">
+          <button id="btn-toggle-tree" class="text-btn active" type="button" title="Toggle Entity Tree">
+            Tree
+          </button>
+          <button id="btn-toggle-sensors" class="text-btn" type="button" aria-pressed="false" title="Toggle Sensors">
+            Sensors
+          </button>
+          <button id="btn-toggle-hud" class="text-btn active" type="button" title="Toggle Remote Render Settings">
+            Render
+          </button>
+          <button id="btn-toggle-console" class="text-btn console-toggle-btn" type="button" aria-pressed="false" title="Toggle Console Log Drawer">
+            <span>Console</span>
+            <span id="console-badge" class="console-badge hidden mono">0</span>
+          </button>
+          <div class="conn-pill" id="conn-pill" title="Simulation connection status">
+            <span class="conn-dot" id="conn-dot"></span>
+            <span id="conn-text" class="conn-text">BOOT</span>
+          </div>
+        </div>
+      </header>
+
+      <!-- Floating Top-Left Translucent Gazebo Viewport Tool Palette -->
+      <div id="viewport-toolbar" class="viewport-toolbar glass" role="toolbar" aria-label="Viewport tools">
+        <div class="tool-group" role="group" aria-label="Interaction mode">
+          <button id="mode-orbit" class="tool-btn active" data-mode="orbit" type="button" title="Orbit camera (Left-drag)">
+            <svg viewBox="0 0 18 18" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+              <circle cx="9" cy="9" r="6.5"/>
+              <ellipse cx="9" cy="9" rx="3" ry="6.5"/>
+              <line x1="2.5" y1="9" x2="15.5" y2="9"/>
+            </svg>
+            <span class="tool-label">Orbit</span>
+          </button>
+          <button id="mode-select" class="tool-btn" data-mode="select" type="button" title="Select entity (Click)">
+            <svg viewBox="0 0 18 18" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+              <path d="M4 3l4.2 12 2-4.8L15 8.2 4 3z" stroke-linejoin="round"/>
+            </svg>
+            <span class="tool-label">Select</span>
+          </button>
+          <button id="mode-translate" class="tool-btn transform-btn" data-mode="translate" type="button" title="Translate selected entity (T · Hold Shift for 0.25m snap)">
+            <svg viewBox="0 0 18 18" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+              <path d="M9 2v14M2 9h14" stroke-linecap="round"/>
+              <path d="M6.8 4.2 9 2l2.2 2.2M6.8 13.8 9 16l2.2-2.2M4.2 6.8 2 9l2.2 2.2M13.8 6.8 16 9l-2.2 2.2" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <span class="tool-label">Translate</span>
+          </button>
+          <button id="mode-rotate" class="tool-btn transform-btn" data-mode="rotate" type="button" title="Rotate selected entity (R · Hold Shift for 15° snap)">
+            <svg viewBox="0 0 18 18" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+              <path d="M14.5 9a5.5 5.5 0 1 1-1.6-3.9" stroke-linecap="round"/>
+              <path d="M14.8 2.8v3.1h-3.1" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <span class="tool-label">Rotate</span>
+          </button>
+          <button id="mode-drag" class="tool-btn" data-mode="drag" type="button" title="Mouse Drag wrench (Alt + Drag)">
+            <svg viewBox="0 0 18 18" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+              <path d="M9 2v14M2 9h14M9 2l-2 2.2M9 2l2 2.2M9 16l-2-2.2M9 16l2-2.2M2 9l2.2-2M2 9l2.2 2M16 9l-2.2-2M16 9l-2.2 2" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <span class="tool-label">Drag</span>
+          </button>
+          <button
+            id="mode-drive"
+            class="tool-btn drive-btn"
+            data-mode="drive"
+            type="button"
+            title="Drive To: click floor to send /cmd_pose via upstream DriveToPoseController -> DiffDrive"
+          >
+            <svg viewBox="0 0 18 18" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+              <circle cx="9" cy="9" r="5.5"/>
+              <circle cx="9" cy="9" r="1.8" fill="currentColor"/>
+              <path d="M9 1.5v2.2M9 14.3v2.2M1.5 9h2.2M14.3 9h2.2" stroke-linecap="round"/>
+            </svg>
+            <span class="tool-label">Drive To</span>
+          </button>
+        </div>
+        <div class="divider"></div>
+        <div class="tool-group" role="group" aria-label="Camera actions">
+          <button id="btn-reset-view" class="tool-btn icon-only" type="button" title="Reset View (Home)">
+            <svg viewBox="0 0 18 18" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+              <path d="M3 8.5 9 3.5l6 5v6.5a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V8.5z" stroke-linejoin="round"/>
+              <path d="M7 16v-4.5h4V16"/>
+            </svg>
+          </button>
+          <button id="btn-snapshot" class="tool-btn icon-only" type="button" title="Save PNG Snapshot">
+            <svg viewBox="0 0 18 18" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+              <rect x="2.2" y="5" width="13.6" height="9.8" rx="2"/>
+              <path d="M6.2 5l1.1-2h3.4l1.1 2"/>
+              <circle cx="9" cy="9.9" r="2.6"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <!-- Drive-To Mode Hint Pill -->
+      <div id="drive-hint-pill" class="drive-hint-pill glass hidden" role="status">
+        <span class="drive-hint-dot"></span>
+        <span id="drive-hint-text">
+          Click floor to send <code>/cmd_pose</code> to upstream
+          <strong>DriveToPoseController → DiffDrive</strong>
+        </span>
+        <button id="btn-demo-goal-banner" class="mini-btn demo-goal-btn" type="button">
+          Demo Goal
+        </button>
+      </div>
+
+      <!-- Left Panel: Entity Tree, Active Gazebo Plugins, Teleop & Component Inspector -->
+      <aside id="entity-panel" class="side-panel left-panel glass">
+        <div class="panel-header">
+          <h2>Entity Tree</h2>
+          <div class="tree-header-actions">
+            <button id="btn-expand-all" class="mini-btn" type="button" title="Expand all nodes">+</button>
+            <button id="btn-collapse-all" class="mini-btn" type="button" title="Collapse all nodes">−</button>
+            <span class="badge mono" id="entity-count">0</span>
+          </div>
+        </div>
+
+        <div class="search-wrap">
+          <input
+            id="entity-search"
+            type="search"
+            placeholder="Filter models, links, visuals…"
+            autocomplete="off"
+          />
+        </div>
+
+        <div id="entity-list" class="entity-list" role="tree" aria-label="Scene Entity Tree">
+          <div class="empty-hint">Waiting for MuJoCo scene tree…</div>
+        </div>
+
+        <!-- Active Upstream Gazebo Plugins Card -->
+        <div id="plugins-section" class="panel-section plugins-card hidden">
+          <div class="section-title-row">
+            <h3>Active Gazebo Plugins</h3>
+            <button
+              id="btn-demo-goal"
+              class="mini-btn demo-goal-btn"
+              type="button"
+              title="Send open-floor /cmd_pose goal to DriveToPoseController"
+            >
+              Demo Goal
+            </button>
+          </div>
+          <div id="plugin-badges" class="plugin-badges"></div>
+          <div class="kv-grid plugin-kv">
+            <span class="kv-key">/cmd_pose</span>
+            <span class="kv-val mono" id="plugin-cmd-pose">—</span>
+            <span class="kv-key">/cmd_vel</span>
+            <span class="kv-val mono" id="plugin-cmd-vel">0.00 m/s, 0.00 r/s</span>
+            <span class="kv-key">/odom</span>
+            <span class="kv-val mono" id="plugin-odom">—</span>
+          </div>
+        </div>
+
+        <!-- Teleop Mini-Pad (shown for Mobile Robot / Warehouse worlds) -->
+        <div id="teleop-section" class="panel-section teleop-card hidden">
+          <div class="section-title-row">
+            <h3>Robot Teleop (WASD)</h3>
+            <span class="mono" id="teleop-vel">0.0 m/s</span>
+          </div>
+          <div class="teleop-grid">
+            <span></span>
+            <button class="teleop-btn" data-dir="forward" data-lin="0.8" data-ang="0" type="button" title="Forward (W / ↑)">▲</button>
+            <span></span>
+            <button class="teleop-btn" data-dir="left" data-lin="0" data-ang="1.2" type="button" title="Turn Left (A / ←)">◀</button>
+            <button class="teleop-btn stop-btn" data-dir="stop" data-lin="0" data-ang="0" type="button" title="Stop (Space)">■</button>
+            <button class="teleop-btn" data-dir="right" data-lin="0" data-ang="-1.2" type="button" title="Turn Right (D / →)">▶</button>
+            <span></span>
+            <button class="teleop-btn" data-dir="backward" data-lin="-0.6" data-ang="0" type="button" title="Reverse (S / ↓)">▼</button>
+            <span></span>
+          </div>
+        </div>
+
+        <div class="panel-section selection-card">
+          <div class="section-title-row">
+            <h3>Component Inspector</h3>
+            <div class="mini-actions">
+              <button id="btn-focus-sel" class="mini-btn" type="button" disabled>Focus</button>
+              <button id="btn-unselect" class="mini-btn" type="button" disabled>Clear</button>
+            </div>
+          </div>
+          <div id="selection-info" class="kv-grid">
+            <div class="empty-hint" style="grid-column: 1 / -1">
+              Click an object or Alt+Drag to apply force
+            </div>
+          </div>
+          <div id="pose-inspector" class="pose-inspector hidden">
+            <div class="pose-group">
+              <span class="pose-label">Pos (m)</span>
+              <div class="pose-inputs">
+                <label class="pose-field axis-x"><span>X</span><input id="pose-px" type="number" step="0.05" /></label>
+                <label class="pose-field axis-y"><span>Y</span><input id="pose-py" type="number" step="0.05" /></label>
+                <label class="pose-field axis-z"><span>Z</span><input id="pose-pz" type="number" step="0.05" /></label>
+              </div>
+            </div>
+            <div class="pose-group">
+              <span class="pose-label">Rot (°)</span>
+              <div class="pose-inputs">
+                <label class="pose-field axis-x"><span>R</span><input id="pose-roll" type="number" step="5" /></label>
+                <label class="pose-field axis-y"><span>P</span><input id="pose-pitch" type="number" step="5" /></label>
+                <label class="pose-field axis-z"><span>Y</span><input id="pose-yaw" type="number" step="5" /></label>
+              </div>
+            </div>
+          </div>
+          <div id="drag-readout" class="drag-readout hidden">
+            <span>Force:</span>
+            <strong id="drag-force-val">0.0 N</strong>
+          </div>
+        </div>
+      </aside>
+
+      <!-- Right Panel: Remote Render Settings HUD + Live Telemetry -->
+      <aside id="hud-panel" class="side-panel right-panel glass">
+        <div class="panel-header">
+          <h2>Remote Render Settings</h2>
+          <button id="btn-reset-defaults" class="mini-btn" type="button">Reset</button>
+        </div>
+
+        <div class="panel-section">
+          <div class="section-label">Quality Tier</div>
+          <div class="tier-grid" id="tier-buttons">
+            <button class="tier-btn" data-tier="low" type="button">Low</button>
+            <button class="tier-btn active" data-tier="medium" type="button">Medium</button>
+            <button class="tier-btn" data-tier="high" type="button">High</button>
+            <button class="tier-btn" data-tier="ultra" type="button">Ultra</button>
+          </div>
+        </div>
+
+        <div class="panel-section">
+          <div class="section-label">Features</div>
+          <div class="toggle-grid">
+            <label class="toggle-item" id="wrap-ibl">
+              <input type="checkbox" id="feat-ibl" checked />
+              <span>IBL / Sky</span>
+            </label>
+            <label class="toggle-item" id="wrap-shadows">
+              <input type="checkbox" id="feat-shadows" checked />
+              <span>Shadows</span>
+            </label>
+            <label class="toggle-item" id="wrap-bloom">
+              <input type="checkbox" id="feat-bloom" />
+              <span>Bloom</span>
+            </label>
+            <label class="toggle-item" id="wrap-agx">
+              <input type="checkbox" id="feat-agx" checked />
+              <span>AgX Tonemap</span>
+            </label>
+            <label class="toggle-item" id="wrap-ssao">
+              <input type="checkbox" id="feat-ssao" />
+              <span>SSAO + TAA</span>
+            </label>
+            <label class="toggle-item" id="wrap-msaa">
+              <input type="checkbox" id="feat-msaa" />
+              <span>MSAA 4x</span>
+            </label>
+            <label class="toggle-item" id="wrap-gi">
+              <input type="checkbox" id="feat-gi" />
+              <span>Baked GI</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="panel-section">
+          <div class="slider-row">
+            <div class="slider-header">
+              <label for="slider-exposure">Exposure (EV100)</label>
+              <span class="mono" id="val-exposure">9.7</span>
+            </div>
+            <input
+              id="slider-exposure"
+              type="range"
+              min="0.0"
+              max="18.0"
+              step="0.1"
+              value="9.7"
+            />
+          </div>
+
+          <div class="slider-row">
+            <div class="slider-header">
+              <label for="slider-ibl">IBL Intensity (lux)</label>
+              <span class="mono" id="val-ibl">450</span>
+            </div>
+            <input
+              id="slider-ibl"
+              type="range"
+              min="0"
+              max="3000"
+              step="10"
+              value="450"
+            />
+          </div>
+        </div>
+
+        <div class="panel-section stats-section">
+          <div class="section-label">Live Telemetry (Zero-Backend SAB)</div>
+          <div class="stats-grid">
+            <div class="stat-box">
+              <div class="stat-label">FPS</div>
+              <div class="stat-value mono" id="stat-fps">—</div>
+            </div>
+            <div class="stat-box">
+              <div class="stat-label">Frame</div>
+              <div class="stat-value mono" id="stat-ms">—</div>
+            </div>
+            <div class="stat-box">
+              <div class="stat-label">RTF</div>
+              <div class="stat-value mono" id="stat-rtf">—</div>
+            </div>
+            <div class="stat-box">
+              <div class="stat-label">Visuals</div>
+              <div class="stat-value mono" id="stat-visuals">0</div>
+            </div>
+            <div class="stat-box">
+              <div class="stat-label">Meshes</div>
+              <div class="stat-value mono" id="stat-meshes">0</div>
+            </div>
+            <div class="stat-box">
+              <div class="stat-label">Lights</div>
+              <div class="stat-value mono" id="stat-lights">0</div>
+            </div>
+          </div>
+          <div class="stats-footer mono">
+            <span id="stat-sab">SAB: —</span>
+            <span id="stat-res">—</span>
+          </div>
+        </div>
+      </aside>
+
+      <!-- Bottom Sensor Preview Dock (RGB Camera, Depth Colormap, 3D Lidar BEV) -->
+      <section id="sensor-dock" class="sensor-dock glass hidden" aria-label="Sensors">
+        <div class="sensor-card">
+          <div class="sensor-card-header">
+            <span class="sensor-card-title">RGB Camera</span>
+            <select
+              id="sensor-rgb-select"
+              class="sensor-topic-select hidden"
+              aria-label="Select RGB camera topic"
+              title="Select RGB camera stream"
+            ></select>
+            <span class="mono sensor-meta" id="rgb-meta">waiting…</span>
+          </div>
+          <canvas id="sensor-rgb-canvas" width="240" height="160"></canvas>
+        </div>
+
+        <div class="sensor-card">
+          <div class="sensor-card-header">
+            <span class="sensor-card-title">Depth Camera</span>
+            <select
+              id="sensor-depth-select"
+              class="sensor-topic-select hidden"
+              aria-label="Select Depth camera topic"
+              title="Select Depth camera stream"
+            ></select>
+            <span class="mono sensor-meta" id="depth-meta">waiting…</span>
+          </div>
+          <canvas id="sensor-depth-canvas" width="240" height="160"></canvas>
+        </div>
+
+        <div class="sensor-card">
+          <div class="sensor-card-header">
+            <span id="lidar-title" class="sensor-card-title">WebGPU BVH 3D Lidar (BEV)</span>
+            <select
+              id="sensor-lidar-select"
+              class="sensor-topic-select hidden"
+              aria-label="Select Lidar topic"
+              title="Select Lidar stream"
+            ></select>
+            <span class="mono sensor-meta" id="lidar-meta">waiting…</span>
+          </div>
+          <canvas id="sensor-lidar-canvas" width="240" height="160"></canvas>
+        </div>
+      </section>
+
+      <!-- Collapsible Translucent In-App Console Log Drawer -->
+      <section id="console-drawer" class="console-drawer glass hidden" aria-label="Console Log">
+        <div class="console-header">
+          <div class="console-title-group">
+            <span class="console-title">Console</span>
+            <span id="console-count" class="badge mono">0</span>
+          </div>
+          <div class="console-filters" role="group" aria-label="Log level filter">
+            <button class="console-filter-btn active" data-level="all" type="button">All</button>
+            <button class="console-filter-btn" data-level="info" type="button">Info</button>
+            <button class="console-filter-btn" data-level="warn" type="button">Warn</button>
+            <button class="console-filter-btn" data-level="error" type="button">Error</button>
+          </div>
+          <div class="console-actions">
+            <button id="btn-console-copy" class="mini-btn" type="button" title="Copy filtered logs">Copy</button>
+            <button id="btn-console-clear" class="mini-btn" type="button" title="Clear console">Clear</button>
+            <button id="btn-console-close" class="mini-btn" type="button" title="Close console">&times;</button>
+          </div>
+        </div>
+        <div id="console-log-list" class="console-log-list mono" role="log" aria-live="polite">
+          <div class="empty-hint">No log entries yet.</div>
+        </div>
+      </section>
+
+      <!-- Gazebo Orange Circular Playback FAB Controls (Bottom-Left of Viewport) -->
+      <div id="sim-controls-pill" class="gz-playback-dock" role="toolbar" aria-label="Simulation playback controls">
+        <button id="btn-play" class="gz-fab gz-fab-primary" type="button" title="Play simulation">
+          <svg viewBox="0 0 18 18" width="16" height="16" fill="currentColor" aria-hidden="true">
+            <path d="M5 3.6v10.8L14.5 9 5 3.6z"/>
+          </svg>
+        </button>
+        <button id="btn-pause" class="gz-fab gz-fab-primary" type="button" title="Pause simulation">
+          <svg viewBox="0 0 18 18" width="15" height="15" fill="currentColor" aria-hidden="true">
+            <rect x="4.5" y="3.8" width="3.2" height="10.4" rx="0.8"/>
+            <rect x="10.3" y="3.8" width="3.2" height="10.4" rx="0.8"/>
+          </svg>
+        </button>
+        <button id="btn-step" class="gz-fab gz-fab-secondary" type="button" title="Step simulation">
+          <svg viewBox="0 0 18 18" width="14" height="14" fill="currentColor" aria-hidden="true">
+            <path d="M4 4.2v9.6L11.5 9 4 4.2z"/>
+            <rect x="12.2" y="4.2" width="2.2" height="9.6" rx="0.6"/>
+          </svg>
+        </button>
+        <button id="btn-reset-world" class="gz-fab gz-fab-secondary" type="button" title="Reset world">
+          <svg viewBox="0 0 18 18" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <path d="M4.2 6.8A5.5 5.5 0 1 1 4 11.4" stroke-linecap="round"/>
+            <polyline points="2.5 4.2 4.2 7 7 5.5" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </button>
+      </div>
+
+      <!-- Subtle Translucent Bottom-Right Gazebo Watermark Badge -->
+      <div id="gz-watermark" class="gz-watermark" aria-hidden="true">
+        <img class="watermark-gz-mark" src="./assets/gazebo_mark.svg" alt="" width="16" height="19" />
+        <span id="watermark-text">Gazebo · Serverless Wasm</span>
+      </div>
+    </div>
+
+    <script type="module" src="./serverless_gazebo.js"></script>
+  </body>
+</html>

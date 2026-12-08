@@ -1,0 +1,302 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Gazebo + Bevy 0.20 WebGPU Wasm Renderer</title>
+    <link rel="stylesheet" href="./bevy_remote.css" />
+  </head>
+  <body>
+    <div id="app">
+      <!-- Full-bleed WebGPU Viewport Container -->
+      <div id="gz-scene" class="viewport-container"></div>
+
+      <!-- Loading / Error Banner -->
+      <div id="status-overlay" class="status-overlay" role="status">
+        <div class="status-card">
+          <div class="spinner" id="status-spinner"></div>
+          <div>
+            <div class="status-title" id="status-title">
+              Initializing Bevy 0.20 WebGPU Wasm…
+            </div>
+            <div class="status-detail" id="status-detail">
+              Loading /pkg/gz_bevy_renderer.js and connecting Wire Protocol v2
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Top Navigation & Tool Mode Bar -->
+      <header class="topbar glass">
+        <div class="topbar-left">
+          <div class="brand">
+            <span class="brand-dot"></span>
+            <span class="brand-name">gzweb</span>
+            <span class="brand-tag">Bevy WebGPU</span>
+          </div>
+          <div class="meta-pill" id="world-pill" title="Active Gazebo world">
+            world: <strong id="world-name">—</strong>
+          </div>
+        </div>
+
+        <div class="topbar-center">
+          <div class="segmented" role="group" aria-label="Interaction mode">
+            <button
+              id="mode-orbit"
+              class="seg-btn active"
+              data-mode="orbit"
+              title="Left-drag: orbit, Shift/Right-drag: pan, Wheel: zoom, Click: select, Alt+Drag: force drag"
+            >
+              Orbit
+            </button>
+            <button
+              id="mode-select"
+              class="seg-btn"
+              data-mode="select"
+              title="Click entities to ray-pick and highlight AABB wireframe"
+            >
+              Select
+            </button>
+            <button
+              id="mode-drag"
+              class="seg-btn"
+              data-mode="drag"
+              title="Click-drag a dynamic body to apply a spring force wrench"
+            >
+              Mouse Drag
+            </button>
+          </div>
+
+          <div class="divider"></div>
+
+          <div class="btn-group" role="group" aria-label="Simulation control">
+            <button id="btn-play" class="icon-btn" title="Play simulation">
+              ▶
+            </button>
+            <button id="btn-pause" class="icon-btn" title="Pause simulation">
+              ❚❚
+            </button>
+            <button id="btn-step" class="icon-btn" title="Step simulation">
+              ⏭
+            </button>
+          </div>
+
+          <div class="divider"></div>
+
+          <div class="btn-group" role="group" aria-label="Camera tools">
+            <button
+              id="btn-reset-cam"
+              class="text-btn"
+              title="Reset camera (R)"
+            >
+              Reset View
+            </button>
+            <button
+              id="btn-clear-sel"
+              class="text-btn"
+              title="Clear selection (Esc)"
+            >
+              Clear Sel
+            </button>
+            <button
+              id="btn-screenshot"
+              class="text-btn"
+              title="Save PNG screenshot"
+            >
+              Snapshot
+            </button>
+          </div>
+        </div>
+
+        <div class="topbar-right">
+          <button
+            id="btn-toggle-tree"
+            class="text-btn active"
+            title="Toggle Entity Tree"
+          >
+            Entities
+          </button>
+          <button
+            id="btn-toggle-hud"
+            class="text-btn active"
+            title="Toggle Render Settings HUD"
+          >
+            Settings
+          </button>
+          <div class="conn-pill" id="conn-pill">
+            <span class="conn-dot" id="conn-dot"></span>
+            <span id="conn-text">connecting</span>
+          </div>
+        </div>
+      </header>
+
+      <!-- Left Panel: Entity Tree & Picked Entity Info -->
+      <aside id="entity-panel" class="side-panel left-panel glass">
+        <div class="panel-header">
+          <h2>Entity Tree</h2>
+          <span class="badge" id="entity-count">0</span>
+        </div>
+
+        <div class="search-wrap">
+          <input
+            id="entity-search"
+            type="search"
+            placeholder="Filter entities…"
+            autocomplete="off"
+          />
+        </div>
+
+        <div id="entity-list" class="entity-list">
+          <div class="empty-hint">Waiting for scene deltas…</div>
+        </div>
+
+        <div class="panel-section selection-card">
+          <div class="section-title-row">
+            <h3>Selected Entity</h3>
+            <div class="mini-actions">
+              <button id="btn-focus-sel" class="mini-btn" disabled>Focus</button>
+              <button id="btn-unselect" class="mini-btn" disabled>Clear</button>
+            </div>
+          </div>
+          <div id="selection-info" class="kv-grid">
+            <div class="empty-hint">Click an object in the viewport</div>
+          </div>
+          <div id="drag-readout" class="drag-readout hidden">
+            <span>Force:</span>
+            <strong id="drag-force-val">0.0 N</strong>
+          </div>
+        </div>
+      </aside>
+
+      <!-- Right Panel: Remote Render Settings HUD + Live Stats -->
+      <aside id="hud-panel" class="side-panel right-panel glass">
+        <div class="panel-header">
+          <h2>Remote Render Settings</h2>
+          <button id="btn-reset-defaults" class="mini-btn">Reset</button>
+        </div>
+
+        <div class="panel-section">
+          <div class="section-label">Quality Tier</div>
+          <div class="tier-grid" id="tier-buttons">
+            <button class="tier-btn" data-tier="low">Low</button>
+            <button class="tier-btn active" data-tier="medium">Medium</button>
+            <button class="tier-btn" data-tier="high">High</button>
+            <button class="tier-btn" data-tier="ultra">Ultra</button>
+          </div>
+        </div>
+
+        <div class="panel-section">
+          <div class="section-label">Features</div>
+          <div class="toggle-grid">
+            <label class="toggle-item" id="wrap-ibl">
+              <input type="checkbox" id="feat-ibl" checked />
+              <span>IBL / Sky</span>
+            </label>
+            <label class="toggle-item" id="wrap-shadows">
+              <input type="checkbox" id="feat-shadows" checked />
+              <span>Shadows</span>
+            </label>
+            <label class="toggle-item" id="wrap-bloom">
+              <input type="checkbox" id="feat-bloom" />
+              <span>Bloom</span>
+            </label>
+            <label class="toggle-item" id="wrap-agx">
+              <input type="checkbox" id="feat-agx" checked />
+              <span>AgX Tonemap</span>
+            </label>
+            <label class="toggle-item" id="wrap-ssao">
+              <input type="checkbox" id="feat-ssao" />
+              <span>SSAO + TAA</span>
+            </label>
+            <label class="toggle-item" id="wrap-msaa">
+              <input type="checkbox" id="feat-msaa" />
+              <span>MSAA 4x</span>
+            </label>
+            <label class="toggle-item" id="wrap-gi">
+              <input type="checkbox" id="feat-gi" />
+              <span>Baked GI</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="panel-section">
+          <div class="slider-row">
+            <div class="slider-header">
+              <label for="slider-exposure">Exposure (EV100)</label>
+              <span class="mono" id="val-exposure">9.7</span>
+            </div>
+            <input
+              id="slider-exposure"
+              type="range"
+              min="0.0"
+              max="18.0"
+              step="0.1"
+              value="9.7"
+            />
+          </div>
+
+          <div class="slider-row">
+            <div class="slider-header">
+              <label for="slider-ibl">IBL Intensity (lux)</label>
+              <span class="mono" id="val-ibl">350</span>
+            </div>
+            <input
+              id="slider-ibl"
+              type="range"
+              min="0"
+              max="3000"
+              step="10"
+              value="350"
+            />
+          </div>
+        </div>
+
+        <div class="panel-section stats-section">
+          <div class="section-label">Live Telemetry</div>
+          <div class="stats-grid">
+            <div class="stat-box">
+              <div class="stat-label">FPS</div>
+              <div class="stat-value mono" id="stat-fps">—</div>
+            </div>
+            <div class="stat-box">
+              <div class="stat-label">Frame</div>
+              <div class="stat-value mono" id="stat-ms">—</div>
+            </div>
+            <div class="stat-box">
+              <div class="stat-label">Visuals</div>
+              <div class="stat-value mono" id="stat-visuals">0</div>
+            </div>
+            <div class="stat-box">
+              <div class="stat-label">Meshes</div>
+              <div class="stat-value mono" id="stat-meshes">0</div>
+            </div>
+            <div class="stat-box">
+              <div class="stat-label">Lights</div>
+              <div class="stat-value mono" id="stat-lights">0</div>
+            </div>
+            <div class="stat-box">
+              <div class="stat-label">Deltas</div>
+              <div class="stat-value mono" id="stat-deltas">0</div>
+            </div>
+          </div>
+          <div class="stats-footer mono">
+            <span id="stat-backend">Bevy 0.20 WebGPU</span>
+            <span id="stat-res">—</span>
+          </div>
+        </div>
+      </aside>
+
+      <!-- Bottom Hints Strip -->
+      <footer class="hint-bar glass">
+        <span><strong>Left-Drag</strong> Orbit</span>
+        <span><strong>Shift / Right-Drag</strong> Pan</span>
+        <span><strong>Scroll</strong> Zoom</span>
+        <span><strong>Click</strong> Select</span>
+        <span><strong>Alt + Drag</strong> MouseDrag Wrench</span>
+        <span><strong>R</strong> Reset View</span>
+      </footer>
+    </div>
+
+    <script type="module" src="./bevy_remote.js"></script>
+  </body>
+</html>

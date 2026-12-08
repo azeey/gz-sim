@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Launch any Gazebo SDF world headless (`gz sim -s -r`) with the Wire Protocol v2
 # `gz_remote_ws_bridge` (Zenoh v2 <-> Binary WebSocket GZR2 + Sandboxed HTTP /assets
-# + COOP/COEP static hosting for `gzweb` + Bevy 0.20 WebGPU Wasm).
+# + COOP/COEP static hosting for external_renderer/web + Bevy 0.20 WebGPU Wasm).
 #
 # Compatible with Bash 3.2 (default macOS /bin/bash) and Bash 4/5 on Linux.
 #
@@ -19,7 +19,7 @@ set -euo pipefail
 #   --exposure-ev <ev>          Initial EV100 exposure (default: 9.7)
 #   --session <name>            Wire v2 session name (default: default)
 #   --endpoint <tcp/...>        Zenoh v2 endpoint (default: tcp/127.0.0.1:17447)
-#   --gzweb-dir <dir>           Static web root for gzweb (default: ~/ws/gazebo-web/gzweb)
+#   --web-dir <dir>             Static web root (default: external_renderer/web; alias: --gzweb-dir, --static-dir)
 #   --pkg-dir <dir>             Bevy Wasm pkg directory (default: bevy_renderer/pkg)
 #   --asset-root <dir>          Extra allowed HTTP asset root (repeatable)
 #   --gz-ws-port <port>         Also inject gz-sim-websocket-server-system on <port>
@@ -44,7 +44,7 @@ HAS_CLI_IBL_INTENSITY=0
 EXPOSURE_EV="9.7"
 SESSION="${GZ_RENDERING_REMOTE_SESSION:-default}"
 ZENOH_ENDPOINT="${GZ_RENDERING_REMOTE_ENDPOINT:-tcp/127.0.0.1:17447}"
-GZWEB_DIR="${GZ_REMOTE_WEB_GZWEB_DIR:-${HOME}/ws/gazebo-web/gzweb}"
+GZWEB_DIR="${GZ_REMOTE_WEB_DIR:-${GZ_REMOTE_WEB_GZWEB_DIR:-${EXT_DIR}/web}}"
 PKG_DIR="${GZ_REMOTE_WEB_PKG_DIR:-${EXT_DIR}/bevy_renderer/pkg}"
 GZ_WS_PORT=""
 NO_BUILD=0
@@ -106,7 +106,7 @@ while [[ $# -gt 0 ]]; do
       ZENOH_ENDPOINT="$2"
       shift 2
       ;;
-    --gzweb-dir|--static-dir)
+    --web-dir|--gzweb-dir|--static-dir)
       if [[ $# -lt 2 ]]; then echo "Error: $1 requires an argument" >&2; exit 1; fi
       GZWEB_DIR="$2"
       shift 2
@@ -433,7 +433,7 @@ if [[ ! -x "${BRIDGE_BIN}" ]]; then
   fi
 fi
 
-# Check gzweb & Bevy Wasm pkg availability (warn clearly without aborting bridge-only runs)
+# Check web UI & Bevy Wasm pkg availability (warn clearly without aborting bridge-only runs)
 BRIDGE_CMD=(
   "${BRIDGE_BIN}"
   --bind "${BIND_ADDR}"
@@ -451,7 +451,7 @@ if [[ -d "${GZWEB_DIR}" ]]; then
     echo "[run_with_remote_web] Note: ${GZWEB_DIR}/demo/bevy_remote.html not found yet." >&2
   fi
 else
-  echo "[run_with_remote_web] Warning: gzweb dir not found at ${GZWEB_DIR} (pass --gzweb-dir to serve UI)." >&2
+  echo "[run_with_remote_web] Warning: web UI dir not found at ${GZWEB_DIR} (pass --web-dir to serve UI)." >&2
 fi
 if [[ -d "${PKG_DIR}" ]]; then
   BRIDGE_CMD+=(--pkg-dir "${PKG_DIR}")
