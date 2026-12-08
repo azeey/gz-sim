@@ -1,0 +1,68 @@
+[workspace]
+name = "gz-external-renderer"
+version = "0.1.0"
+description = "Pixi environment for building Gazebo (gz-rendering, gz-gui, gz-sim) and external_renderer with conda-forge Google Filament"
+channels = ["https://prefix.dev/conda-forge", "https://prefix.dev/robostack-rolling"]
+platforms = ["osx-arm64", "linux-64"]
+
+[activation]
+env = { GZ_BUILD_FROM_SOURCE = "1", GZ_IP = "127.0.0.1" }
+
+[dependencies]
+# Build & workspace tooling
+python = "3.14.*"
+cmake = "3.*"
+ninja = ">=1.13.2,<2"
+make = ">=4.4.1,<5"
+pkg-config = ">=0.29.2,<0.30"
+compilers = "1.9.*"
+colcon-common-extensions = "*"
+
+# Google Filament C++ SDK (native desktop Metal/Vulkan/OpenGL + glTF 2.0 + matc)
+filament = ">=1.80,<2"
+filament-gltfio = ">=1.80,<2"
+
+# Zenoh C/C++ transport (Wire Protocol v2)
+libzenohc = "1.8.*"
+libzenohcxx = "1.8.*"
+
+# Gazebo (gz-rendering / gz-gui / gz-sim) core dependencies
+assimp = "*"
+bullet = ">=3.25,<4"
+cli11 = "*"
+cppzmq = "*"
+curl = "*"
+dartsim = "6.16.*"
+eigen = "3.*"
+ffmpeg = "*"
+freeimage = "*"
+gdal = "3.*"
+gflags = "*"
+jsoncpp = "*"
+libgdal-netcdf = "*"
+libprotobuf = "6.33.*"
+libsqlite = "*"
+libwebsockets = "*"
+libzip = "*"
+ogre = "1.10.12.1.*"
+ogre-next = "2.3.*"
+openssl = "*"
+protobuf = "*"
+pybind11 = "*"
+qt6-main = "6.10.*"
+ruby = "*"
+spdlog = ">=1.17.0,<2"
+tinyxml2 = "*"
+yaml = "*"
+zeromq = "4.3.4.*"
+
+[target.linux-64.dependencies]
+libegl-devel = "*"
+libgl-devel = "*"
+vulkan-headers = "*"
+
+[tasks]
+configure = "cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo"
+build = { cmd = "cmake --build build", depends-on = ["configure"] }
+build-filament = { cmd = "cmake --build build --target gz_remote_filament_server gz_embedded_filament", depends-on = ["configure"] }
+build-ogre2 = { cmd = "cmake --build build --target gz_remote_ogre2_server test_remote_ogre2_server", depends-on = ["configure"] }

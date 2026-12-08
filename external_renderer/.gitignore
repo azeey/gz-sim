@@ -1,5 +1,7 @@
 build/
 .cache/
+.pixi/
+pixi.lock
 bevy_renderer/target/
 **/__pycache__/
 *.pyc
