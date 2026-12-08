@@ -23,7 +23,9 @@
 #include <algorithm>
 #include <cstddef>
 #include <iostream>
+#include <limits>
 #include <map>
+#include <mutex>
 #include <set>
 #include <stack>
 #include <string>
@@ -320,17 +322,20 @@ namespace gz::sim
       msgs::Boolean &_res);
 
     /// \brief Create a frame visual
-    /// \param[in] _id Unique visual id to be used internally by gz-rendering.
-    /// This is NOT a Gazebo Entity ID.
+    /// \param[in] _entity Entity for which the frame visual is being created
     /// \param[in] _parent Visual parent
     /// \return Visual (frame) object created
     public: rendering::VisualPtr CreateFrameVisual(
-      unsigned int _id,
+      Entity _entity,
       rendering::VisualPtr &_parent);
 
     /////////////////////////////////////////////////
     /// \brief Gazebo communication node.
     public: transport::Node node;
+
+    /// \brief Mutex protecting view*Target strings written by transport
+    /// service callbacks and read on the Qt render thread.
+    public: std::mutex viewTargetMutex;
 
     /// \brief Keep track of world ID, which is equivalent to the scene's
     /// root visual.
@@ -374,6 +379,10 @@ namespace gz::sim
     /// \brief A map of created transparent visuals and if they are currently
     /// visible
     public: std::map<gz::sim::Entity, bool> viewingTransparent;
+
+    /// \brief Original SDF transparency values tracked per visual entity so
+    /// remote/overlay_client toggling restores the true baseline transparency.
+    public: std::map<gz::sim::Entity, double> entityTransparency;
 
     /// \brief View transparent service
     public: std::string viewTransparentService;
@@ -599,6 +608,13 @@ void VisualizationCapabilitiesPrivate::OnRender()
         auto transparencyVisual = this->VisualByEntity(visEntity);
         if (transparencyVisual)
         {
+          auto transIt = this->entityTransparency.find(visEntity);
+          if (transIt != this->entityTransparency.end() &&
+              !transparencyVisual->HasUserData("original-transparency"))
+          {
+            transparencyVisual->SetUserData(
+                "original-transparency", transIt->second);
+          }
           this->sceneManager.UpdateTransparency(transparencyVisual,
               true /* transparent */);
           this->viewingTransparent[visEntity] = true;
@@ -611,29 +627,31 @@ void VisualizationCapabilitiesPrivate::OnRender()
   // create new inertia visuals
   for (const auto &link : this->newInertiaLinks)
   {
-    // create a new id for the inertia visual
+    if (this->viewingInertias[link])
+      continue;
+
+    // Allocate a unique non-zero synthetic Entity ID counting down from
+    // UINT64_MAX (matching RenderUtil / SceneManager::UniqueId).
     auto attempts = 100000u;
     for (auto i = 0u; i < attempts; ++i)
     {
-      Entity id = i;
-      if (!this->scene->HasNodeId(id) && !this->scene->HasLightId(id) &&
-          !this->scene->HasSensorId(id) && !this->scene->HasVisualId(id) &&
-          !this->viewingInertias[link])
+      Entity id = std::numeric_limits<uint64_t>::max() - i;
+      if (id == kNullEntity)
+        break;
+      if (this->visuals.find(id) == this->visuals.end() &&
+          this->VisualByEntity(id) == nullptr)
       {
-        auto existsVisual = this->VisualByEntity(id);
         auto parentInertiaVisual = this->VisualByEntity(link);
-
-        if (existsVisual == nullptr && parentInertiaVisual != nullptr)
+        if (parentInertiaVisual != nullptr)
         {
-          this->CreateInertiaVisual(id, this->entityInertials[link],
-            parentInertiaVisual);
+          auto vis = this->CreateInertiaVisual(id, this->entityInertials[link],
+              parentInertiaVisual);
+          if (vis)
+          {
+            this->viewingInertias[link] = true;
+            this->linkToInertiaVisuals[link] = id;
+          }
         }
-        else
-        {
-          continue;
-        }
-        this->viewingInertias[link] = true;
-        this->linkToInertiaVisuals[link] = id;
         break;
       }
     }
@@ -649,11 +667,8 @@ void VisualizationCapabilitiesPrivate::OnRender()
 
       for (const auto &jointEntity : jointEntities)
       {
-        if (!this->scene->HasNodeId(jointEntity) &&
-            !this->scene->HasLightId(jointEntity) &&
-            !this->scene->HasSensorId(jointEntity) &&
-            !this->scene->HasVisualId(jointEntity) &&
-            !this->viewingInertias[jointEntity])
+        if (this->visuals.find(jointEntity) == this->visuals.end() &&
+            !this->viewingJoints[jointEntity])
         {
           std::string childLinkName =
               this->entityJoints[jointEntity].ChildName();
@@ -669,12 +684,15 @@ void VisualizationCapabilitiesPrivate::OnRender()
 
           auto vis = this->CreateJointVisual(
               jointEntity, joint, childId, parentId);
-          this->viewingJoints[jointEntity] = true;
-
-          // Update joint parent visual pose
-          if (joint.Axis(1))
+          if (vis)
           {
-            this->updateJointParentPoses.push_back(jointEntity);
+            this->viewingJoints[jointEntity] = true;
+
+            // Update joint parent visual pose
+            if (joint.Axis(1))
+            {
+              this->updateJointParentPoses.push_back(jointEntity);
+            }
           }
         }
       }
@@ -685,29 +703,31 @@ void VisualizationCapabilitiesPrivate::OnRender()
   // create new center of mass visuals
   for (const auto &link : this->newCOMLinks)
   {
-    // create a new id for the center of mass visual
+    if (this->viewingCOM[link])
+      continue;
+
+    // Allocate a unique non-zero synthetic Entity ID counting down from
+    // UINT64_MAX (matching RenderUtil / SceneManager::UniqueId).
     auto attempts = 100000u;
     for (auto i = 0u; i < attempts; ++i)
     {
-      Entity id = i;
-      if (!this->scene->HasNodeId(id) && !this->scene->HasLightId(id) &&
-          !this->scene->HasSensorId(id) && !this->scene->HasVisualId(id) &&
-          !this->viewingCOM[link])
+      Entity id = std::numeric_limits<uint64_t>::max() - i;
+      if (id == kNullEntity)
+        break;
+      if (this->visuals.find(id) == this->visuals.end() &&
+          this->VisualByEntity(id) == nullptr)
       {
-        auto existsVisual = this->VisualByEntity(id);
         auto parentInertiaVisual = this->VisualByEntity(link);
-
-        if (existsVisual == nullptr && parentInertiaVisual != nullptr)
+        if (parentInertiaVisual != nullptr)
         {
-          this->CreateCOMVisual(id, this->entityInertials[link],
-            parentInertiaVisual);
+          auto vis = this->CreateCOMVisual(id, this->entityInertials[link],
+              parentInertiaVisual);
+          if (vis)
+          {
+            this->viewingCOM[link] = true;
+            this->linkToCOMVisuals[link] = id;
+          }
         }
-        else
-        {
-          continue;
-        }
-        this->viewingCOM[link] = true;
-        this->linkToCOMVisuals[link] = id;
         break;
       }
     }
@@ -722,11 +742,8 @@ void VisualizationCapabilitiesPrivate::OnRender()
 
     for (const auto &colEntity : colEntities)
     {
-      if (!this->scene->HasNodeId(colEntity) &&
-          !this->scene->HasLightId(colEntity) &&
-          !this->scene->HasSensorId(colEntity) &&
-          !this->scene->HasVisualId(colEntity) &&
-          !this->viewingCollisions[link])
+      if (this->visuals.find(colEntity) == this->visuals.end() &&
+          !this->viewingCollisions[colEntity])
       {
         auto parentCollisionVisual = this->VisualByEntity(link);
         if (parentCollisionVisual != nullptr)
@@ -740,24 +757,10 @@ void VisualizationCapabilitiesPrivate::OnRender()
           {
             continue;
           }
+          vis->SetVisibilityFlags(GZ_VISIBILITY_GUI);
           vis->SetUserData("gui-only", static_cast<bool>(true));
 
           this->viewingCollisions[colEntity] = true;
-
-          // add geometry material to originalEmissive map
-          for (auto g = 0u; g < vis->GeometryCount(); ++g)
-          {
-            auto geom = vis->GeometryByIndex(g);
-
-            // Geometry material
-            auto geomMat = geom->Material();
-            if (nullptr == geomMat)
-              continue;
-          }
-        }
-        else
-        {
-          continue;
         }
       }
     }
@@ -778,31 +781,47 @@ void VisualizationCapabilitiesPrivate::OnRender()
       continue;
     }
 
-    // create a new id for the visual
-    auto attempts = 100000u;
-    for (Entity id = 0u; id < attempts; ++id)
+    auto frameVis = this->CreateFrameVisual(entity, parentVisual);
+    if (frameVis)
     {
-      if (this->scene->HasNodeId(id) || this->scene->HasLightId(id) ||
-          this->scene->HasSensorId(id) || this->scene->HasVisualId(id))
-      {
-        continue;
-      }
-
-      this->CreateFrameVisual(id, parentVisual);
       this->viewingFrames[entity] = true;
-      this->entityToFrameVisuals[entity] = id;
-      break;
+      this->entityToFrameVisuals[entity] = frameVis->Id();
     }
   }
   this->newFrameEntities.clear();
 
+  std::string targetCOM;
+  std::string targetInertia;
+  std::string targetTransparent;
+  std::string targetCollisions;
+  std::string targetJoints;
+  std::string targetWireframes;
+  std::string targetFrames;
+  {
+    std::lock_guard<std::mutex> lock(this->viewTargetMutex);
+    targetCOM = std::move(this->viewCOMTarget);
+    this->viewCOMTarget.clear();
+    targetInertia = std::move(this->viewInertiaTarget);
+    this->viewInertiaTarget.clear();
+    targetTransparent = std::move(this->viewTransparentTarget);
+    this->viewTransparentTarget.clear();
+    targetCollisions = std::move(this->viewCollisionsTarget);
+    this->viewCollisionsTarget.clear();
+    targetJoints = std::move(this->viewJointsTarget);
+    this->viewJointsTarget.clear();
+    targetWireframes = std::move(this->viewWireframesTarget);
+    this->viewWireframesTarget.clear();
+    targetFrames = std::move(this->viewFramesTarget);
+    this->viewFramesTarget.clear();
+  }
+
   // View center of mass
   {
     GZ_PROFILE("VisualizationCapabilitiesPrivate::OnRender ViewCOM");
-    if (!this->viewCOMTarget.empty())
+    if (!targetCOM.empty())
     {
       rendering::NodePtr targetNode =
-          scene->NodeByName(this->viewCOMTarget);
+          scene->NodeByName(targetCOM);
       auto targetVis = std::dynamic_pointer_cast<rendering::Visual>(targetNode);
 
       if (targetVis && targetVis->HasUserData("gazebo-entity"))
@@ -814,21 +833,19 @@ void VisualizationCapabilitiesPrivate::OnRender()
       else
       {
         gzerr << "Unable to find node name ["
-               << this->viewCOMTarget
+               << targetCOM
                << "] to view center of mass" << std::endl;
       }
-
-      this->viewCOMTarget.clear();
     }
   }
 
   // View inertia
   {
     GZ_PROFILE("VisualizationCapabilitiesPrivate::OnRender ViewInertia");
-    if (!this->viewInertiaTarget.empty())
+    if (!targetInertia.empty())
     {
       rendering::NodePtr targetNode =
-          scene->NodeByName(this->viewInertiaTarget);
+          scene->NodeByName(targetInertia);
       auto targetVis = std::dynamic_pointer_cast<rendering::Visual>(targetNode);
 
       if (targetVis && targetVis->HasUserData("gazebo-entity"))
@@ -840,21 +857,19 @@ void VisualizationCapabilitiesPrivate::OnRender()
       else
       {
         gzerr << "Unable to find node name ["
-               << this->viewInertiaTarget
+               << targetInertia
                << "] to view inertia" << std::endl;
       }
-
-      this->viewInertiaTarget.clear();
     }
   }
 
   // view Transparent
   {
     GZ_PROFILE("VisualizationCapabilitiesPrivate::OnRender ViewTransparent");
-    if (!this->viewTransparentTarget.empty())
+    if (!targetTransparent.empty())
     {
       rendering::NodePtr targetNode =
-          this->scene->VisualByName(this->viewTransparentTarget);
+          this->scene->VisualByName(targetTransparent);
       auto targetVis = std::dynamic_pointer_cast<rendering::Visual>(targetNode);
 
       if (targetVis && targetVis->HasUserData("gazebo-entity"))
@@ -866,21 +881,19 @@ void VisualizationCapabilitiesPrivate::OnRender()
       else
       {
         gzerr << "Unable to find node name ["
-               << this->viewTransparentTarget
+               << targetTransparent
                << "] to view as transparent" << std::endl;
       }
-
-      this->viewTransparentTarget.clear();
     }
   }
 
   // View collisions
   {
     GZ_PROFILE("VisualizationCapabilitiesPrivate::OnRender ViewCollisions");
-    if (!this->viewCollisionsTarget.empty())
+    if (!targetCollisions.empty())
     {
       rendering::NodePtr targetNode =
-          scene->NodeByName(this->viewCollisionsTarget);
+          scene->NodeByName(targetCollisions);
       auto targetVis = std::dynamic_pointer_cast<rendering::Visual>(targetNode);
 
       if (targetVis && targetVis->HasUserData("gazebo-entity"))
@@ -892,21 +905,19 @@ void VisualizationCapabilitiesPrivate::OnRender()
       else
       {
         gzerr << "Unable to find node name ["
-               << this->viewCollisionsTarget
+               << targetCollisions
                << "] to view collisions" << std::endl;
       }
-
-      this->viewCollisionsTarget.clear();
     }
   }
 
   // View joints
   {
     GZ_PROFILE("VisualizationCapabilitiesPrivate::OnRender ViewJoints");
-    if (!this->viewJointsTarget.empty())
+    if (!targetJoints.empty())
     {
       rendering::NodePtr targetNode =
-          scene->NodeByName(this->viewJointsTarget);
+          scene->NodeByName(targetJoints);
       auto targetVis = std::dynamic_pointer_cast<rendering::Visual>(targetNode);
 
       if (targetVis && targetVis->HasUserData("gazebo-entity"))
@@ -918,21 +929,19 @@ void VisualizationCapabilitiesPrivate::OnRender()
       else
       {
         gzerr << "Unable to find node name ["
-               << this->viewJointsTarget
+               << targetJoints
                << "] to view joints" << std::endl;
       }
-
-      this->viewJointsTarget.clear();
     }
   }
 
   // View wireframes
   {
     GZ_PROFILE("VisualizationCapabilitiesPrivate::OnRender ViewWireframes");
-    if (!this->viewWireframesTarget.empty())
+    if (!targetWireframes.empty())
     {
       rendering::NodePtr targetNode =
-          scene->NodeByName(this->viewWireframesTarget);
+          scene->NodeByName(targetWireframes);
       auto targetVis = std::dynamic_pointer_cast<rendering::Visual>(targetNode);
 
       if (targetVis && targetVis->HasUserData("gazebo-entity"))
@@ -944,20 +953,18 @@ void VisualizationCapabilitiesPrivate::OnRender()
       else
       {
         gzerr << "Unable to find node name ["
-               << this->viewWireframesTarget
+               << targetWireframes
                << "] to view wireframes" << std::endl;
       }
-
-      this->viewWireframesTarget.clear();
     }
   }
 
   // View frames
   {
     GZ_PROFILE("VisualizationCapabilitiesPrivate::OnRender ViewFrames");
-    if (!this->viewFramesTarget.empty())
+    if (!targetFrames.empty())
     {
-      auto targetNode = this->scene->NodeByName(this->viewFramesTarget);
+      auto targetNode = this->scene->NodeByName(targetFrames);
       auto targetVis = std::dynamic_pointer_cast<rendering::Visual>(targetNode);
 
       if (targetVis && targetVis->HasUserData("gazebo-entity"))
@@ -969,11 +976,9 @@ void VisualizationCapabilitiesPrivate::OnRender()
       else
       {
         gzerr << "Unable to find node name ["
-               << this->viewFramesTarget
+               << targetFrames
                << "] to view frame" << std::endl;
       }
-
-      this->viewFramesTarget.clear();
     }
   }
 }
@@ -1009,6 +1014,12 @@ rendering::VisualPtr VisualizationCapabilitiesPrivate::CreateJointVisual(
 
   rendering::JointVisualPtr jointVisual =
     this->scene->CreateJointVisual(name);
+  rendering::VisualPtr jointVis =
+    std::dynamic_pointer_cast<rendering::Visual>(jointVisual);
+  jointVis->SetVisibilityFlags(GZ_VISIBILITY_GUI);
+  jointVis->SetUserData("gazebo-entity", _id);
+  jointVis->SetUserData("pause-update", static_cast<int>(0));
+  jointVis->SetUserData("gui-only", static_cast<bool>(true));
 
   switch (_joint.Type())
   {
@@ -1059,10 +1070,10 @@ rendering::VisualPtr VisualizationCapabilitiesPrivate::CreateJointVisual(
 
     jointVisual->SetAxis(axis2, axis2UseParentFrame);
 
-    auto it = this->visuals.find(_parentId);
-    if (it != this->visuals.end())
+    auto parentLinkVis = this->VisualByEntity(_parentId);
+    if (parentLinkVis)
     {
-      auto parentName = it->second->Name();
+      auto parentName = parentLinkVis->Name();
       jointVisual->SetParentAxis(
           axis1, parentName, axis1UseParentFrame);
     }
@@ -1080,18 +1091,13 @@ rendering::VisualPtr VisualizationCapabilitiesPrivate::CreateJointVisual(
   else
   {
     // For fixed joint type, scale joint visual to the joint child link
-    double childSize =
-        std::max(0.1, parent->BoundingBox().Size().Length());
+    double childSize = parent ?
+        std::max(0.1, parent->BoundingBox().Size().Length()) : 0.1;
     auto scale = gz::math::Vector3d(childSize * 0.2,
         childSize * 0.2, childSize * 0.2);
     jointVisual->SetLocalScale(scale);
   }
 
-  rendering::VisualPtr jointVis =
-    std::dynamic_pointer_cast<rendering::Visual>(jointVisual);
-  jointVis->SetUserData("gazebo-entity", _id);
-  jointVis->SetUserData("pause-update", static_cast<int>(0));
-  jointVis->SetUserData("gui-only", static_cast<bool>(true));
   jointVis->SetLocalPose(_joint.RawPose());
   this->visuals[_id] = jointVis;
   return jointVis;
@@ -1105,6 +1111,8 @@ void VisualizationCapabilitiesPrivate::UpdateJointParentPose(Entity _jointId)
 
   rendering::JointVisualPtr jointVisual =
       std::dynamic_pointer_cast<rendering::JointVisual>(visual);
+  if (!jointVisual)
+    return;
 
   auto childPose = jointVisual->WorldPose();
 
@@ -1130,19 +1138,20 @@ rendering::VisualPtr VisualizationCapabilitiesPrivate::CreateInertiaVisual(
 
   rendering::InertiaVisualPtr inertiaVisual =
     this->scene->CreateInertiaVisual(name);
-  inertiaVisual->SetInertial(_inertia);
 
   rendering::VisualPtr inertiaVis =
     std::dynamic_pointer_cast<rendering::Visual>(inertiaVisual);
+  inertiaVis->SetVisibilityFlags(GZ_VISIBILITY_GUI);
   inertiaVis->SetUserData("gazebo-entity", _id);
   inertiaVis->SetUserData("pause-update", static_cast<int>(0));
   inertiaVis->SetUserData("gui-only", static_cast<bool>(true));
-  this->visuals[_id] = inertiaVis;
   if (_parent)
   {
     inertiaVis->RemoveParent();
     _parent->AddChild(inertiaVis);
   }
+  inertiaVisual->SetInertial(_inertia);
+  this->visuals[_id] = inertiaVis;
   return inertiaVis;
 }
 
@@ -1160,9 +1169,13 @@ rendering::VisualPtr VisualizationCapabilitiesPrivate::CreateCollision(
   visual.SetGeom(*_collision.Geom());
   visual.SetMaterial(material);
   visual.SetCastShadows(false);
+  visual.SetTransparency(0.3f);
+  visual.SetVisibilityFlags(GZ_VISIBILITY_GUI);
 
   visual.SetRawPose(_collision.RawPose());
-  visual.SetName(_collision.Name());
+  const std::string colBaseName = _collision.Name().empty() ?
+      std::to_string(_id) : _collision.Name();
+  visual.SetName(colBaseName + "__gz_collision_" + std::to_string(_id));
 
   auto collisionVis = this->CreateCollisionVisual(_id, visual, _parent);
   return collisionVis;
@@ -1531,6 +1544,7 @@ rendering::VisualPtr VisualizationCapabilitiesPrivate::CreateCollisionVisual(
   rendering::VisualPtr visualVis = this->scene->CreateVisual(name);
   visualVis->SetUserData("gazebo-entity", _id);
   visualVis->SetUserData("pause-update", static_cast<int>(0));
+  visualVis->SetUserData("gui-only", static_cast<bool>(true));
   visualVis->SetLocalPose(_visual.RawPose());
 
   math::Vector3d scale = math::Vector3d::One;
@@ -1549,6 +1563,8 @@ rendering::VisualPtr VisualizationCapabilitiesPrivate::CreateCollisionVisual(
           this->scene->CreateVisual(name + "_geom");
       geomVis->AddGeometry(geom);
       geomVis->SetLocalPose(localPose);
+      geomVis->SetVisibilityFlags(_visual.VisibilityFlags());
+      geomVis->SetUserData("gui-only", static_cast<bool>(true));
       visualVis->AddChild(geomVis);
     }
     else
@@ -1649,36 +1665,46 @@ rendering::VisualPtr VisualizationCapabilitiesPrivate::CreateCOMVisual(
 
   rendering::COMVisualPtr comVisual =
     this->scene->CreateCOMVisual(name);
-  comVisual->SetInertial(_inertia);
 
   rendering::VisualPtr comVis =
     std::dynamic_pointer_cast<rendering::Visual>(comVisual);
+  comVis->SetVisibilityFlags(GZ_VISIBILITY_GUI);
   comVis->SetUserData("gazebo-entity", _id);
   comVis->SetUserData("pause-update", static_cast<int>(0));
   comVis->SetUserData("gui-only", static_cast<bool>(true));
-  this->visuals[_id] = comVis;
 
   if (_parent)
   {
     comVis->RemoveParent();
     _parent->AddChild(comVis);
   }
+  comVisual->SetInertial(_inertia);
+  this->visuals[_id] = comVis;
 
   return comVis;
 }
 
 /////////////////////////////////////////////////
 rendering::VisualPtr VisualizationCapabilitiesPrivate::CreateFrameVisual(
-  unsigned int _id, rendering::VisualPtr &_parent)
+  Entity _entity, rendering::VisualPtr &_parent)
 {
-  std::string name = "Frame_" + std::to_string(_id);
+  std::string name = "Frame_" + std::to_string(_entity);
   if (_parent)
     name = _parent->Name() + "::" + name;
 
-  auto frameVisual = this->scene->CreateAxisVisual(_id, name);
+  if (this->scene->HasVisualName(name))
+  {
+    name += "_" + common::Uuid().String();
+  }
+
+  auto frameVisual = this->scene->CreateAxisVisual(name);
+  if (!frameVisual)
+    return nullptr;
 
   auto frameVis = std::dynamic_pointer_cast<rendering::Visual>(frameVisual);
+  frameVis->SetVisibilityFlags(GZ_VISIBILITY_GUI);
   frameVis->SetUserData("pause-update", static_cast<int>(0));
+  frameVis->SetUserData("gui-only", static_cast<bool>(true));
 
   // Scale w.r.t. parent
   double parentSize = std::max(0.1, _parent->BoundingBox().Size().Length());
@@ -1698,6 +1724,8 @@ rendering::VisualPtr VisualizationCapabilitiesPrivate::CreateFrameVisual(
     textGeom->SetTextAlignment(rendering::TextHorizontalAlign::CENTER,
                                rendering::TextVerticalAlign::BOTTOM);
     auto textVis = this->scene->CreateVisual();
+    textVis->SetVisibilityFlags(GZ_VISIBILITY_GUI);
+    textVis->SetUserData("gui-only", static_cast<bool>(true));
     textVis->AddGeometry(textGeom);
     textVis->SetLocalPosition(0, 0, scale * 0.5);
     textVis->SetLocalScale(scale * 0.5);
@@ -1740,7 +1768,10 @@ rendering::VisualPtr VisualizationCapabilitiesPrivate::VisualByEntity(
 bool VisualizationCapabilitiesPrivate::OnViewTransparent(
   const msgs::StringMsg &_msg, msgs::Boolean &_res)
 {
-  this->viewTransparentTarget = _msg.data();
+  {
+    std::lock_guard<std::mutex> lock(this->viewTargetMutex);
+    this->viewTransparentTarget = _msg.data();
+  }
 
   _res.set_data(true);
   return true;
@@ -1750,7 +1781,10 @@ bool VisualizationCapabilitiesPrivate::OnViewTransparent(
 bool VisualizationCapabilitiesPrivate::OnViewWireframes(
   const msgs::StringMsg &_msg, msgs::Boolean &_res)
 {
-  this->viewWireframesTarget = _msg.data();
+  {
+    std::lock_guard<std::mutex> lock(this->viewTargetMutex);
+    this->viewWireframesTarget = _msg.data();
+  }
 
   _res.set_data(true);
   return true;
@@ -1760,7 +1794,10 @@ bool VisualizationCapabilitiesPrivate::OnViewWireframes(
 bool VisualizationCapabilitiesPrivate::OnViewCOM(
   const msgs::StringMsg &_msg, msgs::Boolean &_res)
 {
-  this->viewCOMTarget = _msg.data();
+  {
+    std::lock_guard<std::mutex> lock(this->viewTargetMutex);
+    this->viewCOMTarget = _msg.data();
+  }
 
   _res.set_data(true);
   return true;
@@ -1770,7 +1807,10 @@ bool VisualizationCapabilitiesPrivate::OnViewCOM(
 bool VisualizationCapabilitiesPrivate::OnViewJoints(
   const msgs::StringMsg &_msg, msgs::Boolean &_res)
 {
-  this->viewJointsTarget = _msg.data();
+  {
+    std::lock_guard<std::mutex> lock(this->viewTargetMutex);
+    this->viewJointsTarget = _msg.data();
+  }
 
   _res.set_data(true);
   return true;
@@ -1780,7 +1820,10 @@ bool VisualizationCapabilitiesPrivate::OnViewJoints(
 bool VisualizationCapabilitiesPrivate::OnViewInertia(
   const msgs::StringMsg &_msg, msgs::Boolean &_res)
 {
-  this->viewInertiaTarget = _msg.data();
+  {
+    std::lock_guard<std::mutex> lock(this->viewTargetMutex);
+    this->viewInertiaTarget = _msg.data();
+  }
 
   _res.set_data(true);
   return true;
@@ -1790,7 +1833,10 @@ bool VisualizationCapabilitiesPrivate::OnViewInertia(
 bool VisualizationCapabilitiesPrivate::OnViewCollisions(
   const msgs::StringMsg &_msg, msgs::Boolean &_res)
 {
-  this->viewCollisionsTarget = _msg.data();
+  {
+    std::lock_guard<std::mutex> lock(this->viewTargetMutex);
+    this->viewCollisionsTarget = _msg.data();
+  }
 
   _res.set_data(true);
   return true;
@@ -1800,7 +1846,10 @@ bool VisualizationCapabilitiesPrivate::OnViewCollisions(
 bool VisualizationCapabilitiesPrivate::OnViewFrames(
     const msgs::StringMsg &_msg, msgs::Boolean &_res)
 {
-  this->viewFramesTarget = _msg.data();
+  {
+    std::lock_guard<std::mutex> lock(this->viewTargetMutex);
+    this->viewFramesTarget = _msg.data();
+  }
 
   _res.set_data(true);
   return true;
@@ -2188,6 +2237,13 @@ void VisualizationCapabilitiesPrivate::ViewTransparent(const Entity &_entity)
     auto transparentVisual = this->VisualByEntity(visEntity);
     if (transparentVisual)
     {
+      auto transIt = this->entityTransparency.find(visEntity);
+      if (transIt != this->entityTransparency.end() &&
+          !transparentVisual->HasUserData("original-transparency"))
+      {
+        transparentVisual->SetUserData(
+            "original-transparency", transIt->second);
+      }
       this->viewingTransparent[visEntity] = showTransparent;
 
       this->sceneManager.UpdateTransparency(transparentVisual,
@@ -2585,24 +2641,17 @@ void VisualizationCapabilities::Update(const UpdateInfo &,
         });
 
     // visuals
-    _ecm.Each<components::Visual, components::Name, components::Pose,
-              components::Geometry,
-              components::CastShadows,
-              components::Transparency,
-              components::VisibilityFlags,
-              components::ParentEntity>(
+    _ecm.Each<components::Visual, components::ParentEntity>(
         [&](const Entity &_entity,
             const components::Visual *,
-            const components::Name *,
-            const components::Pose *,
-            const components::Geometry *,
-            const components::CastShadows *,
-            const components::Transparency *,
-            const components::VisibilityFlags *,
             const components::ParentEntity *_parent)->bool
         {
           this->dataPtr->linkToVisualEntities[_parent->Data()]
             .push_back(_entity);
+          if (auto transComp = _ecm.Component<components::Transparency>(_entity))
+          {
+            this->dataPtr->entityTransparency[_entity] = transComp->Data();
+          }
           return true;
         });
 
@@ -2685,24 +2734,17 @@ void VisualizationCapabilities::Update(const UpdateInfo &,
       });
 
     // visuals
-    _ecm.EachNew<components::Visual, components::Name, components::Pose,
-              components::Geometry,
-              components::CastShadows,
-              components::Transparency,
-              components::VisibilityFlags,
-              components::ParentEntity>(
+    _ecm.EachNew<components::Visual, components::ParentEntity>(
         [&](const Entity &_entity,
             const components::Visual *,
-            const components::Name *,
-            const components::Pose *,
-            const components::Geometry *,
-            const components::CastShadows *,
-            const components::Transparency *,
-            const components::VisibilityFlags *,
             const components::ParentEntity *_parent)->bool
         {
           this->dataPtr->linkToVisualEntities[_parent->Data()]
             .push_back(_entity);
+          if (auto transComp = _ecm.Component<components::Transparency>(_entity))
+          {
+            this->dataPtr->entityTransparency[_entity] = transComp->Data();
+          }
           return true;
         });
 
@@ -2807,6 +2849,30 @@ void VisualizationCapabilities::Update(const UpdateInfo &,
     [&](const Entity &_entity, const components::Link *)->bool
     {
       this->dataPtr->linkToVisualEntities.erase(_entity);
+      this->dataPtr->linkToCollisionEntities.erase(_entity);
+      this->dataPtr->viewingInertias.erase(_entity);
+      this->dataPtr->linkToInertiaVisuals.erase(_entity);
+      this->dataPtr->viewingCOM.erase(_entity);
+      this->dataPtr->linkToCOMVisuals.erase(_entity);
+      this->dataPtr->entityInertials.erase(_entity);
+      return true;
+    });
+
+  _ecm.EachRemoved<components::Visual>(
+    [&](const Entity &_entity, const components::Visual *)->bool
+    {
+      this->dataPtr->entityTransparency.erase(_entity);
+      this->dataPtr->viewingTransparent.erase(_entity);
+      this->dataPtr->viewingWireframes.erase(_entity);
+      return true;
+    });
+
+  _ecm.EachRemoved<components::Collision>(
+    [&](const Entity &_entity, const components::Collision *)->bool
+    {
+      this->dataPtr->entityCollisions.erase(_entity);
+      this->dataPtr->viewingCollisions.erase(_entity);
+      this->dataPtr->visuals.erase(_entity);
       return true;
     });
 
@@ -2816,6 +2882,8 @@ void VisualizationCapabilities::Update(const UpdateInfo &,
         const components::Pose *) -> bool
     {
       this->dataPtr->entitiesWithPose.erase(_entity);
+      this->dataPtr->viewingFrames.erase(_entity);
+      this->dataPtr->entityToFrameVisuals.erase(_entity);
       return true;
     });
 

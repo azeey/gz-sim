@@ -38,6 +38,7 @@
 #include <gz/rendering/Scene.hh>
 #include <gz/rendering/Visual.hh>
 #include <gz/rendering/WireBox.hh>
+#include <gz/rendering/remote/RemoteViewportInterface.hh>
 #include <gz/transport/Node.hh>
 
 #include "gz/sim/EntityComponentManager.hh"
@@ -270,15 +271,157 @@ void AlignTool::UpdateTransparency(const rendering::NodePtr &_node,
   if (!_node)
     return;
 
+  auto isGuiOnlyNode = [](const rendering::NodePtr &_n) -> bool
+  {
+    return _n && _n->HasUserData("gui-only") &&
+        std::holds_alternative<bool>(_n->UserData("gui-only")) &&
+        std::get<bool>(_n->UserData("gui-only"));
+  };
+
   for (auto n = 0u; n < _node->ChildCount(); ++n)
   {
     auto child = _node->ChildByIndex(n);
+    if (isGuiOnlyNode(child))
+      continue;
     this->UpdateTransparency(child, _makeTransparent);
   }
 
   auto vis = std::dynamic_pointer_cast<rendering::Visual>(_node);
   if (nullptr == vis)
     return;
+
+  auto remoteScene =
+      std::dynamic_pointer_cast<rendering::remote::RemoteSceneInterface>(
+          this->dataPtr->scene);
+  if (remoteScene)
+  {
+    if (isGuiOnlyNode(vis))
+      return;
+
+    auto readOriginalTransparency = [&]() -> double
+    {
+      if (vis->HasUserData("original-transparency"))
+      {
+        const auto &ud = vis->UserData("original-transparency");
+        if (std::holds_alternative<double>(ud))
+          return std::get<double>(ud);
+        if (std::holds_alternative<float>(ud))
+          return static_cast<double>(std::get<float>(ud));
+      }
+      if (auto mat = vis->Material())
+        return mat->Transparency();
+      for (auto g = 0u; g < vis->GeometryCount(); ++g)
+      {
+        auto geom = vis->GeometryByIndex(g);
+        if (!geom || std::dynamic_pointer_cast<rendering::WireBox>(geom))
+          continue;
+        if (auto geomMat = geom->Material())
+          return geomMat->Transparency();
+      }
+      return 0.0;
+    };
+
+    const bool hasEntityId = vis->HasUserData("gazebo-entity") &&
+        std::holds_alternative<uint64_t>(vis->UserData("gazebo-entity"));
+    const bool isMirroredVisual =
+        remoteScene->IsOverlayClient() && vis->GeometryCount() == 0u &&
+        hasEntityId;
+
+    if (isMirroredVisual)
+    {
+      bool hasEntityVisualChild = false;
+      for (auto n = 0u; n < vis->ChildCount(); ++n)
+      {
+        auto childVis =
+            std::dynamic_pointer_cast<rendering::Visual>(vis->ChildByIndex(n));
+        if (childVis && !isGuiOnlyNode(childVis) &&
+            childVis->HasUserData("gazebo-entity"))
+        {
+          hasEntityVisualChild = true;
+          break;
+        }
+      }
+      if (hasEntityVisualChild)
+        return;
+
+      const uint64_t entityId =
+          std::get<uint64_t>(vis->UserData("gazebo-entity"));
+      auto origIt = this->dataPtr->originalTransparency.find(vis->Name());
+      if (_makeTransparent)
+      {
+        if (origIt == this->dataPtr->originalTransparency.end())
+        {
+          const double origTrans = readOriginalTransparency();
+          this->dataPtr->originalTransparency[vis->Name()] = origTrans;
+          const double targetTrans = 1.0 - ((1.0 - origTrans) * 0.5);
+          remoteScene->SetRemoteVisualFlags(
+              entityId,
+              /*_byEntityId=*/true,
+              /*_setVisibilityMask=*/false, 0u,
+              /*_setDepthCheck=*/false, true,
+              /*_setWireframe=*/false, false,
+              /*_setTransparency=*/true, static_cast<float>(targetTrans));
+        }
+      }
+      else if (origIt != this->dataPtr->originalTransparency.end())
+      {
+        const double origTrans = origIt->second;
+        this->dataPtr->originalTransparency.erase(origIt);
+        remoteScene->SetRemoteVisualFlags(
+            entityId,
+            /*_byEntityId=*/true,
+            /*_setVisibilityMask=*/false, 0u,
+            /*_setDepthCheck=*/false, true,
+            /*_setWireframe=*/false, false,
+            /*_setTransparency=*/true, static_cast<float>(origTrans));
+      }
+      return;
+    }
+
+    bool hasRenderableGeometry = (vis->Material() != nullptr);
+    for (auto g = 0u; g < vis->GeometryCount(); ++g)
+    {
+      auto geom = vis->GeometryByIndex(g);
+      if (geom && !std::dynamic_pointer_cast<rendering::WireBox>(geom))
+      {
+        hasRenderableGeometry = true;
+        break;
+      }
+    }
+    if (!hasRenderableGeometry)
+      return;
+
+    auto origIt = this->dataPtr->originalTransparency.find(vis->Name());
+    if (_makeTransparent)
+    {
+      if (origIt == this->dataPtr->originalTransparency.end())
+      {
+        const double origTrans = readOriginalTransparency();
+        this->dataPtr->originalTransparency[vis->Name()] = origTrans;
+        const double targetTrans = 1.0 - ((1.0 - origTrans) * 0.5);
+        remoteScene->SetRemoteVisualFlags(
+            static_cast<uint64_t>(vis->Id()),
+            /*_byEntityId=*/false,
+            /*_setVisibilityMask=*/false, 0u,
+            /*_setDepthCheck=*/false, true,
+            /*_setWireframe=*/false, false,
+            /*_setTransparency=*/true, static_cast<float>(targetTrans));
+      }
+    }
+    else if (origIt != this->dataPtr->originalTransparency.end())
+    {
+      const double origTrans = origIt->second;
+      this->dataPtr->originalTransparency.erase(origIt);
+      remoteScene->SetRemoteVisualFlags(
+          static_cast<uint64_t>(vis->Id()),
+          /*_byEntityId=*/false,
+          /*_setVisibilityMask=*/false, 0u,
+          /*_setDepthCheck=*/false, true,
+          /*_setWireframe=*/false, false,
+          /*_setTransparency=*/true, static_cast<float>(origTrans));
+    }
+    return;
+  }
 
   // Visual material
   auto visMat = vis->Material();

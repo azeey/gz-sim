@@ -397,6 +397,12 @@ bool SpawnPrivate::GeneratePreview(const sdf::Root &_sdf)
     }
     this->spawnPreview = this->sceneManager.CreateModel(
           modelId, model, this->sceneManager.WorldId());
+    if (auto previewVis =
+            std::dynamic_pointer_cast<rendering::Visual>(this->spawnPreview))
+    {
+      previewVis->SetVisibilityFlags(GZ_VISIBILITY_GUI);
+      previewVis->SetUserData("gui-only", static_cast<bool>(true));
+    }
 
     this->previewIds.push_back(modelId);
     for (auto j = 0u; j < model.LinkCount(); j++)
@@ -409,19 +415,31 @@ bool SpawnPrivate::GeneratePreview(const sdf::Root &_sdf)
         this->TerminateSpawnPreview();
         return false;
       }
-      this->sceneManager.CreateLink(linkId, link, modelId);
+      auto linkVis = this->sceneManager.CreateLink(linkId, link, modelId);
+      if (linkVis)
+      {
+        linkVis->SetVisibilityFlags(GZ_VISIBILITY_GUI);
+        linkVis->SetUserData("gui-only", static_cast<bool>(true));
+      }
       this->previewIds.push_back(linkId);
       for (auto k = 0u; k < link.VisualCount(); k++)
       {
         sdf::Visual visual = *(link.VisualByIndex(k));
         visual.SetName(common::Uuid().String());
+        visual.SetVisibilityFlags(GZ_VISIBILITY_GUI);
+        visual.SetCastShadows(false);
         Entity visualId = this->sceneManager.UniqueId();
         if (!visualId)
         {
           this->TerminateSpawnPreview();
           return false;
         }
-        this->sceneManager.CreateVisual(visualId, visual, linkId);
+        auto vis = this->sceneManager.CreateVisual(visualId, visual, linkId);
+        if (vis)
+        {
+          vis->SetVisibilityFlags(GZ_VISIBILITY_GUI);
+          vis->SetUserData("gui-only", static_cast<bool>(true));
+        }
         this->previewIds.push_back(visualId);
       }
     }
@@ -432,6 +450,7 @@ bool SpawnPrivate::GeneratePreview(const sdf::Root &_sdf)
     sdf::Light light = *(_sdf.Light());
     this->spawnPreviewPose = light.RawPose();
     light.SetName(common::Uuid().String());
+    light.SetCastShadows(false);
     Entity lightVisualId = this->sceneManager.UniqueId();
     if (!lightVisualId)
     {
@@ -478,6 +497,12 @@ bool SpawnPrivate::GeneratePreview(const std::string &_name)
 
   this->spawnPreview = visualChildrenPair.first;
   this->spawnPreviewPose = this->spawnPreview->WorldPose();
+  if (auto previewVis =
+          std::dynamic_pointer_cast<rendering::Visual>(this->spawnPreview))
+  {
+    previewVis->SetVisibilityFlags(GZ_VISIBILITY_GUI);
+    previewVis->SetUserData("gui-only", static_cast<bool>(true));
+  }
 
   // save the copied child IDs before saving the copied parent visual ID in
   // order to ensure that the child visuals get deleted before the parent visual
@@ -487,7 +512,14 @@ bool SpawnPrivate::GeneratePreview(const std::string &_name)
   const auto &visualChildIds = visualChildrenPair.second;
   for (auto reverse_it = visualChildIds.rbegin();
       reverse_it != visualChildIds.rend(); ++reverse_it)
+  {
+    if (auto childVis = this->sceneManager.VisualById(*reverse_it))
+    {
+      childVis->SetVisibilityFlags(GZ_VISIBILITY_GUI);
+      childVis->SetUserData("gui-only", static_cast<bool>(true));
+    }
     this->previewIds.push_back(*reverse_it);
+  }
   this->previewIds.push_back(visualId);
 
   return true;

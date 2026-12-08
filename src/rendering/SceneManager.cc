@@ -60,6 +60,7 @@
 #include "gz/rendering/Capsule.hh"
 #include <gz/rendering/COMVisual.hh>
 #include <gz/rendering/Geometry.hh>
+#include <gz/rendering/GraphicsAPI.hh>
 #include <gz/rendering/Heightmap.hh>
 #include <gz/rendering/HeightmapDescriptor.hh>
 #include <gz/rendering/InertiaVisual.hh>
@@ -69,9 +70,11 @@
 #include <gz/rendering/Material.hh>
 #include <gz/rendering/ParticleEmitter.hh>
 #include <gz/rendering/Projector.hh>
+#include <gz/rendering/RenderEngine.hh>
 #include <gz/rendering/Scene.hh>
 #include <gz/rendering/Visual.hh>
 #include <gz/rendering/WireBox.hh>
+#include <gz/rendering/remote/RemoteViewportInterface.hh>
 
 #include "gz/sim/Conversions.hh"
 #include "gz/sim/Util.hh"
@@ -348,6 +351,7 @@ rendering::VisualPtr SceneManager::CreateVisual(Entity _id,
           this->dataPtr->scene->CreateVisual(name + "_geom");
       geomVis->AddGeometry(geom);
       geomVis->SetLocalPose(localPose);
+      geomVis->SetVisibilityFlags(_visual.VisibilityFlags());
       visualVis->AddChild(geomVis);
     }
     else
@@ -635,12 +639,20 @@ rendering::VisualPtr SceneManager::CreateCollision(Entity _id,
   visual.SetGeom(*_collision.Geom());
   visual.SetMaterial(material);
   visual.SetCastShadows(false);
+  visual.SetTransparency(0.3f);
+  visual.SetVisibilityFlags(GZ_VISIBILITY_GUI);
 
   visual.SetRawPose(_collision.RawPose());
-  visual.SetName(_collision.Name());
+  const std::string colBaseName = _collision.Name().empty() ?
+      std::to_string(_id) : _collision.Name();
+  visual.SetName(colBaseName + "__gz_collision_" + std::to_string(_id));
 
   rendering::VisualPtr collisionVis = CreateVisual(_id, visual, _parentId);
-  collisionVis->SetUserData("gui-only", static_cast<bool>(true));
+  if (collisionVis)
+  {
+    collisionVis->SetVisibilityFlags(GZ_VISIBILITY_GUI);
+    collisionVis->SetUserData("gui-only", static_cast<bool>(true));
+  }
   return collisionVis;
 }
 
@@ -1130,31 +1142,64 @@ rendering::VisualPtr SceneManager::CreateLightVisual(Entity _id,
     return rendering::VisualPtr();
   }
 
-  rendering::LightPtr lightParent;
-  auto it = this->dataPtr->lights.find(_parentId);
-  if (it != this->dataPtr->lights.end())
+  rendering::NodePtr parentNode;
+  bool attachedToLight = false;
+  auto lightIt = this->dataPtr->lights.find(_parentId);
+  if (lightIt != this->dataPtr->lights.end())
   {
-    lightParent = it->second;
+    parentNode = lightIt->second;
+    attachedToLight = true;
+  }
+  else if (_parentId == this->dataPtr->worldId)
+  {
+    parentNode = this->dataPtr->scene->RootVisual();
   }
   else
   {
-    gzerr << "Parent entity with Id: [" << _parentId << "] not found. "
-           << "Not adding light visual with ID [" << _id
-           << "] and name [" << _name << "] to the rendering scene."
-           << std::endl;
-    return rendering::VisualPtr();
+    auto visIt = this->dataPtr->visuals.find(_parentId);
+    if (visIt != this->dataPtr->visuals.end())
+    {
+      parentNode = visIt->second;
+    }
+    else
+    {
+      gzerr << "Parent entity with Id: [" << _parentId << "] not found. "
+             << "Not adding light visual with ID [" << _id
+             << "] and name [" << _name << "] to the rendering scene."
+             << std::endl;
+      return rendering::VisualPtr();
+    }
   }
 
-  std::string name = lightParent->Name() +  "::" + _name + "Visual";
+  std::string name;
+  if (attachedToLight)
+  {
+    name = parentNode->Name() + "::" + _name + "Visual";
+  }
+  else if (parentNode && parentNode != this->dataPtr->scene->RootVisual())
+  {
+    name = parentNode->Name() + "::" + _name + "Visual";
+  }
+  else
+  {
+    name = _name + "Visual";
+  }
 
   if (this->dataPtr->scene->HasVisualName(name))
   {
-    gzerr << "Visual: [" << name << "] already exists" << std::endl;
-    return rendering::VisualPtr();
+    name += "_" + std::to_string(_id);
+    if (this->dataPtr->scene->HasVisualName(name))
+    {
+      gzerr << "Visual: [" << name << "] already exists" << std::endl;
+      return rendering::VisualPtr();
+    }
   }
 
   rendering::LightVisualPtr lightVisual =
     this->dataPtr->scene->CreateLightVisual(name);
+  if (!lightVisual)
+    return rendering::VisualPtr();
+
   if (_light.Type() == sdf::LightType::POINT)
   {
     lightVisual->SetType(rendering::LightVisualType::LVT_POINT);
@@ -1174,14 +1219,18 @@ rendering::VisualPtr SceneManager::CreateLightVisual(Entity _id,
 
   rendering::VisualPtr lightVis = std::dynamic_pointer_cast<rendering::Visual>(
     lightVisual);
+  lightVis->SetVisibilityFlags(GZ_VISIBILITY_GUI);
   lightVis->SetUserData("gazebo-entity", _id);
   lightVis->SetUserData("pause-update", static_cast<int>(0));
+  lightVis->SetUserData("gui-only", static_cast<bool>(true));
+  if (!attachedToLight)
+    lightVis->SetLocalPose(_light.RawPose());
   this->dataPtr->visuals[_id] = lightVis;
 
-  if (lightParent)
+  if (parentNode)
   {
     lightVis->RemoveParent();
-    lightParent->AddChild(lightVis);
+    parentNode->AddChild(lightVis);
   }
   return lightVis;
 }
@@ -1311,20 +1360,21 @@ rendering::VisualPtr SceneManager::CreateInertiaVisual(Entity _id,
 
   rendering::InertiaVisualPtr inertiaVisual =
     this->dataPtr->scene->CreateInertiaVisual(name);
-  inertiaVisual->SetInertial(_inertia);
 
   rendering::VisualPtr inertiaVis =
     std::dynamic_pointer_cast<rendering::Visual>(inertiaVisual);
+  inertiaVis->SetVisibilityFlags(GZ_VISIBILITY_GUI);
   inertiaVis->SetUserData("gazebo-entity", _id);
   inertiaVis->SetUserData("pause-update", static_cast<int>(0));
   inertiaVis->SetUserData("gui-only", static_cast<bool>(true));
-  this->dataPtr->visuals[_id] = inertiaVis;
-
   if (parent)
   {
     inertiaVis->RemoveParent();
     parent->AddChild(inertiaVis);
   }
+  inertiaVisual->SetInertial(_inertia);
+  this->dataPtr->visuals[_id] = inertiaVis;
+
   return inertiaVis;
 }
 
@@ -1368,6 +1418,12 @@ rendering::VisualPtr SceneManager::CreateJointVisual(
 
   rendering::JointVisualPtr jointVisual =
     this->dataPtr->scene->CreateJointVisual(name);
+  rendering::VisualPtr jointVis =
+    std::dynamic_pointer_cast<rendering::Visual>(jointVisual);
+  jointVis->SetVisibilityFlags(GZ_VISIBILITY_GUI);
+  jointVis->SetUserData("gazebo-entity", _id);
+  jointVis->SetUserData("pause-update", static_cast<int>(0));
+  jointVis->SetUserData("gui-only", static_cast<bool>(true));
 
   switch (_joint.Type())
   {
@@ -1439,18 +1495,13 @@ rendering::VisualPtr SceneManager::CreateJointVisual(
   else
   {
     // For fixed joint type, scale joint visual to the joint child link
-    double childSize =
-        std::max(0.1, parent->BoundingBox().Size().Length());
+    double childSize = parent ?
+        std::max(0.1, parent->BoundingBox().Size().Length()) : 0.1;
     auto scale = gz::math::Vector3d(childSize * 0.2,
         childSize * 0.2, childSize * 0.2);
     jointVisual->SetLocalScale(scale);
   }
 
-  rendering::VisualPtr jointVis =
-    std::dynamic_pointer_cast<rendering::Visual>(jointVisual);
-  jointVis->SetUserData("gazebo-entity", _id);
-  jointVis->SetUserData("pause-update", static_cast<int>(0));
-  jointVis->SetUserData("gui-only", static_cast<bool>(true));
   jointVis->SetLocalPose(_joint.RawPose());
   this->dataPtr->visuals[_id] = jointVis;
   return jointVis;
@@ -1491,15 +1542,15 @@ rendering::VisualPtr SceneManager::CreateCOMVisual(Entity _id,
 
   rendering::COMVisualPtr comVisual =
       this->dataPtr->scene->CreateCOMVisual(name);
-  comVisual->RemoveParent();
-  parent->AddChild(comVisual);
-  comVisual->SetInertial(_inertia);
-
   rendering::VisualPtr comVis =
     std::dynamic_pointer_cast<rendering::Visual>(comVisual);
+  comVis->SetVisibilityFlags(GZ_VISIBILITY_GUI);
   comVis->SetUserData("gazebo-entity", _id);
   comVis->SetUserData("pause-update", static_cast<int>(0));
   comVis->SetUserData("gui-only", static_cast<bool>(true));
+  comVisual->RemoveParent();
+  parent->AddChild(comVisual);
+  comVisual->SetInertial(_inertia);
   this->dataPtr->visuals[_id] = comVis;
 
   return comVis;
@@ -2188,15 +2239,151 @@ void SceneManager::UpdateTransparency(const rendering::NodePtr &_node,
   if (!_node)
     return;
 
+  auto isGuiOnlyNode = [](const rendering::NodePtr &_n) -> bool
+  {
+    return _n && _n->HasUserData("gui-only") &&
+        std::holds_alternative<bool>(_n->UserData("gui-only")) &&
+        std::get<bool>(_n->UserData("gui-only"));
+  };
+
   for (auto n = 0u; n < _node->ChildCount(); ++n)
   {
     auto child = _node->ChildByIndex(n);
+    if (isGuiOnlyNode(child))
+      continue;
     this->UpdateTransparency(child, _makeTransparent);
   }
 
   auto vis = std::dynamic_pointer_cast<rendering::Visual>(_node);
   if (nullptr == vis)
     return;
+
+  // On remote rendering engines (both overlay_client mirrored visuals and
+  // standalone mesh/primitive visuals), route transparency through
+  // VisualFlagsUpdate so server-owned visuals and remote meshes update
+  // reliably without double-multiplying client-side material transparency.
+  auto remoteScene =
+      std::dynamic_pointer_cast<rendering::remote::RemoteSceneInterface>(
+          this->dataPtr->scene);
+  if (remoteScene)
+  {
+    if (isGuiOnlyNode(vis))
+      return;
+
+    auto readOriginalTransparency = [&]() -> double
+    {
+      if (vis->HasUserData("original-transparency"))
+      {
+        const auto &ud = vis->UserData("original-transparency");
+        if (std::holds_alternative<double>(ud))
+          return std::get<double>(ud);
+        if (std::holds_alternative<float>(ud))
+          return static_cast<double>(std::get<float>(ud));
+      }
+      if (auto mat = vis->Material())
+        return mat->Transparency();
+      for (auto g = 0u; g < vis->GeometryCount(); ++g)
+      {
+        auto geom = vis->GeometryByIndex(g);
+        if (!geom || std::dynamic_pointer_cast<rendering::WireBox>(geom))
+          continue;
+        if (auto geomMat = geom->Material())
+          return geomMat->Transparency();
+      }
+      return 0.0;
+    };
+
+    const bool hasEntityId = vis->HasUserData("gazebo-entity") &&
+        std::holds_alternative<uint64_t>(vis->UserData("gazebo-entity"));
+    const bool isMirroredVisual =
+        remoteScene->IsOverlayClient() && vis->GeometryCount() == 0u &&
+        hasEntityId;
+
+    if (isMirroredVisual)
+    {
+      // Skip Model/Link containers that have non-gui-only entity children;
+      // transparency is emitted once per leaf visual entity.
+      bool hasEntityVisualChild = false;
+      for (auto n = 0u; n < vis->ChildCount(); ++n)
+      {
+        auto childVis =
+            std::dynamic_pointer_cast<rendering::Visual>(vis->ChildByIndex(n));
+        if (childVis && !isGuiOnlyNode(childVis) &&
+            childVis->HasUserData("gazebo-entity"))
+        {
+          hasEntityVisualChild = true;
+          break;
+        }
+      }
+      if (hasEntityVisualChild)
+        return;
+
+      const uint64_t entityId =
+          std::get<uint64_t>(vis->UserData("gazebo-entity"));
+      auto origIt = this->dataPtr->originalTransparency.find(vis->Name());
+      double origTrans = 0.0;
+      if (origIt != this->dataPtr->originalTransparency.end())
+      {
+        origTrans = origIt->second;
+      }
+      else
+      {
+        origTrans = readOriginalTransparency();
+        if (_makeTransparent)
+          this->dataPtr->originalTransparency[vis->Name()] = origTrans;
+      }
+
+      const double targetTrans = _makeTransparent ?
+          (1.0 - ((1.0 - origTrans) * 0.5)) : origTrans;
+      remoteScene->SetRemoteVisualFlags(
+          entityId,
+          /*_byEntityId=*/true,
+          /*_setVisibilityMask=*/false, 0u,
+          /*_setDepthCheck=*/false, true,
+          /*_setWireframe=*/false, false,
+          /*_setTransparency=*/true, static_cast<float>(targetTrans));
+      return;
+    }
+
+    // Standalone or GUI-owned local visual: skip empty containers and pure
+    // WireBox selection visuals.
+    bool hasRenderableGeometry = (vis->Material() != nullptr);
+    for (auto g = 0u; g < vis->GeometryCount(); ++g)
+    {
+      auto geom = vis->GeometryByIndex(g);
+      if (geom && !std::dynamic_pointer_cast<rendering::WireBox>(geom))
+      {
+        hasRenderableGeometry = true;
+        break;
+      }
+    }
+    if (!hasRenderableGeometry)
+      return;
+
+    auto origIt = this->dataPtr->originalTransparency.find(vis->Name());
+    double origTrans = 0.0;
+    if (origIt != this->dataPtr->originalTransparency.end())
+    {
+      origTrans = origIt->second;
+    }
+    else
+    {
+      origTrans = readOriginalTransparency();
+      if (_makeTransparent)
+        this->dataPtr->originalTransparency[vis->Name()] = origTrans;
+    }
+
+    const double targetTrans = _makeTransparent ?
+        (1.0 - ((1.0 - origTrans) * 0.5)) : origTrans;
+    remoteScene->SetRemoteVisualFlags(
+        static_cast<uint64_t>(vis->Id()),
+        /*_byEntityId=*/false,
+        /*_setVisibilityMask=*/false, 0u,
+        /*_setDepthCheck=*/false, true,
+        /*_setWireframe=*/false, false,
+        /*_setTransparency=*/true, static_cast<float>(targetTrans));
+    return;
+  }
 
   // Visual material
   auto visMat = vis->Material();
@@ -2286,6 +2473,8 @@ void SceneManager::UpdateJointParentPose(Entity _jointId)
 
   rendering::JointVisualPtr jointVisual =
       std::dynamic_pointer_cast<rendering::JointVisual>(visual);
+  if (!jointVisual)
+    return;
 
   auto childPose = jointVisual->WorldPose();
 

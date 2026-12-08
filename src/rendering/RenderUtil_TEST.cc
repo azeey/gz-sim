@@ -25,8 +25,10 @@
 #include <sdf/Box.hh>
 #include <sdf/Collision.hh>
 #include <sdf/Geometry.hh>
+#include <sdf/Joint.hh>
 #include <sdf/Light.hh>
 #include <sdf/Scene.hh>
+#include <sdf/Visual.hh>
 
 #include <gz/math/Inertial.hh>
 #include <gz/math/Pose3.hh>
@@ -34,6 +36,8 @@
 
 #include <gz/rendering/GraphicsAPI.hh>
 #include <gz/rendering/Grid.hh>
+#include <gz/rendering/LightVisual.hh>
+#include <gz/rendering/Material.hh>
 #include <gz/rendering/RenderEngine.hh>
 #include <gz/rendering/RenderingIface.hh>
 #include <gz/rendering/Scene.hh>
@@ -47,6 +51,7 @@
 #include "gz/sim/components/Geometry.hh"
 #include "gz/sim/components/Inertial.hh"
 #include "gz/sim/components/Light.hh"
+#include "gz/sim/components/LightCmd.hh"
 #include "gz/sim/components/Link.hh"
 #include "gz/sim/components/Model.hh"
 #include "gz/sim/components/Name.hh"
@@ -369,6 +374,188 @@ TEST(RenderUtilTest, StandaloneModePreservesFullSceneCreation)
   EXPECT_NE(nullptr, renderUtil.SceneManager().VisualById(ids.link));
   EXPECT_NE(nullptr, renderUtil.SceneManager().VisualById(ids.visual));
   EXPECT_NE(nullptr, renderUtil.SceneManager().NodeById(ids.light));
+
+  engine->DestroyScene(scene);
+  rendering::unloadEngine("remote");
+}
+
+/////////////////////////////////////////////////
+TEST(RenderUtilTest, DebugVisualsGuiVisibilityAndCollisionDisambiguation)
+{
+  rendering::unloadEngine("remote");
+  std::map<std::string, std::string> params{
+      {"offline", "true"},
+      {"role", "standalone"}};
+  auto *engine = rendering::engine("remote", params);
+  ASSERT_NE(nullptr, engine);
+
+  auto scene = engine->CreateScene("debug_visuals_scene");
+  ASSERT_NE(nullptr, scene);
+
+  SceneManager sm;
+  sm.SetScene(scene);
+  sm.SetWorldId(1);
+
+  sdf::Link linkSdf;
+  linkSdf.SetName("link_0");
+  auto linkVis = sm.CreateLink(10, linkSdf, 1);
+  ASSERT_NE(nullptr, linkVis);
+
+  sdf::Geometry geom;
+  geom.SetType(sdf::GeometryType::BOX);
+  sdf::Box box;
+  box.SetSize(math::Vector3d(1.0, 1.0, 1.0));
+  geom.SetBoxShape(box);
+
+  // Create visual and collision sharing the exact same SDF name ("box").
+  sdf::Visual visSdf;
+  visSdf.SetName("box");
+  visSdf.SetGeom(geom);
+  auto realVis = sm.CreateVisual(11, visSdf, 10);
+  ASSERT_NE(nullptr, realVis);
+
+  sdf::Collision colSdf;
+  colSdf.SetName("box");
+  colSdf.SetGeom(geom);
+  auto colVis = sm.CreateCollision(12, colSdf, 10);
+  ASSERT_NE(nullptr, colVis);
+  EXPECT_NE(realVis, colVis);
+  EXPECT_NE(realVis->Name(), colVis->Name());
+  EXPECT_EQ(GZ_VISIBILITY_GUI, colVis->VisibilityFlags());
+  ASSERT_TRUE(colVis->HasUserData("gui-only"));
+  EXPECT_TRUE(std::get<bool>(colVis->UserData("gui-only")));
+  ASSERT_GT(colVis->GeometryCount(), 0u);
+  auto colMat = colVis->GeometryByIndex(0)->Material();
+  ASSERT_NE(nullptr, colMat);
+  EXPECT_NEAR(0.3, colMat->Transparency(), 1e-3);
+  EXPECT_FALSE(colMat->CastShadows());
+
+  math::Inertiald inertial;
+  inertial.SetMassMatrix(math::MassMatrix3d(2.0, {0.2, 0.2, 0.2}, {0, 0, 0}));
+
+  auto comVis = sm.CreateCOMVisual(13, inertial, 10);
+  ASSERT_NE(nullptr, comVis);
+  EXPECT_EQ(GZ_VISIBILITY_GUI, comVis->VisibilityFlags());
+  EXPECT_TRUE(std::get<bool>(comVis->UserData("gui-only")));
+
+  auto inertiaVis = sm.CreateInertiaVisual(14, inertial, 10);
+  ASSERT_NE(nullptr, inertiaVis);
+  EXPECT_EQ(GZ_VISIBILITY_GUI, inertiaVis->VisibilityFlags());
+  EXPECT_TRUE(std::get<bool>(inertiaVis->UserData("gui-only")));
+
+  sdf::Joint fixedJoint;
+  fixedJoint.SetName("fixed_j");
+  fixedJoint.SetType(sdf::JointType::FIXED);
+  auto jointVis = sm.CreateJointVisual(15, fixedJoint, 10, 1);
+  ASSERT_NE(nullptr, jointVis);
+  EXPECT_EQ(GZ_VISIBILITY_GUI, jointVis->VisibilityFlags());
+  EXPECT_TRUE(std::get<bool>(jointVis->UserData("gui-only")));
+
+  // Fixed joint attached to worldId (parent == nullptr) must not crash.
+  sdf::Joint worldFixedJoint;
+  worldFixedJoint.SetName("world_fixed_j");
+  worldFixedJoint.SetType(sdf::JointType::FIXED);
+  auto worldJointVis = sm.CreateJointVisual(16, worldFixedJoint, 1, 1);
+  ASSERT_NE(nullptr, worldJointVis);
+  EXPECT_EQ(GZ_VISIBILITY_GUI, worldJointVis->VisibilityFlags());
+
+  // Overlay-style LightVisual attached directly to world root without a local
+  // rendering::Light parent.
+  sdf::Light lightSdf;
+  lightSdf.SetName("spot_light");
+  lightSdf.SetType(sdf::LightType::SPOT);
+  lightSdf.SetRawPose(math::Pose3d(1, 2, 3, 0, 0, 0));
+  lightSdf.SetVisualize(true);
+  auto lightVis = sm.CreateLightVisual(17, lightSdf, "spot_light", 1);
+  ASSERT_NE(nullptr, lightVis);
+  EXPECT_EQ(GZ_VISIBILITY_GUI, lightVis->VisibilityFlags());
+  EXPECT_TRUE(std::get<bool>(lightVis->UserData("gui-only")));
+  EXPECT_EQ(math::Pose3d(1, 2, 3, 0, 0, 0), lightVis->LocalPose());
+
+  sm.Clear();
+  engine->DestroyScene(scene);
+  rendering::unloadEngine("remote");
+}
+
+/////////////////////////////////////////////////
+TEST(RenderUtilTest, OverlayClientLightVisualLifecycleAndToggle)
+{
+  rendering::unloadEngine("remote");
+  std::map<std::string, std::string> params{
+      {"offline", "true"},
+      {"role", "overlay_client"}};
+  auto *engine = rendering::engine("remote", params);
+  ASSERT_NE(nullptr, engine);
+
+  auto scene = engine->CreateScene("overlay_light_visual_scene");
+  ASSERT_NE(nullptr, scene);
+
+  EntityComponentManager ecm;
+  const auto ids = PopulateTestWorld(ecm);
+  ecm.Component<components::Pose>(ids.light)->Data() =
+      math::Pose3d(0, 0, 10, 0, 0, 0);
+
+  UpdateInfo info;
+  info.iterations = 1;
+  info.simTime = std::chrono::milliseconds(16);
+
+  RenderUtil renderUtil;
+  renderUtil.SetScene(scene);
+  EXPECT_TRUE(renderUtil.OverlayClient());
+
+  renderUtil.UpdateFromECM(info, ecm);
+  renderUtil.Update();
+
+  // World light must NOT be duplicated, while its GUI-only LightVisual MUST
+  // be created with GZ_VISIBILITY_GUI and matching pose.
+  EXPECT_EQ(0u, scene->LightCount());
+  auto sunVis = scene->VisualByName("sunVisual");
+  ASSERT_NE(nullptr, sunVis);
+  EXPECT_EQ(GZ_VISIBILITY_GUI, sunVis->VisibilityFlags());
+  ASSERT_TRUE(sunVis->HasUserData("gui-only"));
+  EXPECT_TRUE(std::get<bool>(sunVis->UserData("gui-only")));
+  EXPECT_EQ(math::Pose3d(0, 0, 10, 0, 0, 0), sunVis->LocalPose());
+  // Synthetic ID must not collide with lightEntity + 1.
+  ASSERT_TRUE(sunVis->HasUserData("gazebo-entity"));
+  EXPECT_NE(static_cast<uint64_t>(ids.light + 1),
+      std::get<uint64_t>(sunVis->UserData("gazebo-entity")));
+
+  // Pose updates in ECM must move the overlay LightVisual.
+  ecm.Component<components::Pose>(ids.light)->Data() =
+      math::Pose3d(2, 3, 12, 0, 0, 0);
+  info.iterations = 2;
+  renderUtil.UpdateFromECM(info, ecm);
+  renderUtil.Update();
+  EXPECT_EQ(math::Pose3d(2, 3, 12, 0, 0, 0), sunVis->LocalPose());
+
+  // ComponentInspector light_config toggle (components::LightCmd) must toggle
+  // the overlay LightVisual visibility.
+  msgs::Light hideCmd;
+  hideCmd.set_name("sun");
+  hideCmd.set_visualize_visual(false);
+  ecm.CreateComponent(ids.light, components::LightCmd(hideCmd));
+  info.iterations = 3;
+  renderUtil.UpdateECM(info, ecm);
+  renderUtil.UpdateFromECM(info, ecm);
+  renderUtil.Update();
+
+  msgs::Light showCmd;
+  showCmd.set_name("sun");
+  showCmd.set_visualize_visual(true);
+  ecm.SetComponentData<components::LightCmd>(ids.light, showCmd);
+  info.iterations = 4;
+  renderUtil.UpdateECM(info, ecm);
+  renderUtil.UpdateFromECM(info, ecm);
+  renderUtil.Update();
+
+  // Removing the light entity must remove its GUI-only LightVisual.
+  // Systems observe EachRemoved before ProcessRemoveEntityRequests().
+  ecm.RequestRemoveEntity(ids.light);
+  info.iterations = 5;
+  renderUtil.UpdateFromECM(info, ecm);
+  ecm.ProcessRemoveEntityRequests();
+  renderUtil.Update();
+  EXPECT_EQ(nullptr, scene->VisualByName("sunVisual"));
 
   engine->DestroyScene(scene);
   rendering::unloadEngine("remote");

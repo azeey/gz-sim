@@ -313,7 +313,16 @@ void MarkerManagerPrivate::SetVisual(const msgs::Marker &_msg,
     }
   }
 
-  // todo(anyone) Update Marker Visibility
+  if (_msg.visibility() == msgs::Marker::GUI)
+  {
+    _visualPtr->SetVisibilityFlags(GZ_VISIBILITY_GUI);
+    _visualPtr->SetUserData("gui-only", static_cast<bool>(true));
+  }
+  else
+  {
+    _visualPtr->SetVisibilityFlags(GZ_VISIBILITY_ALL);
+    _visualPtr->SetUserData("gui-only", static_cast<bool>(false));
+  }
 }
 
 /////////////////////////////////////////////////
@@ -341,6 +350,10 @@ void MarkerManagerPrivate::SetMarker(const msgs::Marker &_msg,
   if (_msg.has_material())
   {
     rendering::MaterialPtr materialPtr = MsgToMaterial(_msg);
+    if (_msg.visibility() == msgs::Marker::GUI)
+    {
+      materialPtr->SetCastShadows(false);
+    }
     _markerPtr->SetMaterial(materialPtr, true /* clone */);
 
     // clean up material after clone
