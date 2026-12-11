@@ -2,12 +2,15 @@
 
 #include "gz_real_bridge_abi.h"
 
+#include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -101,10 +104,130 @@ void AppendResourcePathIfExists(const std::filesystem::path &_dir)
   ::setenv("GZ_SIM_RESOURCE_PATH", updated.c_str(), 1);
 }
 
+std::string ToLowerAscii(std::string _s)
+{
+  std::transform(_s.begin(), _s.end(), _s.begin(), [](unsigned char _c)
+  {
+    return static_cast<char>(std::tolower(_c));
+  });
+  return _s;
+}
+
+std::string TrimAscii(const std::string &_s)
+{
+  std::size_t start = 0;
+  while (start < _s.size() &&
+         std::isspace(static_cast<unsigned char>(_s[start])))
+  {
+    ++start;
+  }
+  std::size_t end = _s.size();
+  while (end > start &&
+         std::isspace(static_cast<unsigned char>(_s[end - 1])))
+  {
+    --end;
+  }
+  return _s.substr(start, end - start);
+}
+
+std::vector<std::string> ParseStripSubstrs(const std::string &_csv)
+{
+  std::vector<std::string> out;
+  std::size_t pos = 0;
+  while (pos < _csv.size())
+  {
+    std::size_t next = _csv.find(',', pos);
+    if (next == std::string::npos)
+      next = _csv.size();
+    std::string tok = ToLowerAscii(TrimAscii(_csv.substr(pos, next - pos)));
+    if (!tok.empty())
+      out.push_back(std::move(tok));
+    if (next == _csv.size())
+      break;
+    pos = next + 1;
+  }
+  return out;
+}
+
+void PreprocessXmlElementRecursive(
+    tinyxml2::XMLDocument &_doc,
+    tinyxml2::XMLElement *_parent,
+    const std::string &_renderEngine,
+    bool _stripPhysics,
+    const std::vector<std::string> &_stripSubstrs)
+{
+  std::vector<tinyxml2::XMLElement *> toDelete;
+  for (tinyxml2::XMLElement *child = _parent->FirstChildElement();
+       child != nullptr;
+       child = child->NextSiblingElement())
+  {
+    if (std::string(child->Name()) == "plugin")
+    {
+      const char *fnameAttr = child->Attribute("filename");
+      const char *nameAttr = child->Attribute("name");
+      const std::string fname = fnameAttr ? fnameAttr : "";
+      const std::string pname = nameAttr ? nameAttr : "";
+      const std::string fnameLower = ToLowerAscii(fname);
+      const std::string pnameLower = ToLowerAscii(pname);
+
+      bool shouldStrip = false;
+      if (_stripPhysics &&
+          (fnameLower.find("physics-system") != std::string::npos ||
+           pnameLower.find("systems::physics") != std::string::npos))
+      {
+        shouldStrip = true;
+      }
+      if (!shouldStrip)
+      {
+        for (const auto &sub : _stripSubstrs)
+        {
+          if (fnameLower.find(sub) != std::string::npos ||
+              pnameLower.find(sub) != std::string::npos)
+          {
+            shouldStrip = true;
+            break;
+          }
+        }
+      }
+
+      if (shouldStrip)
+      {
+        toDelete.push_back(child);
+        continue;
+      }
+
+      if (!_renderEngine.empty() &&
+          (fnameLower.find("sensors-system") != std::string::npos ||
+           pnameLower.find("systems::sensors") != std::string::npos))
+      {
+        tinyxml2::XMLElement *reElem =
+            child->FirstChildElement("render_engine");
+        if (reElem == nullptr)
+        {
+          reElem = _doc.NewElement("render_engine");
+          child->InsertEndChild(reElem);
+        }
+        reElem->SetText(_renderEngine.c_str());
+      }
+    }
+    else
+    {
+      PreprocessXmlElementRecursive(
+          _doc, child, _renderEngine, _stripPhysics, _stripSubstrs);
+    }
+  }
+
+  for (auto *elem : toDelete)
+  {
+    _parent->DeleteChild(elem);
+  }
+}
+
 bool PreprocessSdfInMemory(
     const std::string &_sdfPath,
     const std::string &_renderEngine,
     bool _stripPhysics,
+    const std::string &_stripPluginSubstr,
     std::string &_outXml,
     std::string &_errOut)
 {
@@ -124,48 +247,14 @@ bool PreprocessSdfInMemory(
     return false;
   }
 
+  const auto stripSubstrs = ParseStripSubstrs(_stripPluginSubstr);
+
   for (tinyxml2::XMLElement *world = sdfElem->FirstChildElement("world");
        world != nullptr;
        world = world->NextSiblingElement("world"))
   {
-    // Strip physics plugin & rewrite <render_engine> on Sensors plugin
-    std::vector<tinyxml2::XMLElement *> toDelete;
-    for (tinyxml2::XMLElement *plugin = world->FirstChildElement("plugin");
-         plugin != nullptr;
-         plugin = plugin->NextSiblingElement("plugin"))
-    {
-      const char *fnameAttr = plugin->Attribute("filename");
-      const char *nameAttr = plugin->Attribute("name");
-      const std::string fname = fnameAttr ? fnameAttr : "";
-      const std::string pname = nameAttr ? nameAttr : "";
-
-      if (_stripPhysics &&
-          (fname.find("physics-system") != std::string::npos ||
-           pname.find("systems::Physics") != std::string::npos))
-      {
-        toDelete.push_back(plugin);
-        continue;
-      }
-
-      if (!_renderEngine.empty() &&
-          (fname.find("sensors-system") != std::string::npos ||
-           pname.find("systems::Sensors") != std::string::npos))
-      {
-        tinyxml2::XMLElement *reElem =
-            plugin->FirstChildElement("render_engine");
-        if (reElem == nullptr)
-        {
-          reElem = doc.NewElement("render_engine");
-          plugin->InsertEndChild(reElem);
-        }
-        reElem->SetText(_renderEngine.c_str());
-      }
-    }
-
-    for (auto *elem : toDelete)
-    {
-      world->DeleteChild(elem);
-    }
+    PreprocessXmlElementRecursive(
+        doc, world, _renderEngine, _stripPhysics, stripSubstrs);
 
     if (_stripPhysics)
     {
@@ -206,30 +295,67 @@ GZ_REAL_BRIDGE_API GzStatus gz_real_bridge_create(
     uint8_t _stripPhysics,
     RealBridgeHandle **_outHandle)
 {
+  RealBridgeOptions opts{};
+  opts.struct_size = static_cast<uint32_t>(sizeof(RealBridgeOptions));
+  opts.strip_physics = _stripPhysics;
+  opts.apply_commands_with_physics = 0;
+  opts.start_paused = 0;
+  opts._pad = 0;
+  opts.sdf_path = _sdfPath;
+  opts.render_engine = _renderEngine;
+  opts.strip_plugin_substr = nullptr;
+  return gz_real_bridge_create_ex(&opts, _outHandle);
+}
+
+GZ_REAL_BRIDGE_API GzStatus gz_real_bridge_create_ex(
+    const RealBridgeOptions *_opts,
+    RealBridgeHandle **_outHandle)
+{
   try
   {
     if (_outHandle == nullptr)
     {
-      return MakeError(nullptr, 1, "gz_real_bridge_create: null out_handle");
+      return MakeError(
+          nullptr, 1, "gz_real_bridge_create_ex: null out_handle");
     }
     *_outHandle = nullptr;
 
-    if (_sdfPath == nullptr || _sdfPath[0] == '\0')
+    if (_opts == nullptr)
     {
-      return MakeError(nullptr, 2, "gz_real_bridge_create: empty sdf_path");
+      return MakeError(nullptr, 2, "gz_real_bridge_create_ex: null opts");
+    }
+    if (_opts->struct_size != sizeof(RealBridgeOptions))
+    {
+      return MakeError(
+          nullptr, 2,
+          "gz_real_bridge_create_ex: invalid struct_size (expected " +
+              std::to_string(sizeof(RealBridgeOptions)) + ", got " +
+              std::to_string(_opts->struct_size) + ")");
+    }
+    if (_opts->sdf_path == nullptr || _opts->sdf_path[0] == '\0')
+    {
+      return MakeError(nullptr, 2, "gz_real_bridge_create_ex: empty sdf_path");
     }
 
-    const std::string sdfPath(_sdfPath);
+    const std::string sdfPath(_opts->sdf_path);
     const std::string renderEngine =
-        (_renderEngine != nullptr) ? std::string(_renderEngine) : std::string();
-    const bool stripPhysics = (_stripPhysics != 0);
+        (_opts->render_engine != nullptr) ? std::string(_opts->render_engine)
+                                          : std::string();
+    const std::string stripPluginSubstr =
+        (_opts->strip_plugin_substr != nullptr)
+            ? std::string(_opts->strip_plugin_substr)
+            : std::string();
+    const bool stripPhysics = (_opts->strip_physics != 0);
+    const bool applyCommandsWithPhysics =
+        (_opts->apply_commands_with_physics != 0);
+    const bool startPaused = (_opts->start_paused != 0);
 
     std::error_code ec;
     if (!std::filesystem::exists(sdfPath, ec))
     {
       return MakeError(
           nullptr, 3,
-          "gz_real_bridge_create: SDF file does not exist: " + sdfPath);
+          "gz_real_bridge_create_ex: SDF file does not exist: " + sdfPath);
     }
 
     // Ensure sibling models/ directory (e.g. /Users/.../rotary/models for
@@ -245,12 +371,13 @@ GZ_REAL_BRIDGE_API GzStatus gz_real_bridge_create(
       config.SetRenderEngineServer(renderEngine);
     }
 
-    if (stripPhysics || !renderEngine.empty())
+    if (stripPhysics || !renderEngine.empty() || !stripPluginSubstr.empty())
     {
       std::string processedXml;
       std::string parseErr;
       if (!PreprocessSdfInMemory(
-              sdfPath, renderEngine, stripPhysics, processedXml, parseErr))
+              sdfPath, renderEngine, stripPhysics, stripPluginSubstr,
+              processedXml, parseErr))
       {
         return MakeError(nullptr, 4, parseErr);
       }
@@ -265,26 +392,31 @@ GZ_REAL_BRIDGE_API GzStatus gz_real_bridge_create(
     auto handle = std::make_unique<RealBridgeHandle>();
     handle->impl.server = std::make_unique<gz::sim::Server>(config);
     handle->impl.bridgeSystem =
-        std::make_shared<gz_real_bridge::BevyBridgeSystem>(stripPhysics);
+        std::make_shared<gz_real_bridge::BevyBridgeSystem>(
+            stripPhysics, applyCommandsWithPhysics);
 
     auto added = handle->impl.server->AddSystem(handle->impl.bridgeSystem);
     if (!added.has_value() || !*added)
     {
       return MakeError(
           nullptr, 5,
-          "gz_real_bridge_create: Server::AddSystem(BevyBridgeSystem) failed");
+          "gz_real_bridge_create_ex: Server::AddSystem(BevyBridgeSystem) failed");
     }
 
     // Run a single paused bootstrap step so SimulationRunner processes the
-    // system queue, invokes BevyBridgeSystem::Configure(), lets Contact/
-    // ForceTorque initialize sensors, and captures initial poses & opt-in
+    // system queue, invokes BevyBridgeSystem::Configure(), initializes
+    // opt-in components/joint feedback, and captures initial poses &
     // subscriptions at simTime = 0 without stepping physics.
     if (!handle->impl.server->RunOnce(/*_paused=*/true))
     {
       return MakeError(
           nullptr, 6,
-          "gz_real_bridge_create: bootstrap RunOnce(paused=true) failed");
+          "gz_real_bridge_create_ex: bootstrap RunOnce(paused=true) failed");
     }
+
+    // Set requested initial pause state so gz_real_bridge_run_once() honors
+    // both start_paused and live WorldControl Play/Pause/Step from gz sim -g.
+    handle->impl.server->SetPaused(startPaused, 0);
 
     *_outHandle = handle.release();
     return MakeOk();
@@ -293,13 +425,13 @@ GZ_REAL_BRIDGE_API GzStatus gz_real_bridge_create(
   {
     return MakeError(
         nullptr, 100,
-        std::string("Exception in gz_real_bridge_create: ") + e.what());
+        std::string("Exception in gz_real_bridge_create_ex: ") + e.what());
   }
   catch (...)
   {
     return MakeError(
         nullptr, 101,
-        "Unknown non-standard C++ exception in gz_real_bridge_create");
+        "Unknown non-standard C++ exception in gz_real_bridge_create_ex");
   }
 }
 
@@ -317,6 +449,30 @@ GZ_REAL_BRIDGE_API void gz_real_bridge_destroy(RealBridgeHandle *_handle)
   {
     g_tls_last_error =
         "Unknown non-standard C++ exception in gz_real_bridge_destroy";
+  }
+}
+
+GZ_REAL_BRIDGE_API GzStatus gz_real_bridge_is_paused(
+    RealBridgeHandle *_handle,
+    uint8_t *_outPaused)
+{
+  try
+  {
+    if (_handle == nullptr || !_handle->impl.server)
+      return MakeError(_handle, 1, "gz_real_bridge_is_paused: null handle");
+    if (_outPaused == nullptr)
+      return MakeError(_handle, 2, "gz_real_bridge_is_paused: null out ptr");
+
+    *_outPaused = _handle->impl.server->Paused(0).value_or(false) ? 1u : 0u;
+    return MakeOk();
+  }
+  catch (const std::exception &e)
+  {
+    return MakeError(_handle, 100, e.what());
+  }
+  catch (...)
+  {
+    return MakeError(_handle, 101, "Unknown exception in is_paused");
   }
 }
 
@@ -549,8 +705,14 @@ GZ_REAL_BRIDGE_API GzStatus gz_real_bridge_run_once(
       return MakeError(_handle, 1, "gz_real_bridge_run_once: null handle");
     }
 
+    // Preserve the runner's live pause state (including WorldControl
+    // Play / Pause / Step / Multi-Step requests from stock gz sim -g) rather
+    // than forcing unpaused on every tick.
+    const bool pausedBefore =
+        _handle->impl.server->Paused(0).value_or(false);
+
     const auto t0 = std::chrono::steady_clock::now();
-    const bool ok = _handle->impl.server->RunOnce(/*_paused=*/false);
+    const bool ok = _handle->impl.server->RunOnce(pausedBefore);
     const auto t1 = std::chrono::steady_clock::now();
     const uint64_t runOnceNs = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
@@ -558,7 +720,15 @@ GZ_REAL_BRIDGE_API GzStatus gz_real_bridge_run_once(
     if (!ok)
     {
       return MakeError(
-          _handle, 2, "gz_real_bridge_run_once: Server::RunOnce(false) failed");
+          _handle, 2, "gz_real_bridge_run_once: Server::RunOnce failed");
+    }
+
+    // While paused and still paused after processing WorldControl messages,
+    // yield briefly so interactive paused mode doesn't spin 100% CPU while
+    // staying responsive (<10 ms) to GUI Play / Step clicks.
+    if (pausedBefore && _handle->impl.server->Paused(0).value_or(true))
+    {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
 
     if (_outStats != nullptr)

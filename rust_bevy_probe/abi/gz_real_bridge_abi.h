@@ -161,20 +161,44 @@ typedef struct StepStats {
   uint64_t run_once_ns;
 } StepStats;
 
-/* Create a real gz::sim::Server from sdf_path.
- * - render_engine: NULL or "" preserves SDF default; e.g. "remote" or "ogre2"
- *   rewrites <render_engine> in memory and sets ServerConfig::SetRenderEngineServer.
- * - strip_physics: 0 = Mode 1 (keep Physics), non-zero = Mode 2 (strip
- *   gz-sim-physics-system and suppress server.config auto-injection of Physics).
- * Immediately after creation, get_entities(), get_subscriptions(), and
- * pull_poses() expose the initial world snapshot from Configure(). */
+/* Extended creation options (32 bytes on 64-bit, zero implicit padding).
+ * Set struct_size = sizeof(RealBridgeOptions) before calling
+ * gz_real_bridge_create_ex(). */
+typedef struct RealBridgeOptions {
+  uint32_t struct_size;
+  uint8_t strip_physics;              /* 0 = keep Physics, non-zero = strip Physics */
+  uint8_t apply_commands_with_physics;/* non-zero = apply JointCmdDelta & ExternalWorldWrenchCmd even when strip_physics == 0 */
+  uint8_t start_paused;               /* 0 = start running, non-zero = start paused (GUI Play/Pause/Step respected) */
+  uint8_t _pad;
+  const char* sdf_path;               /* Required SDF file path */
+  const char* render_engine;          /* NULL or "" to preserve SDF default (e.g. "remote" / "ogre2") */
+  const char* strip_plugin_substr;    /* NULL/"" or comma-separated case-insensitive substrings to strip from <plugin> filename/name anywhere in SDF (e.g. "diff-drive") */
+} RealBridgeOptions;
+
+/* Create a real gz::sim::Server from sdf_path (backward-compatible wrapper
+ * around gz_real_bridge_create_ex with apply_commands_with_physics=0,
+ * start_paused=0, strip_plugin_substr=NULL). */
 GZ_REAL_BRIDGE_API GzStatus gz_real_bridge_create(
     const char* sdf_path,
     const char* render_engine,
     uint8_t strip_physics,
     RealBridgeHandle** out_handle);
 
+/* Create a real gz::sim::Server with extended options (plugin substring
+ * stripping, closed-loop commands under live physics, and GUI-compatible
+ * start_paused / Play / Pause / Step state). */
+GZ_REAL_BRIDGE_API GzStatus gz_real_bridge_create_ex(
+    const RealBridgeOptions* opts,
+    RealBridgeHandle** out_handle);
+
 GZ_REAL_BRIDGE_API void gz_real_bridge_destroy(RealBridgeHandle* handle);
+
+/* Query whether the underlying Gazebo SimulationRunner is currently paused
+ * (reflects start_paused and live WorldControl Play/Pause/Step commands from
+ * stock gz sim -g). */
+GZ_REAL_BRIDGE_API GzStatus gz_real_bridge_is_paused(
+    RealBridgeHandle* handle,
+    uint8_t* out_paused);
 
 /* Query discovered entities and opt-in sensor subscriptions.
  * Subscriptions are refreshed after every run_once() so lazily-created opt-in
@@ -224,7 +248,10 @@ GZ_REAL_BRIDGE_API GzStatus gz_real_bridge_stage_contacts(
     const ContactPoint* points,
     size_t point_count);
 
-/* Execute a single unpaused simulation step (Server::RunOnce(false)). */
+/* Execute a single simulation tick respecting the current pause state
+ * (start_paused and live WorldControl Play/Pause/Step from gz sim -g).
+ * Yields briefly (~10 ms) when paused so interactive paused loops stay
+ * responsive without spinning 100% CPU. */
 GZ_REAL_BRIDGE_API GzStatus gz_real_bridge_run_once(
     RealBridgeHandle* handle,
     StepStats* out_stats);

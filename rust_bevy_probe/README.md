@@ -10,6 +10,7 @@ A decoupled, zero-core-fork real-Gazebo prototype validating whether unmodified 
 - **`scripts/`**:
   - `test_wire_v2_custom_sensors.sh`: Milestone 1 Wire v2 custom rendering audit (`dvl_world.sdf` and `optical_tactile_sensor_plugin.sdf`, Ogre2 vs. Wire v2 embedded Bevy).
   - `run_real_benchmark.sh`: End-to-end build, pure-Cargo/lazy-load/firewall verification, Milestone 3 Mode 1 overhead benchmarks across all 5 real worlds, and Milestone 4 Mode 2 live `gz-transport` verification.
+  - `run_diff_drive_gui_demo.sh`: One-command interactive closed-loop demo pairing `rust_gz_host --mode=rust-diff-drive` (controlling `vehicle_blue` in Bevy ECS under live C++ DART physics with `gz-sim-diff-drive-system` stripped in-memory) with unmodified stock C++ `gz sim -g`.
 
 ## Build & Run
 
@@ -36,6 +37,13 @@ A decoupled, zero-core-fork real-Gazebo prototype validating whether unmodified 
 
 # Milestones 3 & 4: Pure-Cargo checks + Mode 1 1,000-step benchmarks + Mode 2 live gz-transport verification
 ./src/gz-sim/rust_bevy_probe/scripts/run_real_benchmark.sh
+
+# Interactive Closed-Loop Diff-Drive + Stock C++ `gz sim -g` Demo
+./src/gz-sim/rust_bevy_probe/scripts/run_diff_drive_gui_demo.sh
+# Optional flags:
+#   --render-engine ogre2|remote  (default: ogre2; `remote` uses embedded Bevy 0.20, zero Ogre2)
+#   --paused                      (start paused; use stock `gz sim -g` Play / Pause / Step buttons)
+#   --steps 0                     (0 = run continuously until Ctrl-C or GUI window closes)
 ```
 
 ### 3. Direct CLI Examples
@@ -71,6 +79,15 @@ export GZ_IP=127.0.0.1
 ```
 
 ## Measured Results (macOS Apple Silicon M4 Pro)
+
+### Closed-Loop Rust/Bevy `diff_drive.sdf` + Stock C++ `gz sim -g` Demo
+
+`rust_gz_host --mode=rust-diff-drive` strips `gz-sim-diff-drive-system` in-memory via `gz_real_bridge_create_ex` (`strip_plugin_substr="diff-drive"`, `apply_commands_with_physics=1`) while keeping real C++ `gz-sim-physics-system` (DART), `gz-sim-scene-broadcaster-system`, and `gz-sim-user-commands-system` active. A Bevy ECS system (`src/diff_drive.rs::rust_diff_drive_system`) reads live `vehicle_blue` pose & wheel joint velocities from Bevy ECS, computes differential-drive waypoint commands (`wheel_separation=1.25 m`, `wheel_radius=0.3 m`) around the repeating square loop `(4,0) -> (4,4) -> (0,4) -> (0,0)`, and stages `JointCmdDelta` velocity setpoints back into DART every 1 ms tick while stock C++ `gz sim -g` attaches live over `gz-transport` (including interactive Play / Pause / Step via `/world/diff_drive/control`).
+
+- **6,000-step headless verification (`--mode=rust-diff-drive --steps 6000`):**
+  - `vehicle_blue` smoothly drives from `(0.00, 2.00, 0.00 rad)` under real DART physics, tracks wheel velocity commands to `0.00–0.02 rad/s`, reaches waypoint `#0 (4.0, 0.0)` at `t = 4.66 s`, and pivots smoothly toward waypoint `#1 (4.0, 4.0)` (`pose = (4.084, -0.458, +0.849 rad)` at `t = 6.00 s`).
+  - **Closed-loop FFI sync overhead:** `5.92 µs/tick` mean / `29.33 µs` p99 (**`0.58%`** of `1020.64 µs` `RunOnce`), pushing strictly `2.00` `joint_cmds/tick` and pulling `4.01` `poses/tick` + `4.00` `joints/tick`.
+- **Interactive signal & pause handling:** `--steps 0` shuts down cleanly on `SIGINT`/`SIGTERM` (`exit 0`, calling `gz_real_bridge_destroy`); `--paused` holds `sim_time = 0.0 s` until stock `gz sim -g` sends Play/Step.
 
 ### Pure-Cargo Linkage, Lazy Loading & Error Firewall
 - **`otool -L rust_gz_host`**: Links **only** Apple system libraries (`/usr/lib/libSystem.B.dylib`, `/usr/lib/libobjc.A.dylib`, `Foundation.framework`, `/usr/lib/libiconv.2.dylib`) — **0 Gazebo / C++ / AppKit dependencies**.

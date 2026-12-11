@@ -20,11 +20,13 @@
 #include <gz/sim/components/ContactSensor.hh>
 #include <gz/sim/components/ContactSensorData.hh>
 #include <gz/sim/components/CustomSensor.hh>
+#include <gz/sim/components/ExternalWorldWrenchCmd.hh>
 #include <gz/sim/components/ForceTorque.hh>
 #include <gz/sim/components/Joint.hh>
 #include <gz/sim/components/JointForceCmd.hh>
 #include <gz/sim/components/JointPosition.hh>
 #include <gz/sim/components/JointTransmittedWrench.hh>
+#include <gz/sim/components/JointType.hh>
 #include <gz/sim/components/JointVelocity.hh>
 #include <gz/sim/components/JointVelocityCmd.hh>
 #include <gz/sim/components/LinearVelocity.hh>
@@ -76,8 +78,10 @@ inline uint64_t ElapsedNs(
 }  // namespace
 
 //////////////////////////////////////////////////
-BevyBridgeSystem::BevyBridgeSystem(bool _stripPhysics)
-    : stripPhysics(_stripPhysics)
+BevyBridgeSystem::BevyBridgeSystem(
+    bool _stripPhysics, bool _applyCommandsWithPhysics)
+    : stripPhysics(_stripPhysics),
+      applyCommandsWithPhysics(_applyCommandsWithPhysics)
 {
 }
 
@@ -96,6 +100,10 @@ void BevyBridgeSystem::Configure(
 {
   this->DiscoverEntities(_ecm);
   this->DiscoverSubscriptions(_ecm);
+  if (this->applyCommandsWithPhysics)
+  {
+    this->EnableActuatedJointFeedback(_ecm);
+  }
   this->configured = true;
 }
 
@@ -176,20 +184,26 @@ void BevyBridgeSystem::PreUpdate(
 
   if (!this->stripPhysics)
   {
-    // Mode 1 (observe-real): consume staged reverse-sync buffers so we measure
-    // real round-trip FFI + staging overhead without fighting live DART/MuJoCo.
+    // Mode 1 (observe-real) or closed-loop live-physics mode
+    // (applyCommandsWithPhysics == true): consume staged pose/vel/contact
+    // reverse-sync buffers without fighting live DART/MuJoCo integration.
     volatile std::size_t sink = 0;
     sink += this->stagedPoses.size();
     sink += this->stagedVelocities.size();
-    sink += this->stagedWrenches.size();
     sink += this->stagedContactHeaders.size();
     sink += this->stagedContactPoints.size();
+    if (!this->applyCommandsWithPhysics)
+    {
+      sink += this->stagedWrenches.size();
+    }
     (void)sink;
 
-    // Real joint commands can still be applied cleanly in Mode 1 if sent.
+    // Apply staged joint velocity / force commands cleanly under live physics.
     for (const auto &cmd : this->stagedJointCmds)
     {
       const Entity ent = static_cast<Entity>(cmd.entity);
+      if (ent == kNullEntity)
+        continue;
       if (cmd.has_force != 0)
       {
         auto *comp = _ecm.Component<components::JointForceCmd>(ent);
@@ -219,6 +233,45 @@ void BevyBridgeSystem::PreUpdate(
         _ecm.SetChanged(
             ent, components::JointVelocityCmd::typeId,
             ComponentState::OneTimeChange);
+      }
+      if (this->applyCommandsWithPhysics)
+      {
+        if (_ecm.Component<components::JointPosition>(ent) == nullptr)
+          _ecm.CreateComponent(ent, components::JointPosition());
+        if (_ecm.Component<components::JointVelocity>(ent) == nullptr)
+          _ecm.CreateComponent(ent, components::JointVelocity());
+      }
+    }
+
+    // When apply_commands_with_physics is enabled, apply staged WrenchDelta
+    // as components::ExternalWorldWrenchCmd on the target link entity.
+    if (this->applyCommandsWithPhysics)
+    {
+      for (const auto &w : this->stagedWrenches)
+      {
+        const Entity ent = static_cast<Entity>(w.entity);
+        if (ent == kNullEntity)
+          continue;
+        auto *comp = _ecm.Component<components::ExternalWorldWrenchCmd>(ent);
+        if (comp == nullptr)
+        {
+          _ecm.CreateComponent(ent, components::ExternalWorldWrenchCmd());
+          comp = _ecm.Component<components::ExternalWorldWrenchCmd>(ent);
+        }
+        if (comp != nullptr)
+        {
+          auto *f = comp->Data().mutable_force();
+          f->set_x(w.fx);
+          f->set_y(w.fy);
+          f->set_z(w.fz);
+          auto *t = comp->Data().mutable_torque();
+          t->set_x(w.tx);
+          t->set_y(w.ty);
+          t->set_z(w.tz);
+          _ecm.SetChanged(
+              ent, components::ExternalWorldWrenchCmd::typeId,
+              ComponentState::OneTimeChange);
+        }
       }
     }
 
@@ -845,6 +898,33 @@ void BevyBridgeSystem::DiscoverEntities(
   {
     this->RebuildEntityDescPointers();
   }
+}
+
+//////////////////////////////////////////////////
+void BevyBridgeSystem::EnableActuatedJointFeedback(
+    gz::sim::EntityComponentManager &_ecm)
+{
+  using namespace gz::sim;
+  _ecm.Each<components::Joint>(
+      [&](const Entity &_ent, const components::Joint *) -> bool
+      {
+        const auto *jType = _ecm.Component<components::JointType>(_ent);
+        if (jType != nullptr)
+        {
+          const sdf::JointType t = jType->Data();
+          if (t == sdf::JointType::FIXED || t == sdf::JointType::BALL)
+            return true;
+        }
+        if (_ecm.Component<components::JointPosition>(_ent) == nullptr)
+        {
+          _ecm.CreateComponent(_ent, components::JointPosition());
+        }
+        if (_ecm.Component<components::JointVelocity>(_ent) == nullptr)
+        {
+          _ecm.CreateComponent(_ent, components::JointVelocity());
+        }
+        return true;
+      });
 }
 
 //////////////////////////////////////////////////

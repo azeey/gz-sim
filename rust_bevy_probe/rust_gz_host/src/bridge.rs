@@ -10,13 +10,13 @@ use bevy_ecs::system::SystemChangeTick;
 
 use crate::abi::{
     BridgeError, ContactHeader, ContactPoint, JointCmdDelta, JointSlabHeader, OwnedEntityDesc,
-    PoseDelta, RealBridgeLib, SensorSubDesc, StepStats, VelocityDelta, WrenchDelta,
-    GZ_SUB_CONTACT, GZ_SUB_JOINT_WRENCH,
+    PoseDelta, RealBridgeCreateConfig, RealBridgeLib, SensorSubDesc, StepStats, VelocityDelta,
+    WrenchDelta, GZ_SUB_CONTACT, GZ_SUB_JOINT_WRENCH,
 };
 use crate::components::{
     ActiveContacts, ContactPair, ContactSample, ContactSubscribed, EntityName, GzEntityId,
-    GzEntityKind, GzParentId, JointState, JointWrench, JointWrenchSubscribed, Pose, SimStepClock,
-    Velocity,
+    GzEntityKind, GzParentId, JointCmd, JointState, JointWrench, JointWrenchSubscribed, Pose,
+    SimStepClock, Velocity,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,6 +24,7 @@ pub enum ProbeMode {
     RustOnly,
     ObserveReal,
     RustDrivesSensors,
+    RustDiffDrive,
 }
 
 impl ProbeMode {
@@ -32,6 +33,7 @@ impl ProbeMode {
             ProbeMode::RustOnly => "rust-only",
             ProbeMode::ObserveReal => "observe-real",
             ProbeMode::RustDrivesSensors => "rust-drives-sensors",
+            ProbeMode::RustDiffDrive => "rust-diff-drive",
         }
     }
 }
@@ -75,12 +77,19 @@ impl BridgeBackend {
         }
     }
 
-    #[allow(dead_code)]
     fn stage_joint_cmds(&mut self, deltas: &[JointCmdDelta]) -> Result<(), BridgeError> {
         match self {
             BridgeBackend::Live(lib) => lib.stage_joint_cmds(deltas),
             #[cfg(test)]
             BridgeBackend::Mock(mock) => mock.stage_joint_cmds(deltas),
+        }
+    }
+
+    fn is_paused(&mut self) -> Result<bool, BridgeError> {
+        match self {
+            BridgeBackend::Live(lib) => lib.is_paused(),
+            #[cfg(test)]
+            BridgeBackend::Mock(_) => Ok(false),
         }
     }
 
@@ -174,6 +183,7 @@ pub struct ProbeMetrics {
     // Reverse-sync / pushed component counts (Rust -> C++)
     pub total_poses_pushed: u64,
     pub total_vels_pushed: u64,
+    pub total_joint_cmds_pushed: u64,
     pub total_wrenches_pushed: u64,
     pub total_contact_headers_pushed: u64,
     pub total_contact_points_pushed: u64,
@@ -251,6 +261,7 @@ pub struct RealBridgeResource {
     // Reused columnar FFI scratch buffers (zero per-tick heap allocations after warmup).
     pose_stage_buf: Vec<PoseDelta>,
     vel_stage_buf: Vec<VelocityDelta>,
+    joint_cmd_stage_buf: Vec<JointCmdDelta>,
     wrench_stage_buf: Vec<WrenchDelta>,
     contact_header_stage_buf: Vec<ContactHeader>,
     contact_point_stage_buf: Vec<ContactPoint>,
@@ -267,6 +278,7 @@ pub struct RealBridgeResource {
     cur_bevy_changed_scan_ns: u64,
     cur_cpp_inject_ns: u64,
     cur_run_once_ns: u64,
+    cur_tick_paused: bool,
 
     pub metrics: ProbeMetrics,
 }
@@ -284,6 +296,7 @@ impl Default for RealBridgeResource {
             wrench_subs: HashSet::new(),
             pose_stage_buf: Vec::new(),
             vel_stage_buf: Vec::new(),
+            joint_cmd_stage_buf: Vec::new(),
             wrench_stage_buf: Vec::new(),
             contact_header_stage_buf: Vec::new(),
             contact_point_stage_buf: Vec::new(),
@@ -294,8 +307,19 @@ impl Default for RealBridgeResource {
             cur_bevy_changed_scan_ns: 0,
             cur_cpp_inject_ns: 0,
             cur_run_once_ns: 0,
+            cur_tick_paused: false,
             metrics: ProbeMetrics::default(),
         }
+    }
+}
+
+const MAX_HIST_SAMPLES: usize = 4096;
+
+fn record_hist(buf: &mut Vec<u64>, tick_idx: u64, val: u64) {
+    if buf.len() < MAX_HIST_SAMPLES {
+        buf.push(val);
+    } else {
+        buf[(tick_idx as usize) % MAX_HIST_SAMPLES] = val;
     }
 }
 
@@ -307,19 +331,12 @@ impl RealBridgeResource {
         }
     }
 
-    pub fn load_live(
+    pub fn load_live_ex(
         bridge_lib_path: &Path,
-        sdf_path: &Path,
-        render_engine: Option<&str>,
-        strip_physics: bool,
+        cfg: &RealBridgeCreateConfig<'_>,
         mode: ProbeMode,
     ) -> Result<Self, BridgeError> {
-        let lib = RealBridgeLib::load_and_create(
-            bridge_lib_path,
-            sdf_path,
-            render_engine,
-            strip_physics,
-        )?;
+        let lib = RealBridgeLib::load_and_create_ex(bridge_lib_path, cfg)?;
         Ok(Self {
             backend: Some(BridgeBackend::Live(lib)),
             mode,
@@ -345,24 +362,28 @@ impl RealBridgeResource {
         self.cur_bevy_changed_scan_ns = 0;
         self.cur_cpp_inject_ns = 0;
         self.cur_run_once_ns = 0;
+        self.cur_tick_paused = false;
     }
 
     pub fn finish_tick(&mut self) {
-        if self.is_loaded() && self.last_error.is_none() {
+        if self.is_loaded() && self.last_error.is_none() && !self.cur_tick_paused {
+            let idx = self.metrics.ticks_executed;
             self.metrics.ticks_executed += 1;
-            self.metrics.cpp_extract_ns.push(self.cur_cpp_extract_ns);
-            self.metrics.ffi_bevy_ecs_ns.push(self.cur_ffi_bevy_ecs_ns);
-            self.metrics
-                .bevy_changed_scan_ns
-                .push(self.cur_bevy_changed_scan_ns);
-            self.metrics.cpp_inject_ns.push(self.cur_cpp_inject_ns);
-            self.metrics.run_once_ns.push(self.cur_run_once_ns);
+            record_hist(&mut self.metrics.cpp_extract_ns, idx, self.cur_cpp_extract_ns);
+            record_hist(&mut self.metrics.ffi_bevy_ecs_ns, idx, self.cur_ffi_bevy_ecs_ns);
+            record_hist(
+                &mut self.metrics.bevy_changed_scan_ns,
+                idx,
+                self.cur_bevy_changed_scan_ns,
+            );
+            record_hist(&mut self.metrics.cpp_inject_ns, idx, self.cur_cpp_inject_ns);
+            record_hist(&mut self.metrics.run_once_ns, idx, self.cur_run_once_ns);
             let total_sync = self
                 .cur_cpp_extract_ns
                 .saturating_add(self.cur_ffi_bevy_ecs_ns)
                 .saturating_add(self.cur_bevy_changed_scan_ns)
                 .saturating_add(self.cur_cpp_inject_ns);
-            self.metrics.total_sync_ns.push(total_sync);
+            record_hist(&mut self.metrics.total_sync_ns, idx, total_sync);
         }
     }
 }
@@ -432,6 +453,7 @@ pub fn sync_initial_snapshot_into_world(world: &mut World) -> Result<(), BridgeE
             pose,
             Velocity::default(),
             JointState::default(),
+            JointCmd::default(),
         ));
 
         if contact_set.contains(&desc.entity) {
@@ -490,9 +512,20 @@ pub fn step_real_gazebo_system(
         }
     };
 
+    let paused_now = match backend.is_paused() {
+        Ok(p) => p,
+        Err(err) => {
+            bridge.last_error = Some(err);
+            return;
+        }
+    };
+
+    let prev_sim_time = clock.sim_time;
     clock.sim_time = stats.sim_time;
     clock.dt = stats.dt;
     clock.iterations = stats.iterations;
+    clock.paused = paused_now;
+    bridge.cur_tick_paused = paused_now && (stats.sim_time - prev_sim_time).abs() < 1e-12;
     bridge.metrics.sim_time_s = stats.sim_time;
     bridge.cur_cpp_extract_ns = stats.cpp_extract_ns;
     bridge.cur_cpp_inject_ns = stats.cpp_inject_ns;
@@ -717,6 +750,7 @@ pub fn bevy_changed_reverse_scan_system(
     ticks: SystemChangeTick,
     changed_poses: Query<(&GzEntityId, Ref<Pose>), Changed<Pose>>,
     changed_vels: Query<(&GzEntityId, Ref<Velocity>), Changed<Velocity>>,
+    changed_joint_cmds: Query<(&GzEntityId, Ref<JointCmd>), Changed<JointCmd>>,
     changed_wrenches: Query<(&GzEntityId, Ref<JointWrench>), Changed<JointWrench>>,
     changed_contacts: Query<(&GzEntityId, Ref<ActiveContacts>), Changed<ActiveContacts>>,
 ) {
@@ -743,36 +777,60 @@ pub fn bevy_changed_reverse_scan_system(
         true
     };
 
+    let stage_kinematics = bridge.mode != ProbeMode::RustDiffDrive;
+
     bridge.pose_stage_buf.clear();
-    for (gz_id, pose) in &changed_poses {
-        if !is_real_change(pose.is_added(), pose.last_changed()) {
-            continue;
+    if stage_kinematics {
+        for (gz_id, pose) in &changed_poses {
+            if !is_real_change(pose.is_added(), pose.last_changed()) {
+                continue;
+            }
+            bridge.pose_stage_buf.push(PoseDelta {
+                entity: gz_id.0,
+                x: pose.x,
+                y: pose.y,
+                z: pose.z,
+                qw: pose.qw,
+                qx: pose.qx,
+                qy: pose.qy,
+                qz: pose.qz,
+            });
         }
-        bridge.pose_stage_buf.push(PoseDelta {
-            entity: gz_id.0,
-            x: pose.x,
-            y: pose.y,
-            z: pose.z,
-            qw: pose.qw,
-            qx: pose.qx,
-            qy: pose.qy,
-            qz: pose.qz,
-        });
     }
 
     bridge.vel_stage_buf.clear();
-    for (gz_id, vel) in &changed_vels {
-        if !is_real_change(vel.is_added(), vel.last_changed()) {
+    if stage_kinematics {
+        for (gz_id, vel) in &changed_vels {
+            if !is_real_change(vel.is_added(), vel.last_changed()) {
+                continue;
+            }
+            bridge.vel_stage_buf.push(VelocityDelta {
+                entity: gz_id.0,
+                vx: vel.vx,
+                vy: vel.vy,
+                vz: vel.vz,
+                wx: vel.wx,
+                wy: vel.wy,
+                wz: vel.wz,
+            });
+        }
+    }
+
+    bridge.joint_cmd_stage_buf.clear();
+    for (gz_id, cmd) in &changed_joint_cmds {
+        if !is_real_change(cmd.is_added(), cmd.last_changed()) {
             continue;
         }
-        bridge.vel_stage_buf.push(VelocityDelta {
+        if !cmd.has_force && !cmd.has_vel {
+            continue;
+        }
+        bridge.joint_cmd_stage_buf.push(JointCmdDelta {
             entity: gz_id.0,
-            vx: vel.vx,
-            vy: vel.vy,
-            vz: vel.vz,
-            wx: vel.wx,
-            wy: vel.wy,
-            wz: vel.wz,
+            force: cmd.force,
+            vel: cmd.vel,
+            has_force: u8::from(cmd.has_force),
+            has_vel: u8::from(cmd.has_vel),
+            _pad: [0; 6],
         });
     }
 
@@ -794,41 +852,44 @@ pub fn bevy_changed_reverse_scan_system(
 
     bridge.contact_header_stage_buf.clear();
     bridge.contact_point_stage_buf.clear();
-    for (gz_id, ac) in &changed_contacts {
-        if !is_real_change(ac.is_added(), ac.last_changed()) {
-            continue;
-        }
-        for pair in &ac.pairs {
-            let point_offset = bridge.contact_point_stage_buf.len() as u32;
-            for pt in &pair.points {
-                bridge.contact_point_stage_buf.push(ContactPoint {
-                    px: pt.px,
-                    py: pt.py,
-                    pz: pt.pz,
-                    nx: pt.nx,
-                    ny: pt.ny,
-                    nz: pt.nz,
-                    depth: pt.depth,
-                    fx: pt.fx,
-                    fy: pt.fy,
-                    fz: pt.fz,
-                    tx: pt.tx,
-                    ty: pt.ty,
-                    tz: pt.tz,
+    if stage_kinematics {
+        for (gz_id, ac) in &changed_contacts {
+            if !is_real_change(ac.is_added(), ac.last_changed()) {
+                continue;
+            }
+            for pair in &ac.pairs {
+                let point_offset = bridge.contact_point_stage_buf.len() as u32;
+                for pt in &pair.points {
+                    bridge.contact_point_stage_buf.push(ContactPoint {
+                        px: pt.px,
+                        py: pt.py,
+                        pz: pt.pz,
+                        nx: pt.nx,
+                        ny: pt.ny,
+                        nz: pt.nz,
+                        depth: pt.depth,
+                        fx: pt.fx,
+                        fy: pt.fy,
+                        fz: pt.fz,
+                        tx: pt.tx,
+                        ty: pt.ty,
+                        tz: pt.tz,
+                    });
+                }
+                bridge.contact_header_stage_buf.push(ContactHeader {
+                    sensor_entity: gz_id.0,
+                    col1_entity: pair.col1_entity,
+                    col2_entity: pair.col2_entity,
+                    point_offset,
+                    point_count: pair.points.len() as u32,
                 });
             }
-            bridge.contact_header_stage_buf.push(ContactHeader {
-                sensor_entity: gz_id.0,
-                col1_entity: pair.col1_entity,
-                col2_entity: pair.col2_entity,
-                point_offset,
-                point_count: pair.points.len() as u32,
-            });
         }
     }
 
     let poses_cnt = bridge.pose_stage_buf.len() as u64;
     let vels_cnt = bridge.vel_stage_buf.len() as u64;
+    let jcmds_cnt = bridge.joint_cmd_stage_buf.len() as u64;
     let wrenches_cnt = bridge.wrench_stage_buf.len() as u64;
     let ch_cnt = bridge.contact_header_stage_buf.len() as u64;
     let cp_cnt = bridge.contact_point_stage_buf.len() as u64;
@@ -841,6 +902,12 @@ pub fn bevy_changed_reverse_scan_system(
     }
     if !bridge.vel_stage_buf.is_empty() {
         if let Err(err) = backend.stage_velocities(&bridge.vel_stage_buf) {
+            bridge.last_error = Some(err);
+            return;
+        }
+    }
+    if !bridge.joint_cmd_stage_buf.is_empty() {
+        if let Err(err) = backend.stage_joint_cmds(&bridge.joint_cmd_stage_buf) {
             bridge.last_error = Some(err);
             return;
         }
@@ -867,6 +934,7 @@ pub fn bevy_changed_reverse_scan_system(
 
     bridge.metrics.total_poses_pushed += poses_cnt;
     bridge.metrics.total_vels_pushed += vels_cnt;
+    bridge.metrics.total_joint_cmds_pushed += jcmds_cnt;
     bridge.metrics.total_wrenches_pushed += wrenches_cnt;
     bridge.metrics.total_contact_headers_pushed += ch_cnt;
     bridge.metrics.total_contact_points_pushed += cp_cnt;

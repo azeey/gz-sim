@@ -1,11 +1,14 @@
 mod abi;
 mod bridge;
 mod components;
+mod diff_drive;
 mod driver;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 use bevy_app::App;
@@ -13,12 +16,14 @@ use bevy_ecs::prelude::{IntoSystemConfigs, Schedule};
 use bevy_ecs::schedule::ScheduleLabel;
 use clap::{Parser, ValueEnum};
 
+use abi::RealBridgeCreateConfig;
 use bridge::{
     bevy_changed_reverse_scan_system, bridge_is_loaded, mean_us, no_bridge_error, p99_us,
     pull_from_gazebo_system, step_real_gazebo_system, sync_initial_snapshot_into_world, ProbeMode,
     RealBridgeResource,
 };
 use components::{EntityName, GzEntityId, GzEntityKind, GzParentId, Pose, SimStepClock, Velocity};
+use diff_drive::{rust_diff_drive_system, DiffDriveController};
 use driver::{rust_driver_system, rust_only_step_system, DriverConfig};
 
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,6 +34,8 @@ enum CliMode {
     ObserveReal,
     #[value(name = "rust-drives-sensors")]
     RustDrivesSensors,
+    #[value(name = "rust-diff-drive")]
+    RustDiffDrive,
 }
 
 impl From<CliMode> for ProbeMode {
@@ -37,6 +44,7 @@ impl From<CliMode> for ProbeMode {
             CliMode::RustOnly => ProbeMode::RustOnly,
             CliMode::ObserveReal => ProbeMode::ObserveReal,
             CliMode::RustDrivesSensors => ProbeMode::RustDrivesSensors,
+            CliMode::RustDiffDrive => ProbeMode::RustDiffDrive,
         }
     }
 }
@@ -47,7 +55,7 @@ impl From<CliMode> for ProbeMode {
     about = "100% Pure-Cargo Rust/Bevy host for real Gazebo C++ plugin FFI delta-sync probe"
 )]
 struct Cli {
-    /// Path to real Gazebo SDF world file (required in observe-real and rust-drives-sensors modes).
+    /// Path to real Gazebo SDF world file (required in non-rust-only modes).
     #[arg(long)]
     sdf: Option<PathBuf>,
 
@@ -55,11 +63,11 @@ struct Cli {
     #[arg(long, env = "GZ_REAL_BRIDGE_LIB")]
     bridge_lib: Option<PathBuf>,
 
-    /// Execution mode: `rust-only`, `observe-real` (Mode 1), or `rust-drives-sensors` (Mode 2).
+    /// Execution mode: `rust-only`, `observe-real`, `rust-drives-sensors`, or `rust-diff-drive`.
     #[arg(long, value_enum, default_value_t = CliMode::ObserveReal)]
     mode: CliMode,
 
-    /// Number of simulation steps to execute.
+    /// Number of simulation steps to execute (`0` = run continuously until SIGINT/SIGTERM).
     #[arg(long, default_value_t = 1000)]
     steps: u64,
 
@@ -70,6 +78,15 @@ struct Cli {
     /// Strip `gz-sim-physics-system` in memory (automatically enabled for `--mode=rust-drives-sensors`).
     #[arg(long, default_value_t = false)]
     strip_physics: bool,
+
+    /// Comma-separated case-insensitive substrings of `<plugin>` filename/name to strip
+    /// in-memory from SDF (defaults to `"diff-drive"` in `--mode=rust-diff-drive`).
+    #[arg(long)]
+    strip_plugin: Option<String>,
+
+    /// Start simulation paused (stock `gz sim -g` Play/Pause/Step buttons control stepping).
+    #[arg(long, default_value_t = false)]
+    paused: bool,
 }
 
 #[derive(ScheduleLabel, Debug, Clone, PartialEq, Eq, Hash)]
@@ -157,11 +174,28 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let mode: ProbeMode = cli.mode.into();
     let strip_physics = cli.strip_physics || mode == ProbeMode::RustDrivesSensors;
-    let driver_cfg = DriverConfig::for_total_steps(cli.steps);
+    let apply_commands_with_physics = mode == ProbeMode::RustDiffDrive;
+    let effective_strip_plugin: Option<String> = match (&cli.strip_plugin, mode) {
+        (Some(s), _) => {
+            if s.is_empty() {
+                None
+            } else {
+                Some(s.clone())
+            }
+        }
+        (None, ProbeMode::RustDiffDrive) => Some("diff-drive".to_string()),
+        (None, _) => None,
+    };
+
+    let driver_cfg = DriverConfig::for_total_steps(cli.steps.max(1));
 
     let mut app = App::new();
-    app.init_resource::<SimStepClock>();
+    app.insert_resource(SimStepClock {
+        paused: cli.paused,
+        ..SimStepClock::default()
+    });
     app.insert_resource(driver_cfg);
+    app.init_resource::<DiffDriveController>();
 
     // CRITICAL Lazy Loading rule: `--mode=rust-only` NEVER resolves or opens `--bridge-lib`,
     // even if it points to a non-existent path!
@@ -179,13 +213,15 @@ fn main() -> ExitCode {
                 return ExitCode::from(1);
             }
         };
-        match RealBridgeResource::load_live(
-            &bridge_path,
+        let create_cfg = RealBridgeCreateConfig {
             sdf_path,
-            cli.render_engine.as_deref(),
+            render_engine: cli.render_engine.as_deref(),
             strip_physics,
-            mode,
-        ) {
+            apply_commands_with_physics,
+            start_paused: cli.paused,
+            strip_plugin_substr: effective_strip_plugin.as_deref(),
+        };
+        match RealBridgeResource::load_live_ex(&bridge_path, &create_cfg, mode) {
             Ok(r) => r,
             Err(err) => {
                 eprintln!("ERROR: failed to initialize real Gazebo bridge: {}", err);
@@ -193,6 +229,17 @@ fn main() -> ExitCode {
             }
         }
     };
+
+    // Install graceful SIGINT/SIGTERM handler AFTER `gz::sim::Server` creation so
+    // `ctrlc` takes precedence over Gazebo's internal `SignalHandler` and `--steps 0`
+    // cleanly breaks out of the loop, prints the summary, and calls `gz_real_bridge_destroy`.
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    {
+        let flag = Arc::clone(&stop_flag);
+        let _ = ctrlc::set_handler(move || {
+            flag.store(true, Ordering::SeqCst);
+        });
+    }
 
     app.insert_resource(bridge_res);
 
@@ -243,11 +290,44 @@ fn main() -> ExitCode {
                     .chain(),
             );
         }
+        ProbeMode::RustDiffDrive => {
+            if let Err(err) = sync_initial_snapshot_into_world(app.world_mut()) {
+                eprintln!("ERROR: initial snapshot sync failed: {}", err);
+                return ExitCode::from(2);
+            }
+            schedule.add_systems(
+                (
+                    rust_diff_drive_system.run_if(no_bridge_error),
+                    bevy_changed_reverse_scan_system
+                        .run_if(bridge_is_loaded)
+                        .run_if(no_bridge_error),
+                    step_real_gazebo_system
+                        .run_if(bridge_is_loaded)
+                        .run_if(no_bridge_error),
+                    pull_from_gazebo_system
+                        .run_if(bridge_is_loaded)
+                        .run_if(no_bridge_error),
+                )
+                    .chain(),
+            );
+        }
     }
     app.add_schedule(schedule);
 
+    if cli.steps == 0 {
+        println!(
+            "[rust_gz_host] Running continuously (mode={}, strip_plugin={:?}, paused={}); press Ctrl-C to stop.",
+            mode.as_str(),
+            effective_strip_plugin.as_deref().unwrap_or("none"),
+            cli.paused
+        );
+        let _ = std::io::stdout().flush();
+    }
+
     let wall_t0 = Instant::now();
-    for step in 1..=cli.steps {
+    let mut step: u64 = 0;
+    while !stop_flag.load(Ordering::Relaxed) && (cli.steps == 0 || step < cli.steps) {
+        step += 1;
         app.world_mut().resource_mut::<SimStepClock>().step = step;
         app.world_mut()
             .resource_mut::<RealBridgeResource>()
@@ -259,6 +339,9 @@ fn main() -> ExitCode {
             .resource_mut::<RealBridgeResource>()
             .take_error()
         {
+            if stop_flag.load(Ordering::Relaxed) {
+                break;
+            }
             let _ = std::io::stdout().flush();
             println!(
                 "EXCEPTION FIREWALL CAUGHT: code={} msg={}",
@@ -281,6 +364,7 @@ fn main() -> ExitCode {
 
     let clock = *app.world().resource::<SimStepClock>();
     let bridge = app.world().resource::<RealBridgeResource>();
+    let ctrl = app.world().resource::<DiffDriveController>();
     let m = &bridge.metrics;
 
     println!("=== Real-Gazebo Rust/Bevy Host Summary ===");
@@ -291,11 +375,16 @@ fn main() -> ExitCode {
     if let Some(eng) = &cli.render_engine {
         println!("Render engine:              {}", eng);
     }
+    if let Some(sp) = &effective_strip_plugin {
+        println!("Stripped plugins:           {}", sp);
+    }
     println!("Strip physics:              {}", strip_physics);
+    println!("Apply cmds w/ physics:      {}", apply_commands_with_physics);
+    println!("Start paused:               {}", cli.paused);
     println!("C++ bridge loaded:          {}", bridge.is_loaded());
     println!(
         "Steps executed:             {} (sim_time = {:.6} s, wall = {:.4} s, RTF = {:.2}x)",
-        cli.steps,
+        if bridge.is_loaded() { m.ticks_executed } else { step },
         if bridge.is_loaded() {
             m.sim_time_s
         } else {
@@ -322,6 +411,20 @@ fn main() -> ExitCode {
                 driver_cfg.contact_start_step, driver_cfg.contact_end_step, driver_cfg.dvl_world_vx
             );
         }
+        if mode == ProbeMode::RustDiffDrive && ctrl.active {
+            println!(
+                "DiffDrive final state:      pose=({:.3}, {:.3}, {:.3} rad), waypoints_reached={}, next_wp=#{}, cmd_wheels=({:.2}, {:.2}), meas_wheels=({:.2}, {:.2}) rad/s",
+                ctrl.last_pose.0,
+                ctrl.last_pose.1,
+                ctrl.last_pose.2,
+                ctrl.waypoints_reached,
+                ctrl.waypoint_idx,
+                ctrl.last_cmd_wheels.0,
+                ctrl.last_cmd_wheels.1,
+                ctrl.last_meas_wheels.0,
+                ctrl.last_meas_wheels.1
+            );
+        }
         println!(
             "Pulled/tick (avg):          poses={:.2}, vels={:.2}, joints={:.2}, wrenches={:.2}, contact_hdrs={:.2}, contact_pts={:.2}",
             m.avg(m.total_poses_pulled),
@@ -332,9 +435,10 @@ fn main() -> ExitCode {
             m.avg(m.total_contact_points_pulled)
         );
         println!(
-            "Pushed/tick (avg):          poses={:.2}, vels={:.2}, wrenches={:.2}, contact_hdrs={:.2}, contact_pts={:.2}",
+            "Pushed/tick (avg):          poses={:.2}, vels={:.2}, joint_cmds={:.2}, wrenches={:.2}, contact_hdrs={:.2}, contact_pts={:.2}",
             m.avg(m.total_poses_pushed),
             m.avg(m.total_vels_pushed),
+            m.avg(m.total_joint_cmds_pushed),
             m.avg(m.total_wrenches_pushed),
             m.avg(m.total_contact_headers_pushed),
             m.avg(m.total_contact_points_pushed)

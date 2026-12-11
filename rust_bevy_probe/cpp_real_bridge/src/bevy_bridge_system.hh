@@ -26,7 +26,8 @@ class BevyBridgeSystem final
       public gz::sim::ISystemPreUpdate,
       public gz::sim::ISystemPostUpdate
 {
-  public: explicit BevyBridgeSystem(bool _stripPhysics);
+  public: explicit BevyBridgeSystem(
+      bool _stripPhysics, bool _applyCommandsWithPhysics = false);
   public: ~BevyBridgeSystem() override = default;
 
   // ISystemConfigurePriority: run before Physics (-64), ForceTorque (-32),
@@ -110,9 +111,12 @@ class BevyBridgeSystem final
 
   private: void DiscoverEntities(const gz::sim::EntityComponentManager &_ecm);
   private: void DiscoverSubscriptions(const gz::sim::EntityComponentManager &_ecm);
+  private: void EnableActuatedJointFeedback(
+      gz::sim::EntityComponentManager &_ecm);
   private: void RebuildEntityDescPointers();
 
   private: bool stripPhysics{false};
+  private: bool applyCommandsWithPhysics{false};
   private: bool configured{false};
 
   // Discovered world metadata (persistent strings + POD descriptors).

@@ -165,6 +165,31 @@ pub struct StepStats {
     pub run_once_ns: u64,
 }
 
+/// Extended creation options matching `RealBridgeOptions` in `gz_real_bridge_abi.h` (32 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct RealBridgeOptions {
+    pub struct_size: u32,
+    pub strip_physics: u8,
+    pub apply_commands_with_physics: u8,
+    pub start_paused: u8,
+    pub _pad: u8,
+    pub sdf_path: *const c_char,
+    pub render_engine: *const c_char,
+    pub strip_plugin_substr: *const c_char,
+}
+
+/// High-level safe configuration for `RealBridgeLib::load_and_create_ex`.
+#[derive(Debug, Clone)]
+pub struct RealBridgeCreateConfig<'a> {
+    pub sdf_path: &'a Path,
+    pub render_engine: Option<&'a str>,
+    pub strip_physics: bool,
+    pub apply_commands_with_physics: bool,
+    pub start_paused: bool,
+    pub strip_plugin_substr: Option<&'a str>,
+}
+
 /// Owned Rust error copied immediately from a non-zero `GzStatus` or loader failure.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BridgeError {
@@ -201,13 +226,10 @@ pub fn check_status(status: GzStatus) -> Result<(), BridgeError> {
     })
 }
 
-type FnCreate = unsafe extern "C" fn(
-    *const c_char,
-    *const c_char,
-    u8,
-    *mut *mut RealBridgeHandle,
-) -> GzStatus;
+type FnCreateEx =
+    unsafe extern "C" fn(*const RealBridgeOptions, *mut *mut RealBridgeHandle) -> GzStatus;
 type FnDestroy = unsafe extern "C" fn(*mut RealBridgeHandle);
+type FnIsPaused = unsafe extern "C" fn(*mut RealBridgeHandle, *mut u8) -> GzStatus;
 type FnGetEntities =
     unsafe extern "C" fn(*mut RealBridgeHandle, *mut *const EntityDesc, *mut usize) -> GzStatus;
 type FnGetSubscriptions =
@@ -250,8 +272,9 @@ type FnPullContacts = unsafe extern "C" fn(
 ) -> GzStatus;
 
 struct RealBridgeFns {
-    create: FnCreate,
+    create_ex: FnCreateEx,
     destroy: FnDestroy,
+    is_paused: FnIsPaused,
     get_entities: FnGetEntities,
     get_subscriptions: FnGetSubscriptions,
     stage_poses: FnStagePoses,
@@ -300,12 +323,10 @@ unsafe impl Sync for RealBridgeLib {}
 
 impl RealBridgeLib {
     /// Dynamically opens `libgz_real_bevy_bridge`, resolves all C ABI symbols, and
-    /// initializes a real `gz::sim::Server` from `sdf_path`.
-    pub fn load_and_create(
+    /// initializes a real `gz::sim::Server` using `gz_real_bridge_create_ex`.
+    pub fn load_and_create_ex(
         bridge_lib_path: &Path,
-        sdf_path: &Path,
-        render_engine: Option<&str>,
-        strip_physics: bool,
+        cfg: &RealBridgeCreateConfig<'_>,
     ) -> Result<Self, BridgeError> {
         // SAFETY: Loading the user/probe-specified C ABI shared library.
         let lib = unsafe { Library::new(bridge_lib_path) }.map_err(|e| BridgeError {
@@ -320,8 +341,9 @@ impl RealBridgeLib {
         // SAFETY: All symbol signatures match `abi/gz_real_bridge_abi.h` exactly.
         let fns = unsafe {
             RealBridgeFns {
-                create: resolve_symbol(&lib, b"gz_real_bridge_create\0")?,
+                create_ex: resolve_symbol(&lib, b"gz_real_bridge_create_ex\0")?,
                 destroy: resolve_symbol(&lib, b"gz_real_bridge_destroy\0")?,
+                is_paused: resolve_symbol(&lib, b"gz_real_bridge_is_paused\0")?,
                 get_entities: resolve_symbol(&lib, b"gz_real_bridge_get_entities\0")?,
                 get_subscriptions: resolve_symbol(&lib, b"gz_real_bridge_get_subscriptions\0")?,
                 stage_poses: resolve_symbol(&lib, b"gz_real_bridge_stage_poses\0")?,
@@ -338,29 +360,34 @@ impl RealBridgeLib {
             }
         };
 
-        let sdf_str = sdf_path.to_str().ok_or_else(|| BridgeError {
+        let sdf_str = cfg.sdf_path.to_str().ok_or_else(|| BridgeError {
             code: -1,
-            message: format!("non-UTF-8 SDF path '{}'", sdf_path.display()),
+            message: format!("non-UTF-8 SDF path '{}'", cfg.sdf_path.display()),
         })?;
         let c_sdf = to_cstring("sdf_path", sdf_str)?;
-        let c_engine = match render_engine {
+        let c_engine = match cfg.render_engine {
             Some(e) if !e.is_empty() => Some(to_cstring("render_engine", e)?),
             _ => None,
         };
-        let engine_ptr = c_engine
-            .as_ref()
-            .map_or(std::ptr::null(), |s| s.as_ptr());
+        let c_strip = match cfg.strip_plugin_substr {
+            Some(s) if !s.is_empty() => Some(to_cstring("strip_plugin_substr", s)?),
+            _ => None,
+        };
+
+        let opts = RealBridgeOptions {
+            struct_size: std::mem::size_of::<RealBridgeOptions>() as u32,
+            strip_physics: u8::from(cfg.strip_physics),
+            apply_commands_with_physics: u8::from(cfg.apply_commands_with_physics),
+            start_paused: u8::from(cfg.start_paused),
+            _pad: 0,
+            sdf_path: c_sdf.as_ptr(),
+            render_engine: c_engine.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+            strip_plugin_substr: c_strip.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+        };
 
         let mut handle: *mut RealBridgeHandle = std::ptr::null_mut();
-        // SAFETY: Valid pointers and out-pointer.
-        let status = unsafe {
-            (fns.create)(
-                c_sdf.as_ptr(),
-                engine_ptr,
-                u8::from(strip_physics),
-                &mut handle,
-            )
-        };
+        // SAFETY: Valid options struct & out-pointer; C strings live across the call.
+        let status = unsafe { (fns.create_ex)(&opts, &mut handle) };
         let create_res = check_status(status);
         if let Err(err) = create_res {
             // Keep library resident even on error if Gazebo/Zenoh initialized globals.
@@ -371,7 +398,7 @@ impl RealBridgeLib {
             std::mem::forget(lib);
             return Err(BridgeError {
                 code: -1,
-                message: "gz_real_bridge_create succeeded but returned null handle".to_string(),
+                message: "gz_real_bridge_create_ex succeeded but returned null handle".to_string(),
             });
         }
 
@@ -380,6 +407,13 @@ impl RealBridgeLib {
             fns,
             handle,
         })
+    }
+
+    pub fn is_paused(&mut self) -> Result<bool, BridgeError> {
+        let mut paused: u8 = 0;
+        let status = unsafe { (self.fns.is_paused)(self.handle, &mut paused) };
+        check_status(status)?;
+        Ok(paused != 0)
     }
 
     pub fn get_entities(&mut self) -> Result<Vec<OwnedEntityDesc>, BridgeError> {
@@ -442,7 +476,6 @@ impl RealBridgeLib {
         check_status(status)
     }
 
-    #[allow(dead_code)]
     pub fn stage_joint_cmds(&mut self, deltas: &[JointCmdDelta]) -> Result<(), BridgeError> {
         let ptr = if deltas.is_empty() {
             std::ptr::null()
@@ -639,6 +672,8 @@ mod tests {
         assert_eq!(align_of::<ContactPoint>(), 8);
         assert_eq!(size_of::<StepStats>(), 48);
         assert_eq!(align_of::<StepStats>(), 8);
+        assert_eq!(size_of::<RealBridgeOptions>(), 32);
+        assert_eq!(align_of::<RealBridgeOptions>(), 8);
     }
 
     #[test]

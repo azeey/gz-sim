@@ -87,6 +87,16 @@ pub struct JointState {
     pub velocities: Vec<f64>,
 }
 
+/// Joint velocity/force command written by Rust Bevy ECS systems and staged across FFI
+/// into real Gazebo `components::JointVelocityCmd` / `components::JointForceCmd`.
+#[derive(Component, Debug, Clone, Copy, PartialEq, Default)]
+pub struct JointCmd {
+    pub force: f64,
+    pub vel: f64,
+    pub has_force: bool,
+    pub has_vel: bool,
+}
+
 /// Opt-in transmitted wrench on an instrumented joint (`JointTransmittedWrench`).
 #[derive(Component, Debug, Clone, Copy, PartialEq, Default)]
 pub struct JointWrench {
@@ -145,4 +155,5 @@ pub struct SimStepClock {
     pub sim_time: f64,
     pub dt: f64,
     pub iterations: u64,
+    pub paused: bool,
 }
